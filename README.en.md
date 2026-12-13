@@ -1,58 +1,139 @@
 # ZCode Advisor
 
-[简体中文](README.md) · [MIT](LICENSE) · [Notices](THIRD_PARTY_NOTICES.txt)
+[简体中文](README.md) · [MIT License](LICENSE) · [Third-Party Notices](THIRD_PARTY_NOTICES.txt)
 
-An independent local plugin using the official ZCode plugin interfaces, targeting ZCode Desktop 4.2.0 on Windows x64. It is not a built-in service or a published official marketplace listing. The default is **off**. The MCP Apps panel and slash command do not depend on the Composer widget.
+A dual-model advisor plugin for [ZCode](https://github.com/zai-org/ZCode), inspired by [MiniMax Code](https://github.com/MiniMax-AI/minimax-code)'s Advisor workflow. Keep your fast coding model in the driver's seat, and bring in a stronger independent reviewer model on demand, every `N` steps, or right before delivery.
 
-**Disclosure and billing:** When enabled, the selected external provider can receive system instructions, visible messages, reasoning, tool inputs and results, code and screenshots. Use only in sessions approved for disclosure. PreToolUse allows the named Advisor tool as specified, so do not expect a separate approval before every transmission. Automatic reviews also contact the provider directly. Testing connectivity sends a small real request without conversation history. Never put credentials in chat or command arguments. Redaction cannot identify every confidential value.
+Built entirely on ZCode's official extension APIs (Hooks + MCP Server + MCP Apps sidebar), with **zero modifications to ZCode itself**. Starts **off** by default and targets **ZCode Desktop 4.2.0 on Windows x64**.
 
-## Build and install
+> Note: This is an independent community plugin, not a built-in ZCode feature or an official marketplace listing.
 
-Use Node 22.23.4 or compatible, npm and Windows x64 MinGW-w64 GCC (`CC` may specify the absolute path to `gcc.exe`). GCC is build-only. Make Node 22.16+ available on the Desktop process PATH for stdio and standalone hook fallback. An older global CLI is not the Desktop runtime.
+---
 
-```sh
+## Highlights
+
+- **Four working modes**: `off` (default), `tool` (on-demand consultation), `proactive` (automatic mid-turn checks every `N` steps + pre-delivery `Stop` review), and `hybrid` (on-demand tool + `Stop` safety net, skipping duplicate final reviews when no new work occurred).
+- **Zero-parameter full transcript forwarding**: The main model simply calls `advisor({})`. The plugin binds the active session automatically and reads the full conversation, `<prev_model_think>` reasoning, tool inputs/outputs, and screenshots—no lossy self-summaries.
+- **Multi-provider & protocol-aware reasoning**: Supports OpenAI Chat/Responses, Anthropic Messages, MiniMax, Kimi, and Gemini. Includes one-click read-only import from ZCode's provider config, provider editing/deletion, credential clearing, and protocol-accurate reasoning controls (`none`, `default`, `switch`, or distinct `tiers`).
+- **Multimodal screenshot review**: Loads both stored `zcode-artifact://` attachments and screenshots returned by live hooks or sidecar replay.
+- **Prompt Cache & session ledger**: Splits transcript blocks along stable cache boundaries; tracks session-wide duration, token usage, cache hit rate, and unreported usage, while storing redacted full advisor originals separately for on-demand expansion.
+- **Optional Composer shortcut button**: Mounts an Advisor button next to the main model picker with live review pulsing and adaptive width (automatically collapsing to an icon on narrow toolbars). The official sidebar and `/advisor` command work with or without the widget.
+
+---
+
+## Quick Start
+
+### 1. Prerequisites & Build
+
+- **Runtime**: Ensure **Node.js 22.16+** is on the `PATH` used by ZCode Desktop (for the stdio MCP server and standalone hook fallback).
+- **Build**: Node.js 22.x and npm. On Windows, compiling the native hook relay (`native/relay.c`) requires MinGW-w64 GCC (optionally point `CC` to the absolute path of `gcc.exe`).
+
+```bash
 npm ci
 npm run typecheck
 npm run build
 npm test
-npm run bench
 ```
 
-The installer copies entire source trees. Use the staged **`dist/marketplace`** folder, not the full checkout. It bundles dependencies and notices, excluding development files. A non-Windows build stages ordinary Node process hooks instead of the Windows relay. Tests use isolated fixtures, real WAL/stdio/HTTP and a local CONNECT proxy, not paid calls. For the temporary TLS certificate use Node 22.23.4 or compatible and OpenSSL on PATH (bundled with Git Bash). The Windows benchmark times 200 fresh processes after warmup and verifies step counts and zero consultations. Inspect the distribution rather than treating exit status as a latency guarantee.
+> Optional: Run `npm run bench` on Windows to measure spawn-to-close latency across 200 fresh hook processes.
 
-1. Desktop **Plugin Marketplace → Add → Add Plugin Marketplace**: paste the absolute staged folder. Install `zcode-advisor@dev-zcode-advisor` from **Personal → dev-zcode-advisor → Advisor**. Check **Settings → Plugins**. Updates require a rebuild, marketplace source refresh, and installed plugin update/reinstall.
-2. Start a new local task and open **Advisor** in the side panel. Approve its initial read. Import ZCode providers or add one manually. Check the API prefix, protocol, exact model ID, window, vision and effort settings. OAuth and keychain secrets are not extracted. Use `${ENV_VAR}` visible to the plugin processes, or a password input when WebCrypto is available. The latter sends RSA-OAEP ciphertext through the host; use an environment reference for long credentials. Use a new provider ID to change an authenticated endpoint.
-3. Select an advisor and effort, test connectivity, then enable a mode. The effort control adapts to protocol and model capabilities (`none`, `default`, `switch`, or distinct `tiers`) and guides manual setup for unrecognized models; connectivity tests also flag same-model conflicts. A session change also updates the new-session default; a draft changes only the default. SessionStart freezes this choice once, while resumed compacted sessions detect new compaction markers and trigger a forced check on the next step. Turning Advisor off or changing model/effort revokes and cancels any in-flight review so stale advice cannot block delivery. Enabling tool/hybrid during a session injects guidance once on the next prompt, rearming after compaction or disabling it. `/zcode-advisor:advisor` and `/zcode-advisor/advisor` work too. Status and settings commands preserve unreviewed work, skip the following Stop review, and stay out of the sidecar.
+The build produces **`dist/marketplace/`**—a clean, self-contained plugin folder bundling only runtime artifacts and notices (no `node_modules` or `.git`).
 
-| Mode | Explicit tool | Mid-turn review | Stop |
-|---|---|---|---|
-| off | No request | Never | Pass |
-| tool | Enabled | Never | Pass |
-| proactive | Disabled | Every N steps or after compaction | Review outstanding work |
-| hybrid | Enabled | Optional, off by default | Review only outstanding work |
+### 2. Install in ZCode Desktop
 
-`/advisor status`, `/advisor model providerId/modelId high`, `/advisor on`, `/advisor off`, `/advisor mode hybrid`, `/advisor steps 3`, `/advisor mid on`, `/advisor mid off`, `/advisor ask`. Settings are applied from the host's expanded command at UserPromptSubmit. N defaults to 5 and accepts integers from 1 to 30. A new prompt, explicit consultation or review resets the counter. Non-advisor tool failures count; duplicate IDs do not.
+1. Open **Plugin Marketplace → Add → Add Plugin Marketplace** and paste the absolute path to **`dist/marketplace`** (avoid adding the full repo root, as the host copies the entire directory).
+2. Install `zcode-advisor@dev-zcode-advisor` under **Personal → dev-zcode-advisor → Advisor**.
+3. Verify it is enabled in **Settings → Plugins**.
 
-**Acceptance trial:** In Hybrid, ask: “Read README.md, identify the default mode, then call advisor once and answer without further tool calls.” Expect one tool audit record and no duplicate final charge. In a new turn perform one tool step without consulting: expect a final review. In Proactive with N=2 read two files. Expect one check after step two. `NO_CONCERNS` is silent. Unsupported completion claims can cause `decision: block`; a repeated Stop without new work passes. Check the ledger for duration, session-wide input/output, cache hit rate, unreported usage indicators, valid latest advice summary, and expandable sanitized full originals (not a monetary estimate). Non-English prose is recorded as `non_english` without injecting stale or foreign reviews. Automatic failures are recorded and do not block the main turn.
+> **Updating**: Run `npm run build`, refresh the marketplace source under **Plugin Marketplace → Sources**, then update or reinstall the plugin from the personal marketplace.
 
-## Composer Advisor button
+### 3. Initial Setup
 
-When Desktop runs under **zcode-pro**, the plugin service automatically reuses `127.0.0.1:9333` (override with `ZCODEPRO_CDP_PORT`). Click **顾问** immediately left of the main model picker. The button remains visible when off and shows the advisor model when enabled. New and reloaded windows reconnect automatically. No extra debugger or launcher is started. Without an existing debugger, use the official panel or `/advisor`. To disable automatic attachment, set `ZCODE_ADVISOR_COMPOSER=0` before restarting Desktop.
+1. Open a new local task and open **Advisor** in the right sidebar (approve its initial read).
+2. Click **Import ZCode Providers** (read-only incremental merge; never modifies ZCode's own config), or add/edit/delete providers manually under **Providers & Credentials**.
+3. Check the API prefix, protocol, context window, image support, and reasoning capabilities. OAuth and OS keychain secrets are never extracted; enter an API key (sent encrypted with RSA-OAEP) or an environment variable reference like `${ENV_VAR}`.
+4. Select an advisor model and reasoning level, click **Test Connectivity** (which also warns on same-model conflicts), then enable a mode.
 
-Only use a trusted loopback debugger. Never expose it to other machines. The loader verifies the main window and ZCode preload API before sending the token. Manual loaders use explicit `ZCODE_PLUGIN_DATA` below your home directory or find the single live PID among `~/.zcode/cli/plugins/data/zcode-advisor@*/bridge.json`. Multiple live descriptors require an explicit path. Do not copy or display `bridge.json`.
+---
 
-- **Manual check:** `node dist/zcode-pro.mjs --once` attaches to current windows.
-- **Standalone one-click launcher (without zcode-pro):** fully exit existing ZCode instances and run `dist/start-advisor.cmd` (which runs `dist/standalone.mjs`) to start ZCode Desktop on `127.0.0.1:9335` and attach the Composer button automatically, or reuse an already verified loopback debugger (`9335` / `9333` / `ZCODEPRO_CDP_PORT`). For a manual persistent watcher, run `node dist/cdp.mjs --port=9335` (supports `--once`). If debugging is disabled use the panel. Stop both automatic and manual loading and reload to remove the widget.
-- Verify the button immediately left of the model trigger in split panes, draft inheritance, theme changes and session-specific pulsing. Open the full ledger in the popover. There is no stable public Composer API for opening the native sidebar. The widget uses only authenticated loopback HTTP/SSE. The official panel uses app-only tools and a short-lived read resource.
+## Modes & Commands
 
-## Boundaries
+### Working Modes
 
-- State lives in `${ZCODE_PLUGIN_DATA}` (development fallback `~/.local/share/zcode-advisor`): `config.json`, user-only `secrets.json` (plaintext or environment references; not disk encryption), `state.sqlite` for pending calls, counters, leases, history and cache cuts, hashed per-session JSONL, `bridge.json` and `relay/`. Local sidecar recording continues in Off mode for recovery. Data may be sensitive and has no automatic retention expiry.
-- The host database uses `mode=ro` plus `readOnly:true`. The resident compaction probe retains no transaction; complete snapshots close before attachments or network work. Only provider-visible messages are forwarded; synthetic user records use `<runtime_context>`. JSONL fallback replays at most the last 16 MiB and both live hook merges and sidecar replay preserve tool screenshots and `zcode-artifact://` images, though sidecar cannot recreate full reasoning or system instructions. Image caps: 12 files, 5 MiB each and 16 MiB total. Ingestion keeps only high safety ceilings (8 MiB per row, 48 MiB total history) so long-context models trim primarily by window budget rather than premature per-field truncation. Window estimates use UTF-8 bytes; mandatory context that cannot fit yields overflow. The requested `[omitted N messages]` replaces the longer upstream wording. Messages uses at most four explicit cache cuts. English output is instructed and validated on prose (preserving quoted requirements and code), with advice capped at 300/199 words and full sanitized originals stored separately in the ledger.
-- Use versioned prefixes such as `/v1` for Chat and Responses. Messages appends `/v1/messages` to a service root or `/anthropic`. Gemini uses `generateContent` (default `/v1beta`). `api.minimaxi.com/anthropic` uses MiniMax Messages. Legacy `kind: openai` defaults to Responses only on `api.openai.com`, otherwise Chat (including DeepSeek). Explicit Responses remains unchanged. Reimport preserves previously saved protocols; correct old misclassifications in the provider editor without replacing credentials.
-- Prefer HTTPS. `HTTP_PROXY` and `HTTPS_PROXY` select HTTP forwarding or HTTPS CONNECT with origin certificate checks. Lowercase variants and `NO_PROXY` hosts, suffixes, ports and `*` are supported. Use only trusted proxies: they resolve destination names. No direct retry on failure. Explicit `127.0.0.1`, `localhost` and `[::1]` gateways always go direct. Direct DNS answers are pinned and support Clash/mihomo `198.18.0.0/15` Fake-IP for hostnames only. Other private destinations, metadata addresses, reserved literals and redirects are rejected.
-- Custom option expressions are not executed. Google Interactions is not treated as Gemini. MiniMax Chat uses `reasoning_effort`, Messages uses `output_config.effort`. Kimi can use `thinking` or explicit effort. A shared main model requires distinct transmitted tiers, not an on/off switch. If the main effort is unknown, explicitly select `high`, `xhigh` or `max`. No substitution on missing credentials, unsupported selection, timeout, cancellation or a provider model mismatch.
-- ZCode has no external `beforeLlmCall`; mid-turn checks use PostToolUse attachments. Tool inventory is server-wide: only `advisor` is model-facing, gated by mode at execution. PreToolUse injects the host identity and creates a single-use binding, never a global last-session guess. The default 180-second timeout reserves three seconds for hook cleanup.
-- Windows uses an authenticated user-only pipe and an isolated Node fallback before submission. No automatic replay after a lost reply. **15 ms is a target, not a guaranteed process-start bound.** The unit test measures dispatcher latency; `npm run bench` measures spawn to close, including OS scheduling and disk overhead.
+| Mode | Explicit `advisor` tool | Mid-turn check every `N` steps | Pre-delivery `Stop` review | Summary |
+|---|---|---|---|---|
+| `off` | Disabled | Never | Pass | Default; zero advisor calls |
+| `tool` | Enabled | Never | Pass | Injects `<advisor>` guidance once; model consults on demand |
+| `proactive` | Disabled | Every `N` steps (1–30, default 5) | Enabled | Automatic periodic checks (plus post-compaction check) and final review |
+| `hybrid` | Enabled | Optional (off by default) | Enabled | On-demand consultation plus final review; skips `Stop` if no new steps followed a consultation |
 
-Upstream: [ZCode 4.2.0](https://github.com/zai-org/ZCode/tree/82a618d43999f50b22115cfba5d602ec2c6b9e8b) and [MiniMax Code](https://github.com/MiniMax-AI/minimax-code/tree/787f87af8420e55fb7f3c51e254db696e6eb3ab2).
+- **Scope**: Changing settings in a real session updates both that session and the default for future sessions (existing sessions stay isolated). Changing settings in a `draft` updates only the default.
+- **Immediate cancellation**: Switching to `off` or changing the advisor model/effort immediately revokes and aborts any in-flight review so stale advice cannot block delivery.
+
+### `/advisor` Slash Command
+
+Works as `/advisor`, `/zcode-advisor:advisor`, or `/zcode-advisor/advisor`:
+
+```text
+/advisor                          # Show mode, model, eligibility status, and step count
+/advisor status                   # Same as above
+/advisor on                       # Enable advisor (off -> tool)
+/advisor off                      # Disable advisor and cancel in-flight reviews
+/advisor mode tool|proactive|hybrid
+/advisor steps 5                  # Set mid-turn review interval (1–30)
+/advisor mid on|off               # Toggle mid-turn reviews in Hybrid mode
+/advisor model providerId/modelId [effort]
+/advisor ask                      # Prompt the main model to call advisor({}) now
+```
+
+> Status and configuration commands preserve unreviewed work steps, skip the following `Stop` review, and are not recorded into the sidecar transcript.
+
+---
+
+## Composer Shortcut Button (Optional)
+
+The sidebar panel and `/advisor` command work out of the box. If you also want an inline Advisor button next to the main model picker in the Composer toolbar, two decoupled loaders are included:
+
+### Option A: With `zcode-pro` (Automatic)
+
+When ZCode Desktop runs under `zcode-pro`, the plugin server automatically reuses `127.0.0.1:9333` (override with `ZCODEPRO_CDP_PORT`) and keeps the button attached across reloads and new panes.
+
+- One-shot manual check: `node dist/zcode-pro.mjs --once`
+- Disable auto-attachment: set `ZCODE_ADVISOR_COMPOSER=0` before starting Desktop
+
+### Option B: Standalone One-Click Launcher (No `zcode-pro`)
+
+1. Fully exit any running ZCode Desktop instance (including the tray icon).
+2. Run **`dist/start-advisor.cmd`** (wraps `dist/standalone.mjs`) to launch ZCode Desktop with a trusted loopback debugger on `127.0.0.1:9335` and attach the button automatically, or reuse an already verified `9335` / `9333` port.
+3. For a manual persistent watcher, run `node dist/cdp.mjs --port=9335` (supports `--once`).
+
+> The button adapts to available toolbar width: it displays the advisor model when there is room, truncates cleanly on medium widths, and collapses to a native-sized `28×28` icon button on tight toolbars so it never overlaps adjacent controls. Because ZCode does not expose a public Composer API to open the native sidebar, the popover expands the full session ledger inline.
+
+---
+
+## Trying It Out
+
+Once a real provider is configured and tested:
+
+1. **Test Hybrid + anti-double-billing**: Switch to `hybrid` and ask: *"Read README.en.md, tell me the default mode, then call advisor once and answer without further tool calls."* Expect one `tool` entry in the ledger and no duplicate `final` review.
+2. **Test Proactive + Stop blocking**: Switch to `proactive` with `N = 2`, ask the model to read two files, and verify a mid-turn check fires after step 2. If the model drops a requirement or makes an unverified completion claim, the `Stop` review returns `decision: "block"` with English feedback (capped at 3 consecutive blocks; passes immediately on retry with no new work).
+
+---
+
+## Privacy, Security & Technical Notes
+
+- **Disclosure & billing**: When enabled, the chosen external provider receives system instructions, visible messages, model reasoning, tool inputs/outputs, and screenshots (when image support is enabled for that model). Use only in sessions approved for external disclosure. `PreToolUse` automatically allows the named `advisor` tool; connectivity tests send a tiny real request with no conversation history. Never paste secrets into chat or command arguments.
+- **Local storage**: Plugin state lives in `${ZCODE_PLUGIN_DATA}` (development fallback: `~/.local/share/zcode-advisor`), holding `config.json`, user-restricted `secrets.json` (not encrypted at rest), `state.sqlite`, hashed per-session JSONL sidecar logs, `bridge.json`, and `relay/`. Sidecar logging stays active in `off` mode for recovery and has no automatic expiration—do not share this directory.
+- **Read-only host access**: Reads `~/.zcode/cli/db/db.sqlite` concurrently with `mode=ro` and `readOnly: true`. If the database is unreadable or its schema changes, the reader falls back to the last 16 MiB of JSONL sidecar logs (preserving live/sidecar screenshots, though sidecar cannot reconstruct system prompts or full reasoning).
+- **Context, images, and language**: Ingestion enforces high safety ceilings (8 MiB per row, 48 MiB total) so long-context models trim primarily by window budget, marking middle gaps as `[omitted N messages]`. Image limits: 12 images, 5 MiB each, 16 MiB total. Advisor responses are instructed and validated as English prose (preserving quoted requirements and code), capped at 300/199 words in-conversation with full redacted originals stored in the ledger. The main model still replies in the user's language.
+- **Protocols, proxies, and strict separation**:
+  - Use versioned prefixes (such as `/v1`) for Chat and Responses; Anthropic/MiniMax Messages appends `/v1/messages` to a service root or `/anthropic`; Gemini defaults to `/v1beta`. To change the endpoint of an authenticated provider, create a new provider ID or delete the old provider first.
+  - Supports `HTTP_PROXY`, `HTTPS_PROXY` (via CONNECT with origin certificate validation), and `NO_PROXY`. Explicit `127.0.0.1`, `localhost`, and `[::1]` gateways go direct. Direct DNS accepts Clash/mihomo `198.18.0.0/15` Fake-IP answers for hostnames while rejecting other private ranges, cloud metadata IPs, and redirects.
+  - Never silently falls back to the main model: sharing the same provider and model requires a distinct transmitted reasoning tier (an on/off switch does not qualify; when the main effort is unknown, explicitly choose `high`, `xhigh`, or `max`).
+- **Hook relay latency**: On Windows, `relay.exe` forwards hooks over an authenticated user-only named pipe to the resident server, falling back to the Node CLI if the server is unavailable. `15 ms` is a target rather than a guaranteed upper bound under OS scheduling and disk load.
+
+---
+
+## Acknowledgments & License
+
+Released under the [MIT License](LICENSE). Advisor prompts and transcript serialization are adapted from [MiniMax Code](https://github.com/MiniMax-AI/minimax-code/tree/787f87af8420e55fb7f3c51e254db696e6eb3ab2), and host integration follows [ZCode 4.2.0](https://github.com/zai-org/ZCode/tree/82a618d43999f50b22115cfba5d602ec2c6b9e8b). See [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) for upstream and dependency notices.
