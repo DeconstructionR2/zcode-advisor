@@ -23,10 +23,22 @@ Built entirely on ZCode's official extension APIs (Hooks + MCP Server + MCP Apps
 
 ## Quick Start
 
-### 1. Prerequisites & Build
+### Option 1: Download a Prebuilt Release (Recommended)
 
-- **Runtime**: Ensure **Node.js 22.16+** is on the `PATH` used by ZCode Desktop (for the stdio MCP server and standalone hook fallback).
-- **Build**: Node.js 22.x and npm. On Windows, compiling the native hook relay (`native/relay.c`) requires MinGW-w64 GCC (optionally point `CC` to the absolute path of `gcc.exe`).
+Requires only **Node.js 22.16+** on the `PATH` used by ZCode Desktop—no GCC toolchain or local build required:
+
+1. Download **`zcode-advisor-vX.Y.Z-win-x64.zip`** from the [Releases](https://github.com/DeconstructionR2/zcode-advisor/releases) page (optionally verify against `SHA256SUMS.txt`) and extract it to a permanent local folder (e.g., `D:\zcode-plugins\zcode-advisor`).
+2. In ZCode Desktop, open **Plugin Marketplace → Add → Add Plugin Marketplace** and paste the absolute path to the extracted folder (it should directly contain `marketplace.json`).
+3. Install `zcode-advisor@dev-zcode-advisor` under **Personal → dev-zcode-advisor → Advisor**.
+4. Verify it is enabled in **Settings → Plugins**.
+
+> **Updating**: Extract the new release over the same folder, refresh the marketplace source under **Plugin Marketplace → Sources**, then update or reinstall the plugin from the personal marketplace.
+
+### Option 2: Build from Source
+
+For development or custom builds:
+
+- **Build requirements**: Node.js 22.x and npm. On Windows, compiling the native hook relay (`native/relay.c`) requires `x86_64-w64-mingw32` MinGW-w64 GCC (optionally set `CC` to the absolute path of `gcc.exe`).
 
 ```bash
 npm ci
@@ -37,17 +49,9 @@ npm test
 
 > Optional: Run `npm run bench` on Windows to measure spawn-to-close latency across 200 fresh hook processes.
 
-The build produces **`dist/marketplace/`**—a clean, self-contained plugin folder bundling only runtime artifacts and notices (no `node_modules` or `.git`).
+Add the absolute path to **`dist/marketplace/`** in ZCode's Plugin Marketplace (avoid adding the full repo root, as the host copies the entire directory), then follow the install steps above.
 
-### 2. Install in ZCode Desktop
-
-1. Open **Plugin Marketplace → Add → Add Plugin Marketplace** and paste the absolute path to **`dist/marketplace`** (avoid adding the full repo root, as the host copies the entire directory).
-2. Install `zcode-advisor@dev-zcode-advisor` under **Personal → dev-zcode-advisor → Advisor**.
-3. Verify it is enabled in **Settings → Plugins**.
-
-> **Updating**: Run `npm run build`, refresh the marketplace source under **Plugin Marketplace → Sources**, then update or reinstall the plugin from the personal marketplace.
-
-### 3. Initial Setup
+### Initial Setup
 
 1. Open a new local task and open **Advisor** in the right sidebar (approve its initial read).
 2. Click **Import ZCode Providers** (read-only incremental merge; never modifies ZCode's own config), or add/edit/delete providers manually under **Providers & Credentials**.

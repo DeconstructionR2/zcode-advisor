@@ -1,0 +1,131 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (defaults to v<package.json version>)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-win-x64:
+    runs-on: windows-latest
+    shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Locate x64 MinGW-w64 GCC
+        run: |
+          $candidates = @(
+            'C:\msys64\ucrt64\bin\gcc.exe',
+            'C:\msys64\mingw64\bin\gcc.exe',
+            'C:\mingw64\bin\gcc.exe',
+            'C:\ProgramData\mingw64\mingw64\bin\gcc.exe'
+          )
+          $fromPath = (Get-Command gcc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
+          if ($fromPath) { $candidates = @($fromPath) + $candidates }
+          foreach ($gcc in $candidates) {
+            if ($gcc -and (Test-Path $gcc)) {
+              $machine = (& $gcc -dumpmachine).Trim()
+              if ($machine -eq 'x86_64-w64-mingw32') {
+                "CC=$gcc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+                Write-Host "Using MinGW-w64 GCC: $gcc ($machine)"
+                exit 0
+              }
+            }
+          }
+          Write-Error 'No x86_64-w64-mingw32 gcc.exe found on runner'
+          exit 1
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Run test suite
+        run: npm test
+
+      - name: Package Windows x64 marketplace archive
+        id: pack
+        run: |
+          $tag = if ('${{ github.event_name }}' -eq 'push') {
+            '${{ github.ref_name }}'
+          } elseif ('${{ inputs.tag }}') {
+            '${{ inputs.tag }}'
+          } else {
+            'v' + (node -p "require('./package.json').version").Trim()
+          }
+          $outDir = Join-Path $PWD 'release-assets'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $zipName = "zcode-advisor-$tag-win-x64.zip"
+          $zipPath = Join-Path $outDir $zipName
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $srcDir = (Resolve-Path 'dist/marketplace').Path
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $srcDir,
+            $zipPath,
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $false
+          )
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+          try {
+            $entries = $archive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') }
+            foreach ($required in @(
+              'marketplace.json',
+              '.zcode-plugin/plugin.json',
+              'hooks/hooks.json',
+              'commands/advisor.md',
+              'dist/server.mjs',
+              'dist/hook.mjs',
+              'dist/relay.exe',
+              'dist/standalone.mjs',
+              'dist/start-advisor.cmd',
+              'dist/extension.js',
+              'dist/panel.html'
+            )) {
+              if ($entries -notcontains $required) {
+                throw "Missing required archive entry: $required"
+              }
+            }
+            Write-Host "Verified $($entries.Count) files in $zipName"
+          } finally {
+            $archive.Dispose()
+          }
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+          $sumsPath = Join-Path $outDir 'SHA256SUMS.txt'
+          "$hash  $zipName`n" | Set-Content -Path $sumsPath -NoNewline -Encoding ascii
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "zip=$zipPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "sums=$sumsPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = '${{ steps.pack.outputs.tag }}'
+          $zip = '${{ steps.pack.outputs.zip }}'
+          $sums = '${{ steps.pack.outputs.sums }}'
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $zip $sums --clobber
+          } else {
+            gh release create $tag $zip $sums --title "ZCode Advisor $tag" --generate-notes
+          }

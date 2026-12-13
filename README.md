@@ -23,10 +23,22 @@
 
 ## 快速开始
 
-### 1. 环境要求与本地构建
+### 方式一：直接下载预构建 Release（推荐，免编译）
 
-- **运行时**：确保启动 ZCode Desktop 的 `PATH` 中有 **Node.js 22.16+**（用于 MCP 服务和 Hook 回退）。
-- **构建时**：Node.js 22.x、npm；在 Windows 上编译原生 Hook 中继 `native/relay.c` 需要 MinGW-w64 GCC（可通过环境变量 `CC` 指定 `gcc.exe` 绝对路径）。
+只需确保启动 ZCode Desktop 的 `PATH` 中有 **Node.js 22.16+**，无需安装 GCC 或克隆源码：
+
+1. 前往本仓库 [Releases](https://github.com/DeconstructionR2/zcode-advisor/releases) 页面，下载最新版的 **`zcode-advisor-vX.Y.Z-win-x64.zip`**（可按 `SHA256SUMS.txt` 校验）并解压到本地固定目录（例如 `D:\zcode-plugins\zcode-advisor`）。
+2. 打开 ZCode Desktop：**插件市场 → 添加 → 添加插件市场**，填入刚才解压出来的目录绝对路径（目录内应直接包含 `marketplace.json`）。
+3. 在 **个人 → dev-zcode-advisor → 顾问 · Advisor** 中安装 `zcode-advisor@dev-zcode-advisor`。
+4. 前往 **设置 → 插件** 确认插件已启用。
+
+> **升级插件**：覆盖解压新版本后，在 **插件市场 → 市场源** 刷新该市场，再回到个人市场点击更新或重新安装（仅刷新市场源不会自动替换已安装副本）。
+
+### 方式二：从源码本地构建
+
+如果你需要自行修改源码或开发调试：
+
+- **构建要求**：Node.js 22.x、npm；在 Windows 上编译原生 Hook 中继 `native/relay.c` 需要 `x86_64-w64-mingw32` MinGW-w64 GCC（可通过环境变量 `CC` 指定 `gcc.exe` 绝对路径）。
 
 ```bash
 npm ci
@@ -37,17 +49,9 @@ npm test
 
 > 可选：运行 `npm run bench` 可在 Windows 上实测 200 次独立 Hook 进程的耗时分布。
 
-构建完成后，**`dist/marketplace/`** 就是可直接安装的精简插件目录（仅包含运行产物、依赖和许可文件，不含 `node_modules` 或 `.git`）。
+构建完成后，将 **`dist/marketplace/`** 的绝对路径添加到 ZCode 插件市场（不要填整个源码根目录，否则宿主会复制全部开发文件），其余安装步骤同上。
 
-### 2. 安装到 ZCode Desktop
-
-1. 打开 ZCode Desktop：**插件市场 → 添加 → 添加插件市场**，填入 **`dist/marketplace` 的绝对路径**（不要填整个源码根目录，否则宿主会复制全部开发文件）。
-2. 在 **个人 → dev-zcode-advisor → 顾问 · Advisor** 中安装 `zcode-advisor@dev-zcode-advisor`。
-3. 前往 **设置 → 插件** 确认插件已启用。
-
-> **升级插件**：重新执行 `npm run build` 后，在 **插件市场 → 市场源** 刷新该市场，再回到个人市场点击更新或重新安装（仅刷新市场源不会自动替换已安装副本）。
-
-### 3. 首次配置
+### 首次配置
 
 1. 新建一个本地会话，打开右侧插件面板 **Advisor** 并允许首次读取。
 2. 点击 **导入 ZCode 供应商**（只读增量导入，不会修改 ZCode 原配置），或在 **供应商与凭据** 中手动新增、编辑、删除供应商或清除已存凭据。
