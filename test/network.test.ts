@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { Resolver } from 'node:dns/promises'
 import { once } from 'node:events'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import http from 'node:http'
 import https from 'node:https'
 import { tmpdir } from 'node:os'
@@ -140,8 +140,14 @@ test('HTTPS_PROXY CONNECT preserves TLS verification and keeps target and proxy 
   const proxy = env(t)
   const dir = mkdtempSync(join(tmpdir(), 'advisor-tls-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const openssl =
+    process.platform === 'win32' &&
+    existsSync('C:\\Program Files\\Git\\usr\\bin\\openssl.exe') &&
+    !process.env.PATH?.toLowerCase().includes('\\git\\usr\\bin')
+      ? 'C:\\Program Files\\Git\\usr\\bin\\openssl.exe'
+      : 'openssl'
   execFileSync(
-    'openssl',
+    openssl,
     [
       'req',
       '-x509',

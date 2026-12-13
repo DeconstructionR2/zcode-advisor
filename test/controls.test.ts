@@ -316,3 +316,104 @@ test('failed state can be retried; a late response cannot repopulate a disposed 
   assert.equal(calls.length, 2)
   assert.equal(root.childElementCount, 0)
 })
+
+test('reasoning capabilities distinguish default, switch, Gemini tiers, same-model warning and ledger originals', async (t) => {
+  const view = sample()
+  view.providers = [
+    {
+      id: 'g',
+      name: 'Google',
+      baseURL: 'https://generativelanguage.googleapis.com/v1beta',
+      protocol: 'gemini',
+      hasKey: true,
+      models: [{ id: 'gemini-3-pro', contextWindow: 1000000, supportsImages: true, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] }],
+    },
+    {
+      id: 'k',
+      name: 'Kimi',
+      baseURL: 'https://api.moonshot.ai/v1',
+      protocol: 'kimi',
+      hasKey: true,
+      models: [
+        { id: 'kimi-k2', contextWindow: 128000, supportsImages: false, efforts: ['high'] },
+        { id: 'glm-5.4', contextWindow: 128000, supportsImages: true, efforts: [] },
+      ],
+    },
+  ]
+  view.selection = {
+    mode: 'hybrid',
+    midTurn: false,
+    reviewEverySteps: 5,
+    timeoutMs: 180000,
+    provider: 'g',
+    model: 'gemini-3-pro',
+    effort: 'xhigh',
+  }
+  view.eligibility = 'same_model'
+  view.totals = { calls: 3, duration: 900, input: 200, output: 80, cached: 100, reported: 2 }
+  view.latestAdvice = 'Check edge cases.'
+  view.history = [
+    {
+      seq: 9,
+      at: 2000,
+      kind: 'tool',
+      outcome: 'advice',
+      duration: 300,
+      text: 'Clipped advice.\n[The advice was cut to fit the conversation.]',
+      hasOriginal: true,
+    },
+  ]
+  const { root, get, button, refresh } = fixture(t, false, view, async (action, args) => {
+    if (action === 'original') return { ...view, original: 'Full sanitized original advice.' }
+    return view
+  })
+  await refresh()
+  // Gemini deduplicates high/xhigh/max into 3 options (LOW, MEDIUM, HIGH) and maps xhigh -> HIGH.
+  const slider = get('[name=effort]')
+  assert.equal(slider.max, '3')
+  assert.equal(slider.getAttribute('aria-valuetext'), 'HIGH')
+  assert.match(root.textContent!, /不可用/)
+  assert.match(root.textContent!, /与主模型相同/)
+  assert.match(root.textContent!, /1 次用量未知/)
+  assert.match(root.textContent!, /命中率 50%/)
+  assert.match(root.textContent!, /最近建议 · Check edge cases\./)
+  assert.match(root.textContent!, /用量未知（未报告）/)
+
+  button('查看脱敏原文').click()
+  await settle()
+  assert.match(root.textContent!, /Full sanitized original advice\./)
+
+  // Switch model (Kimi default) offers a single switch option.
+  view.selection = { ...view.selection, provider: 'k', model: 'kimi-k2', effort: 'high' }
+  view.eligibility = 'ready'
+  await refresh()
+  assert.equal(slider.max, '1')
+  assert.equal(slider.getAttribute('aria-valuetext'), '显式开启')
+
+  // Unrecognized model with empty efforts guides the user to configure capabilities.
+  view.selection = { ...view.selection, provider: 'k', model: 'glm-5.4', effort: undefined }
+  await refresh()
+  assert.equal(slider.disabled, true)
+  assert.match(root.textContent!, /未声明推理能力.*供应商与凭据/)
+})
+
+test('provider editor supports two-step delete and clearing a saved credential', async (t) => {
+  const { get, button, calls, refresh } = fixture(t, false)
+  await refresh()
+  get<HTMLSelectElement>('select[name=editProvider]').closest('details')!.open = true
+  button('删除供应商').click()
+  assert.equal(
+    calls.some(([a]) => a === 'delete'),
+    false,
+  )
+  button('确认删除').click()
+  await settle()
+  assert.deepEqual(calls.at(-1), ['delete', { providerId: 'a/b' }])
+
+  button('编辑').click()
+  get('[name=clearCredential]').click()
+  button('保存供应商').click()
+  await settle()
+  assert.equal(calls.at(-1)?.[0], 'save')
+  assert.equal(calls.at(-1)?.[1]?.clearCredential, true)
+})

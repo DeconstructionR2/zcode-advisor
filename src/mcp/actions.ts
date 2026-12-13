@@ -4,8 +4,8 @@ import { generateKeyPairSync, privateDecrypt } from 'node:crypto'
 // App tool arguments may be recorded by host hooks. Only ciphertext crosses that boundary.
 const keysForRun = generateKeyPairSync('rsa', { modulusLength: 3072 })
 const publicKey = keysForRun.publicKey.export({ format: 'jwk' })
-import { config, current, saveProvider, secrets, resolveKey, select, providerSchema } from '../core/config.ts'
-import { consult, type Engine } from '../core/consultation.ts'
+import { config, current, deleteProvider, saveProvider, secrets, resolveKey, select, providerSchema } from '../core/config.ts'
+import { consult, eligibilityOf, type Engine } from '../core/consultation.ts'
 import { importProviders } from '../core/importer.ts'
 import { sessionId } from '../core/state-ledger.ts'
 import { actions, type View } from '../ui/contract.ts'
@@ -13,7 +13,7 @@ import { actions, type View } from '../ui/contract.ts'
 export const tools = actions.map((action) => ({
   name: `advisor_${action}`,
   description: `Advisor panel: ${action}`,
-  annotations: { readOnlyHint: action === 'history' || action === 'state', destructiveHint: false },
+  annotations: { readOnlyHint: ['history', 'state', 'original'].includes(action), destructiveHint: false },
   inputSchema: { type: 'object' as const, properties: {}, additionalProperties: true },
   _meta: { ui: { visibility: ['app'] }, timeoutMs: 190000 },
 }))
@@ -29,7 +29,11 @@ export async function act(
   sessionId(id)
   let message: string | undefined
   let before: number | undefined
+  let original: string | undefined
   switch (action) {
+    case 'original':
+      original = store.original(id, z.int().positive().parse(args.seq))
+      break
     case 'state':
       break
     case 'history':
@@ -52,8 +56,14 @@ export async function act(
             Buffer.from(sealed, 'base64'),
           ).toString('utf8')
         : ref
-      saveProvider(store, providerSchema.parse(args.provider), credential)
+      const clearCredential = z.boolean().optional().parse(args.clearCredential)
+      saveProvider(store, providerSchema.parse(args.provider), credential, clearCredential)
       message = '已保存供应商设置'
+      break
+    }
+    case 'delete': {
+      deleteProvider(store, z.string().min(1).max(256).parse(args.providerId), id)
+      message = '已删除供应商'
       break
     }
     case 'import':
@@ -67,14 +77,22 @@ export async function act(
     default:
       throw Error('Unknown action')
   }
-  if (['select', 'save', 'import'].includes(action)) notify?.(id, 'changed')
+  if (['select', 'save', 'delete', 'import'].includes(action)) notify?.(id, 'changed')
   const c = config(store)
   const keys = secrets(store)
   const state = store.state(id)
+  const selection = current(c, id)
+  const eligibility = eligibilityOf(store, id, c, selection, state)
+  if (action === 'test' && message === '连接成功' && eligibility === 'same_model') {
+    message = '连接成功，但顾问与当前主模型没有独立的推理档位，实际咨询不可用。'
+  }
   return {
     publicKey,
-    selection: current(c, id),
-    providers: c.providers.map((p) => ({ ...p, hasKey: !!resolveKey(keys[p.id]) })),
+    selection,
+    eligibility,
+    ...store.summary(id),
+    original,
+    providers: c.providers.map((p) => ({ ...p, hasKey: !!resolveKey(keys[p.id])?.trim() })),
     history: store.history(id, before),
     busy: !!(state.busy || state.testing),
     source: state.source,

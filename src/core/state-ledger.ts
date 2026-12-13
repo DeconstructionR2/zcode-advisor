@@ -23,15 +23,24 @@ export function digest(value: string) {
 }
 export type State = {
   turn: number
+  rev?: number
   steps: number
   boundaries: string[]
   compacted?: boolean
   guidanceInjected?: boolean
   probe?: { first: string; count: number; marker: string }
-  busy?: { owner: string; until: number; turn: number }
+  controlTurn?: boolean
+  busy?: { owner: string; until: number; turn: number; kind?: Kind; reserved?: number; compacted?: boolean }
   testing?: { owner: string; until: number; turn: number }
   main?: { provider: string; model: string; effort?: string }
   source?: 'sqlite' | 'sidecar'
+}
+export function releaseReview(state: State) {
+  if (state.busy?.turn === state.turn) {
+    state.steps += state.busy.reserved ?? 0
+    if (state.busy.compacted) state.compacted = true
+  }
+  delete state.busy
 }
 export type Audit = {
   at: number
@@ -42,6 +51,8 @@ export type Audit = {
   duration: number
   outcome: string
   text: string
+  hasOriginal?: boolean
+  original?: string
   source?: string
   usage?: { input: number; output: number; cached: number }
 }
@@ -61,6 +72,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS pending(call TEXT PRIMARY KEY, id TEXT, cwd TEXT, question TEXT, ts INTEGER);
       CREATE TABLE IF NOT EXISTS audit(seq INTEGER PRIMARY KEY, id TEXT, entry TEXT);
       CREATE INDEX IF NOT EXISTS audit_session ON audit(id, seq);
+      CREATE TABLE IF NOT EXISTS audit_original(seq INTEGER PRIMARY KEY REFERENCES audit(seq) ON DELETE CASCADE, text TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS seen(id TEXT, call TEXT, PRIMARY KEY(id,call));`)
   }
   file(name: string) {
@@ -131,7 +143,7 @@ export class Store {
   state(id: string): State {
     const row = this.db.prepare('SELECT state FROM sessions WHERE id=?').get(sessionId(id))
     const state: State = row ? JSON.parse(String(row.state)) : { turn: 0, steps: 0, boundaries: [] }
-    if (state.busy && state.busy.until < Date.now()) delete state.busy
+    if (state.busy && state.busy.until < Date.now()) releaseReview(state)
     if (state.testing && state.testing.until < Date.now()) delete state.testing
     return state
   }
@@ -142,6 +154,33 @@ export class Store {
       this.db.prepare('INSERT OR REPLACE INTO sessions VALUES (?,?)').run(id, JSON.stringify(state))
       return result
     })
+  }
+  // Called inside the lease completion transaction. Keep large originals out of
+  // paged results and the five-second UI refresh, and scope every read by id.
+  appendAudit(id: string, { original, ...entry }: Audit) {
+    if (original && original !== entry.text) entry.hasOriginal = true
+    const { lastInsertRowid } = this.db.prepare('INSERT INTO audit(id,entry) VALUES (?,?)').run(sessionId(id), JSON.stringify(entry))
+    if (entry.hasOriginal && original) this.db.prepare('INSERT INTO audit_original(seq,text) VALUES (?,?)').run(lastInsertRowid, original)
+  }
+  original(id: string, seq: number) {
+    const row = this.db.prepare(`SELECT o.text FROM audit a JOIN audit_original o USING(seq)
+      WHERE a.id=? AND a.seq=?`).get(sessionId(id), seq)
+    if (typeof row?.text !== 'string') throw Error('Original unavailable')
+    return row.text
+  }
+  summary(id: string) {
+    const row = this.db.prepare(`SELECT count(*) calls, total(json_extract(entry,'$.duration')) duration,
+        total(json_extract(entry,'$.usage.input')) input, total(json_extract(entry,'$.usage.output')) output,
+        total(json_extract(entry,'$.usage.cached')) cached, count(json_extract(entry,'$.usage')) reported
+        FROM audit WHERE id=?`).get(sessionId(id))!
+    const latest = this.db.prepare(`SELECT json_extract(entry,'$.text') AS text FROM audit
+        WHERE id=? AND json_extract(entry,'$.kind')!='test' AND json_extract(entry,'$.outcome') IN ('advice','truncated')
+        AND length(trim(json_extract(entry,'$.text')))>0 ORDER BY seq DESC LIMIT 1`).get(id)
+    return {
+      totals: { calls:Number(row.calls), duration:Number(row.duration), input:Number(row.input),
+        output:Number(row.output), cached:Number(row.cached), reported:Number(row.reported) },
+      latestAdvice: String(latest?.text ?? ''),
+    }
   }
   history(id: string, before = Number.MAX_SAFE_INTEGER) {
     return this.db

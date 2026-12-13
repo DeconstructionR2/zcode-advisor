@@ -1,13 +1,25 @@
 import { observe, owner } from './anchors.ts'
-import { mount } from '../src/ui/controls.ts'
+import { mount, selectionInfo } from '../src/ui/controls.ts'
 import type { Call, View } from '../src/ui/contract.ts'
 
 const css = `
 :host{display:inline-flex;align-items:center;flex:none;position:relative;font:inherit}
-#signal{display:inline-flex;gap:4px;align-items:center;height:26px;border:0;background:transparent;border-radius:7px;padding:0 6px;font:inherit;color:var(--color-foreground-subtle,GrayText);cursor:pointer}
+#signal{
+  --unit:var(--spacing,.25rem);
+  display:inline-flex;align-items:center;gap:var(--unit);box-sizing:border-box;
+  min-block-size:calc(7 * var(--unit));padding:0 calc(2 * var(--unit));
+  font:inherit;font-size:var(--text-ui-base,var(--ui-font-size,1rem));line-height:1.5;
+  color:var(--color-foreground,CanvasText);background:transparent;border:1px solid transparent;
+  border-radius:var(--radius-lg,.5rem);cursor:pointer;
+}
 #signal:hover,#signal:focus-visible{background:var(--color-hover,ButtonFace)}
 #signal.active{color:var(--color-primary,Highlight)}
-#signal span:not(:empty){font-size:10px;font-weight:550;max-width:6em;text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
+#signal.issue{color:var(--color-warning,var(--color-foreground-subtle,GrayText))}
+#signal svg{width:1.25em;height:1.25em;flex:none}
+#signal:not(.active):not(.issue) svg{color:var(--color-foreground-subtle,GrayText)}
+#signal span{max-width:8em;text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
+#signal:focus-visible{outline:2px solid var(--color-primary,Highlight);outline-offset:1px}
+#signal:has(+ #popover:popover-open){background:var(--color-hover,ButtonFace)}
 #signal.busy svg{animation:review 1.25s ease-in-out infinite}
 @keyframes review{50%{opacity:.38;transform:scale(.84)}}
 @media(prefers-reduced-motion:reduce){#signal.busy svg{animation:none}#signal.busy{border:1px solid currentColor}}
@@ -31,7 +43,7 @@ export function install({ port, token }: Descriptor, version: string) {
     shadow.innerHTML = `<style>${css}</style><button type="button" id="signal" aria-label="Advisor" aria-haspopup="dialog">
       <svg width="19" height="19" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
         <circle cx="12" cy="12" r="2.4"/><path d="M7.2 7.3a6.8 6.8 0 0 0 0 9.4m9.6 0a6.8 6.8 0 0 0 0-9.4M4.3 4.5a10.7 10.7 0 0 0 0 15m15.4 0a10.7 10.7 0 0 0 0-15"/>
-      </svg><span></span></button><div id="popover" popover="auto" role="dialog" aria-label="顾问设置"><div></div></div>`
+      </svg><span>顾问</span></button><div id="popover" popover="auto" role="dialog" aria-label="顾问设置"><div></div></div>`
     const button = shadow.querySelector('button')!
     const badge = button.querySelector('span')!
     const pop = shadow.querySelector<HTMLElement>('#popover')!
@@ -41,17 +53,29 @@ export function install({ port, token }: Descriptor, version: string) {
     } else button.setAttribute('popovertarget', 'popover')
     let disposed = false
     function paint(view: View) {
-      const { mode, model, effort } = view.selection
+      const { mode } = view.selection
+      const { model, effective, eligibility } = selectionInfo(view)
       const enabled = mode !== 'off'
-      button.classList.toggle('active', enabled)
+      const ready = enabled && eligibility === 'ready'
+      const issue = enabled && !ready
+      button.classList.toggle('active', ready)
+      button.classList.toggle('issue', issue)
       button.classList.toggle('busy', view.busy)
-      badge.textContent = enabled ? (model ?? mode) : ''
-      button.title =
-        'Advisor: ' +
-        (enabled
-          ? `${[model, effort].filter(Boolean).join(' · ')} (${mode[0].toUpperCase() + mode.slice(1)})`
-          : 'Off') +
-        (view.busy ? ' · Reviewing…' : '')
+      const name = model?.id ?? view.selection.model
+      const modeLabel = mode[0].toUpperCase() + mode.slice(1)
+      if (!enabled) {
+        badge.textContent = '顾问'
+        button.title = 'Advisor: Off'
+      } else if (issue) {
+        const reason =
+          eligibility === 'missing_model' || eligibility === 'missing_key' ? '待配置' : '不可用'
+        badge.textContent = `顾问 · ${reason}`
+        button.title = `Advisor: ${reason}${name ? ` (${name})` : ''} (${modeLabel})`
+      } else {
+        badge.textContent = name ? `顾问 · ${name}` : '顾问'
+        button.title = `Advisor: ${[name, effective].filter(Boolean).join(' · ')} (${modeLabel})`
+      }
+      if (view.busy) button.title += ' · Reviewing…'
       button.setAttribute('aria-label', button.title)
     }
     let sequence = 0

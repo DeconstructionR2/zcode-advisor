@@ -6,7 +6,8 @@ import http from 'node:http'
 import https from 'node:https'
 import { Readable } from 'node:stream'
 import { test, type TestContext } from 'node:test'
-import { request } from '../src/core/provider-client.ts'
+import { distinctEffort, request } from '../src/core/provider-client.ts'
+import { canAdvise, capabilities } from '../src/core/reasoning.ts'
 import type { Block, Effort, Model, Protocol, Provider } from '../src/core/types.ts'
 
 const marker = randomUUID()
@@ -142,6 +143,7 @@ test('Chat preserves block order, pins DNS but keeps Host and TLS identity', asy
   assert.deepEqual(await call('chat', { effort: 'high' }), {
     text: 'final',
     usage: { input: 100, output: 5, cached: 80 },
+    usageReported: true,
   })
   assert.equal(w.lookups, 2)
   assert.equal(w.requests, 1)
@@ -191,6 +193,7 @@ test('Responses uses typed inputs and only visible assistant output', async (t) 
   assert.deepEqual(await call('responses', { baseURL: base + 'chat/completions', effort: 'xhigh' }), {
     text: 'ab',
     usage: { input: 34, output: 8, cached: 13 },
+    usageReported: true,
   })
   assert.equal(w.path, '/gateway/v1/responses')
   assert.equal(w.auth, 'bearer')
@@ -230,6 +233,7 @@ test('Messages protocols apply explicit cache boundaries and normalize reads and
     assert.deepEqual(await call(protocol, { baseURL, effort: 'max' }), {
       text: 'answer',
       usage: { input: 20, output: 4, cached: 10 },
+      usageReported: true,
     })
     assert.equal(w.auth, 'messages')
     assert.equal(w.path, protocol === 'anthropic' ? '/gateway/v1/messages' : '/anthropic/v1/messages')
@@ -265,6 +269,7 @@ test('MiniMax and Kimi: thinking switches, explicit effort, no image leakage', a
   assert.deepEqual(await call('minimax', { effort: 'xhigh', model: { supportsImages: false } }), {
     text: 'ok',
     usage: { input: 8, output: 0, cached: 5 },
+    usageReported: true,
   })
   assert.equal(w.body.reasoning_effort, 'xhigh')
   assert.equal(w.body.reasoning_split, true)
@@ -302,7 +307,7 @@ test('Gemini POST uses header auth, encoded model, thought-free parts and comple
       model: { id: 'models/gemini-3' },
       effort: 'high',
     }),
-    { text: 'visible', usage: { input: 30, output: 9, cached: 10 } },
+    { text: 'visible', usage: { input: 30, output: 9, cached: 10 }, usageReported: true },
   )
   assert.equal(w.auth, 'google')
   assert.equal(w.path, '/v1beta/models/gemini-3:generateContent')
@@ -470,6 +475,7 @@ test('length limits flag valid partial advice without returning reasoning', asyn
       text: 'partial',
       truncated: true,
       usage: { input: 0, output: 0, cached: 0 },
+      usageReported: false,
     })
   }
 })

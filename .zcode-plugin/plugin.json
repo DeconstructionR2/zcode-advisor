@@ -1,7 +1,7 @@
 {
   "name": "zcode-advisor",
   "description": "Consult an independent model or review work automatically before delivery.",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "commands": "./commands",
   "ui": {
     "surfaces": [
@@ -18,7 +18,7 @@
     "advisor": {
       "type": "stdio",
       "command": "node",
-      "args": ["--disable-warning=ExperimentalWarning", "${ZCODE_PLUGIN_ROOT}/dist/server.mjs"],
+      "args": ["--disable-warning=ExperimentalWarning", "${ZCODE_PLUGIN_ROOT}/dist/server.mjs", "--composer"],
       "timeoutMs": 190000,
       "alwaysLoad": true
     }

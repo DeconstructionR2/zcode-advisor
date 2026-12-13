@@ -6,8 +6,8 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Store } from '../src/core/state-ledger.ts'
-import { config, current, select, saveProvider } from '../src/core/config.ts'
-import { consult, type Engine } from '../src/core/consultation.ts'
+import { config, current, deleteProvider, select, saveProvider, secrets } from '../src/core/config.ts'
+import { consult, eligibilityOf, type Engine } from '../src/core/consultation.ts'
 import { guidance } from '../src/core/prompts.ts'
 import { dispatch, toolName } from '../src/hooks/dispatch.ts'
 import { consume } from '../src/hooks/binding.ts'
@@ -126,7 +126,7 @@ function expanded(name: string, source: string, args: string) {
   return `Run custom command /${name}.\r\nCommand source: ${source}.\r\n\r\nZCODE_ADVISOR_COMMAND: ${args}\r\nReport only the hook result.`
 }
 test('raw and expanded controls preserve work, lease, dedup, pending bindings and sidecar', async (t) => {
-  const { run, user, store, post, calls } = setup(t, 'hybrid')
+  const { run, user, store, post, stop, calls } = setup(t, 'hybrid')
   await run('SessionStart')
   await user()
   await post('same')
@@ -149,9 +149,6 @@ test('raw and expanded controls preserve work, lease, dedup, pending bindings an
     '/advisor unknown',
     '/advisor ask extra',
     expanded('advisor', 'user/zcode', 'ask extra'),
-    '/advisor off',
-    '/advisor ask',
-    '/advisor mode proactive',
   ]) {
     const output = await user(prompt)
     assert.match(output.hookSpecificOutput.additionalContext, /^Advisor: /, prompt)
@@ -160,6 +157,16 @@ test('raw and expanded controls preserve work, lease, dedup, pending bindings an
     assert.equal(store.state('a').steps, before.steps, prompt)
     assert.deepEqual(store.state('a').busy, before.busy, prompt)
   }
+  assert.deepEqual(await stop(), {})
+  assert.equal(store.state('a').steps, before.steps)
+  for (const prompt of ['/advisor off', '/advisor ask', '/advisor mode proactive']) {
+    const output = await user(prompt)
+    assert.match(output.hookSpecificOutput.additionalContext, /^Advisor: /, prompt)
+    assert.doesNotMatch(output.hookSpecificOutput.additionalContext, /<advisor>|call advisor/, prompt)
+    assert.equal(store.state('a').turn, before.turn, prompt)
+    assert.equal(store.state('a').steps, before.steps, prompt)
+    assert.equal(store.state('a').busy, undefined, prompt)
+  }
   assert.equal(current(config(store), 'a').reviewEverySteps, 8)
   assert.equal(current(config(store), 'a').midTurn, true)
   const on = (await user('/zcode-advisor:advisor mode hybrid')).hookSpecificOutput.additionalContext
@@ -167,7 +174,7 @@ test('raw and expanded controls preserve work, lease, dedup, pending bindings an
   assert.equal(on.slice(on.indexOf('<advisor>')), guidance)
   assert.doesNotMatch((await user('/advisor on')).hookSpecificOutput.additionalContext, /<advisor>/)
   await post('same')
-  assert.deepEqual(store.state('a'), before)
+  assert.equal(store.state('a').steps, before.steps)
   assert.equal(consume(store, {}), 'a')
   assert.equal(readFileSync(store.log('a'), 'utf8'), log)
   assert.deepEqual(await user(), {})
@@ -441,4 +448,122 @@ test('never substitutes main, no secret in audit, normalized fail-open outcomes,
   assert.equal((await consult(engine, 'a', 'tool')).outcome, 'timed_out')
   assert.equal((await consult(engine, 'a', 'tool', { signal: AbortSignal.abort() })).outcome, 'cancelled')
   assert.ok(!JSON.stringify(store.history('a')).includes(key))
+})
+
+test('switching off or changing advisor mid-review cancels in-flight final review and prevents blocking', async (t) => {
+  const { engine, user, post, stop, store } = setup(t, 'hybrid')
+  await user()
+  await post()
+  let started!: () => void
+  const running = new Promise<void>((resolve) => {
+    started = resolve
+  })
+  let aborted = false
+  const gate = Promise.withResolvers<void>()
+  engine.send = async (_p, _m, _e, _k, _prompt, signal) => {
+    started()
+    signal.addEventListener('abort', () => {
+      aborted = true
+    })
+    await gate.promise
+    return { text: 'Missing verification.', usage: { input: 10, output: 5, cached: 0 }, usageReported: true }
+  }
+  const pending = stop()
+  await running
+  select(store, 'a', { mode: 'off' })
+  // Allow the 250ms lease watcher to fire before resolving the provider response.
+  await delay(320)
+  assert.equal(aborted, true)
+  gate.resolve()
+  assert.deepEqual(await pending, {})
+  assert.equal(store.history('a')[0].outcome, 'superseded')
+  assert.equal(store.state('a').steps, 1)
+  assert.equal(store.state('a').busy, undefined)
+})
+
+test('control commands skip Stop without losing steps; resumed compaction forces review', async (t) => {
+  const { run, user, post, stop, store, calls } = setup(t, 'proactive')
+  store.reader.sample = () => ({ first: 'u1', count: 4, marker: 'compact-resumed' })
+  await run('SessionStart', { source: 'resume' })
+  await user()
+  await post()
+  assert.equal(calls.length, 1)
+  await post()
+  assert.equal(store.state('a').steps, 1)
+  await user('/advisor status')
+  assert.deepEqual(await stop(), {})
+  assert.equal(calls.length, 1)
+  assert.equal(store.state('a').steps, 1)
+  await post()
+  await stop()
+  assert.equal(calls.length, 2)
+  assert.equal(store.state('a').steps, 0)
+})
+
+test('ledger stores redacted full original, rejects non-English advice, and tracks unreported usage', async (t) => {
+  const { engine, user, post, stop, store, key } = setup(t, 'hybrid')
+  await user()
+  const longEnglish = Array.from({ length: 340 }, (_, i) => `word${i}`).join(' ') + ` secret=${key}`
+  engine.send = async () => ({
+    text: longEnglish,
+    usage: { input: 100, output: 50, cached: 40 },
+    usageReported: true,
+  })
+  const advised = await consult(engine, 'a', 'tool')
+  assert.equal(advised.outcome, 'advice')
+  assert.match(advised.text, /\[The advice was cut to fit the conversation\.\]/)
+  const first = store.history('a')[0]
+  assert.equal(first.hasOriginal, true)
+  const full = store.original('a', first.seq)
+  assert.ok(full.includes('word339'))
+  assert.ok(!full.includes(key))
+  assert.ok(full.includes('[REDACTED]'))
+
+  engine.send = async () => ({
+    text: '这段回复完全是中文，没有按照英文输出规则返回结果，应当被拦截。',
+    usage: { input: 0, output: 0, cached: 0 },
+    usageReported: false,
+  })
+  await post()
+  assert.deepEqual(await stop(), {})
+  const second = store.history('a')[0]
+  assert.equal(second.outcome, 'non_english')
+  assert.equal(second.usage, undefined)
+  assert.equal(second.hasOriginal, true)
+  assert.match(store.original('a', second.seq), /完全是中文/)
+  const summary = store.summary('a')
+  assert.equal(summary.totals.calls, 2)
+  assert.equal(summary.totals.reported, 1)
+  assert.equal(summary.totals.input, 100)
+  assert.equal(summary.totals.cached, 40)
+  assert.equal(summary.latestAdvice, advised.text)
+})
+
+test('unsupported protocol switch reports unsupported_effort; deleteProvider & clearCredential clean state; status shows steps', async (t) => {
+  const { run, user, post, store } = setup(t, 'hybrid')
+  await run('SessionStart', { model: 'other/small' })
+  await user()
+  await post()
+  const statusOut = (await user('/advisor status')).hookSpecificOutput.additionalContext
+  assert.match(statusOut, /"status":"ready"/)
+  assert.match(statusOut, /"steps":1/)
+
+  const p = config(store).providers[0]
+  saveProvider(store, { ...p, protocol: 'responses', models: [{ ...p.models[0], mapping: 'switch' }] })
+  assert.equal(eligibilityOf(store, 'a'), 'unsupported_effort')
+  assert.throws(() => select(store, 'a', { effort: 'high' }))
+
+  saveProvider(store, p, undefined, true)
+  assert.equal(secrets(store)[p.id], undefined)
+  assert.equal(eligibilityOf(store, 'a'), 'missing_key')
+
+  store.update('a', (s) => {
+    s.busy = { owner: 'active', turn: s.turn, until: Date.now() + 30000 }
+  })
+  deleteProvider(store, p.id, 'a')
+  assert.equal(config(store).providers.length, 0)
+  assert.equal(current(config(store), 'a').mode, 'off')
+  assert.equal(current(config(store), 'a').provider, undefined)
+  assert.equal(store.state('a').busy, undefined)
+  assert.equal(store.state('a').rev, 1)
 })

@@ -1,10 +1,17 @@
 import { post } from './network.ts'
+import { reasoning } from './reasoning.ts'
 import type { Block, Effort, Model, Protocol, Provider } from './types.ts'
 
+export { distinctEffort } from './reasoning.ts'
+
 type Prompt = { system: string; blocks: Block[] }
-type Advice = { text: string; usage: { input: number; output: number; cached: number }; truncated?: boolean }
+type Advice = {
+  text: string
+  usage: { input: number; output: number; cached: number }
+  usageReported?: boolean
+  truncated?: boolean
+}
 type Failure = 'rate_limited' | 'overflow' | 'timeout' | 'cancelled' | 'unavailable' | 'failed' | 'withheld'
-const budgets = { low: 1024, medium: 4096, high: 8192, xhigh: 16384, max: 24576 }
 
 /**
  * baseURL is an API prefix, not an origin to which we always add /v1.
@@ -50,59 +57,6 @@ function auth(protocol: Protocol, key: string): Record<string, string> {
     return { 'x-api-key': key, 'anthropic-version': '2023-06-01' }
   }
   return { authorization: `Bearer ${key}` }
-}
-
-/**
- * No selected effort or mapping=none leaves thinking to the service.
- * effort (default): Chat reasoning_effort, Responses reasoning.effort,
- * Messages adaptive + output_config.effort, Gemini thinkingLevel (2.x: budget).
- * thinking: switch only for Chat (Kimi default) and MiniMax; token budgets
- * for Claude and Gemini. Responses has only the native effort field.
- */
-function reasoningMode(protocol: Protocol, model: Model) {
-  if (model.mapping === 'none') return 'none'
-  if (protocol === 'responses') return 'effort'
-  const thinking = (model.mapping ?? (protocol === 'kimi' ? 'thinking' : 'effort')) === 'thinking'
-  if (protocol === 'gemini') return thinking || /gemini-2\./i.test(model.id) ? 'budget' : 'level'
-  if (thinking) return protocol === 'anthropic' ? 'budget' : 'switch'
-  return 'effort'
-}
-
-function geminiLevel(effort: string) {
-  return effort === 'xhigh' || effort === 'max' ? 'HIGH' : effort.toUpperCase()
-}
-
-// A boolean thinking switch is not an independent effort tier. Use the same
-// mapping as the wire payload, including Gemini's collapsed HIGH levels.
-export function distinctEffort(protocol: Protocol, model: Model, effort?: Effort, main?: string) {
-  const mode = reasoningMode(protocol, model)
-  if (!effort || !model.efforts.includes(effort) || mode === 'none' || mode === 'switch') return false
-  const current = main?.trim().toLowerCase()
-  if (!current || !Object.hasOwn(budgets, current)) return ['high', 'xhigh', 'max'].includes(effort)
-  return mode === 'level' ? geminiLevel(current) !== geminiLevel(effort) : current !== effort
-}
-
-function reasoning(protocol: Protocol, model: Model, effort?: Effort) {
-  const mode = reasoningMode(protocol, model)
-  if (!effort || mode === 'none' || !model.efforts.includes(effort)) return {}
-  const budget = budgets[effort]
-  if (protocol === 'responses') return { reasoning: { effort } }
-  if (protocol === 'gemini') {
-    const thinkingConfig =
-      mode === 'budget' ? { thinkingBudget: budget } : { thinkingLevel: geminiLevel(effort) }
-    return { generationConfig: { thinkingConfig } }
-  }
-  if (mode === 'budget') {
-    return { thinking: { type: 'enabled', budget_tokens: budget }, max_tokens: budget + 4096 }
-  }
-  if (mode === 'switch') {
-    return { thinking: { type: protocol.startsWith('minimax') ? 'adaptive' : 'enabled' } }
-  }
-  if (protocol === 'anthropic' || protocol === 'minimax-anthropic') {
-    const auto = /^claude-(?:(?:opus|sonnet|fable|mythos)-5|mythos-preview)(?:\[1m\])?$/i.test(model.id)
-    return { ...(!auto && { thinking: { type: 'adaptive' } }), output_config: { effort } }
-  }
-  return { reasoning_effort: effort }
 }
 
 function payload(protocol: Protocol, model: Model, effort: Effort | undefined, prompt: Prompt) {
@@ -158,9 +112,6 @@ function list(value: unknown) {
 }
 function string(value: unknown): string {
   return typeof value === 'string' ? value : ''
-}
-function count(value: unknown): number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : 0
 }
 
 function failure(status: number, data: Record<string, unknown>, raw: string): Failure | undefined {
@@ -245,6 +196,12 @@ function parse(protocol: Protocol, model: string, status: number, body: string):
   if (!matchesModel(model, data.model) || !matchesModel(model, data.modelVersion))
     throw new Error('unavailable')
   const usage = record(data.usage)
+  let usageReported = false
+  function count(value: unknown): number {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) return 0
+    usageReported = true
+    return value
+  }
   let truncated = false
   let text: string
   let input: number
@@ -323,7 +280,7 @@ function parse(protocol: Protocol, model: string, status: number, body: string):
     )
   }
   if (!text.trim()) throw new Error('failed')
-  return { text: text.trim(), usage: { input, output, cached }, ...(truncated && { truncated: true }) }
+  return { text: text.trim(), usage: { input, output, cached }, usageReported, ...(truncated && { truncated: true }) }
 }
 
 /** Caller owns the whole-call deadline: pass AbortSignal.timeout(ms) or

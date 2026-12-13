@@ -4,7 +4,7 @@ import { mount } from './controls.ts'
 
 const root = document.getElementById('app')!
 const app = new App(
-  { name: 'zcode-advisor', version: '0.1.1' },
+  { name: 'zcode-advisor', version: '0.2.0' },
   { availableDisplayModes: ['fullscreen'] },
   { autoResize: false },
 )
@@ -33,6 +33,7 @@ function applyContext(context: ReturnType<typeof app.getHostContext>) {
 }
 
 let snapshot: string | undefined
+let lastBusy = false
 const call: Call = async (action, args) => {
   // SDK 1.x retains the abort listener after a successful call. Don't let every
   // completed poll retain its payload or emit a cancellation during teardown.
@@ -46,7 +47,9 @@ const call: Call = async (action, args) => {
       try {
         const { contents } = await app.readServerResource({ uri: snapshot }, { signal: request.signal })
         if (!('text' in contents[0])) throw Error('Invalid state')
-        return JSON.parse(contents[0].text) as View
+        const view = JSON.parse(contents[0].text) as View
+        lastBusy = view.busy
+        return view
       } catch (error) {
         snapshot = undefined
         throw error
@@ -67,17 +70,25 @@ const call: Call = async (action, args) => {
     }
     if (typeof data.snapshot === 'string' && app.getHostCapabilities()?.serverResources)
       snapshot = data.snapshot
-    return data as View
+    const view = data as View
+    lastBusy = view.busy
+    return view
   } finally {
     lifetime.signal.removeEventListener('abort', cancel)
   }
 }
 
+function schedule() {
+  window.clearTimeout(timer)
+  if (lifetime.signal.aborted) return
+  timer = window.setTimeout(poll, lastBusy ? 1500 : 3000)
+}
 function poll() {
-  if (snapshot && !document.hidden) void controls?.refresh()
+  if (snapshot && !document.hidden) void controls?.refresh().finally(schedule)
+  else schedule()
 }
 function dispose() {
-  window.clearInterval(timer)
+  window.clearTimeout(timer)
   lifetime.abort()
   controls?.dispose()
   controls = undefined
@@ -99,7 +110,8 @@ async function connect() {
   }
   controls = mount(root, call, false)
   document.addEventListener('visibilitychange', poll, { signal: lifetime.signal })
-  timer = window.setInterval(poll, 5000)
+  window.addEventListener('focus', poll, { signal: lifetime.signal })
+  schedule()
 }
 void connect().catch(() => {
   if (!lifetime.signal.aborted)

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { config, saveProvider, secrets, select } from '../src/core/config.ts'
 import { importProviders } from '../src/core/importer.ts'
+import { capabilities, reasoning } from '../src/core/reasoning.ts'
 import { Store } from '../src/core/state-ledger.ts'
 
 function fixture(t: TestContext) {

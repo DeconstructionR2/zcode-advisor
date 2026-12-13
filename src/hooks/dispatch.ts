@@ -12,24 +12,22 @@ function context(h: Hook, text?: string) {
     ? { hookSpecificOutput: { hookEventName: h.hook_event_name, additionalContext: text.slice(0, 10000) } }
     : {}
 }
-function updateProbe(state: State, sample: State['probe']) {
-  if (!sample) return false
+function updateProbe(state: State, sample: State['probe'], compact = false) {
   const prev = state.probe
-  state.probe = sample
-  if (
-    (sample.marker && sample.marker !== prev?.marker) ||
-    (prev && (sample.first !== prev.first || sample.count < prev.count))
-  ) {
+  if (sample) state.probe = sample
+  if (compact || (sample && ((sample.marker && sample.marker !== prev?.marker) ||
+    (prev && (sample.first !== prev.first || sample.count < prev.count))))) {
     state.guidanceInjected = false
-    return true
+    state.steps = 0
+    state.compacted = true
+    state.boundaries = []
   }
-  return false
 }
 function takeGuidance(store: Store, h: Hook, state: State) {
   const s = current(config(store), h.session_id)
   // Without mid-turn checks, detect silent compaction here rather than on every tool call.
   if (h.hook_event_name === 'SessionStart' || (toolMode(s) && !midTurn(s)))
-    updateProbe(state, store.reader.sample(store.home, h.session_id))
+    updateProbe(state, store.reader.sample(store.home, h.session_id), h.hook_event_name === 'SessionStart' && h.source === 'compact')
   if (!toolMode(s) || state.guidanceInjected) return
   state.guidanceInjected = true
   return guidance
@@ -79,14 +77,7 @@ export async function dispatch(engine: Engine, h: Hook, signal?: AbortSignal) {
     case 'SessionStart': {
       freeze(store, id)
       record(store, h)
-      const instruction = store.update(id, (state) => {
-        if (h.source === 'compact') {
-          state.steps = 0
-          state.compacted = true
-          state.guidanceInjected = false
-        }
-        return takeGuidance(store, h, state)
-      })
+      const instruction = store.update(id, (state) => takeGuidance(store, h, state))
       return context(h, instruction)
     }
     case 'PreToolUse':
@@ -94,7 +85,9 @@ export async function dispatch(engine: Engine, h: Hook, signal?: AbortSignal) {
     case 'UserPromptSubmit': {
       const result = command(engine, id, h.prompt)
       const instruction = store.update(id, (state) => {
-        if (!result || result.ask) {
+        if (result && !result.ask) state.controlTurn = true
+        else {
+          delete state.controlTurn
           state.steps = 0
           state.turn++
           delete state.busy
@@ -118,6 +111,9 @@ export async function dispatch(engine: Engine, h: Hook, signal?: AbortSignal) {
     store.db.prepare('DELETE FROM pending WHERE call=?').run(digest(`${id}:${h.tool_use_id}`))
     return {}
   }
+  // App-only reads, edits and connection tests are never work steps. Never
+  // capture the settings payload even if a host also sends their Post hooks.
+  if (!stop && h.tool_name?.startsWith(`${toolName}_`)) return {}
   const s = current(config(store), id)
   const sample = !stop && midTurn(s) ? store.reader.sample(store.home, id) : undefined
   const due = store.update(id, (state) => {
@@ -127,14 +123,12 @@ export async function dispatch(engine: Engine, h: Hook, signal?: AbortSignal) {
       !store.db.prepare('INSERT OR IGNORE INTO seen VALUES (?,?)').run(id, h.tool_use_id).changes
     )
       return false
+    if (stop && state.controlTurn) return false
+    if (!stop) delete state.controlTurn
     record(store, h)
     if (!reviewing(s)) return false
     if (stop) return state.steps > 0
-    if (updateProbe(state, sample)) {
-      state.steps = 0
-      state.compacted = true
-      state.boundaries = []
-    }
+    updateProbe(state, sample)
     state.steps++
     return midTurn(s) && (state.compacted || state.steps >= s.reviewEverySteps)
   })

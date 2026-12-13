@@ -10,6 +10,7 @@ import { readFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { act, tools } from './actions.ts'
 import { bridge } from './bridge.ts'
+import { composerLoader } from '../../widget/loader.ts'
 import { startRelay } from '../hooks/relay.ts'
 import { consume } from '../hooks/binding.ts'
 import { consult, unavailable, type Engine } from '../core/consultation.ts'
@@ -31,7 +32,7 @@ const advisor = {
 }
 const shutdown = new AbortController()
 const server = new Server(
-  { name: 'zcode-advisor', version: '0.1.1' },
+  { name: 'zcode-advisor', version: '0.2.0' },
   { capabilities: { tools: {}, resources: {} } },
 )
 const engine: Engine = { store: new Store() }
@@ -124,7 +125,8 @@ try {
   process.stderr.write('Advisor relay unavailable; hooks will use the standalone dispatcher.\n')
 }
 try {
-  await bridge(engine, shutdown.signal)
+  const auto = process.argv.includes('--composer') && process.env.ZCODE_ADVISOR_COMPOSER !== '0'
+  await bridge(engine, shutdown.signal, auto ? composerLoader(shutdown.signal) : undefined)
 } catch {
   process.stderr.write('Advisor widget bridge unavailable; use the Advisor panel.\n')
 }

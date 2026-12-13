@@ -3,7 +3,7 @@ import { join, parse } from 'node:path'
 import type { Block } from './types.ts'
 
 const MAX_IMAGE = 5 * 1024 * 1024
-const MAX_ENCODED = 4 * Math.ceil(MAX_IMAGE / 3) + 128
+export const MAX_ENCODED = 4 * Math.ceil(MAX_IMAGE / 3) + 128
 const MAX_TOTAL = 16 * 1024 * 1024
 const MAX_IMAGES = 12
 
@@ -18,8 +18,15 @@ function imageType(bytes: Buffer): string | undefined {
 
 function decodeImage(value: Buffer | string): Buffer | undefined {
   if (Buffer.isBuffer(value) && imageType(value)) return value
-  const url = typeof value === 'string' ? value : value.toString('latin1')
+  let url = typeof value === 'string' ? value : value.toString('latin1')
   if (url.length > MAX_ENCODED) return
+  // The MCP store without binary writes wraps its data URL in JSON. Never
+  // follow URLs, paths or further references found inside the artifact.
+  if (Buffer.isBuffer(value) && url.startsWith('{')) {
+    const payload = JSON.parse(url)
+    if (payload.type !== 'mcp-image-artifact' || typeof payload.dataUrl !== 'string') return
+    url = payload.dataUrl
+  }
   const header = /^data:(image\/(?:png|jpeg|gif|webp));base64,/i.exec(url)
   if (!header) return
   const data = url.slice(header[0].length)
@@ -53,8 +60,12 @@ export function artifactLoader(home: string, session: string) {
   let files: Map<string, string> | undefined
   let remaining = MAX_TOTAL
   let slots = MAX_IMAGES
+  // Repeated invalid references must not trigger unbounded file reads.
+  let attempts = 256
+  let inspected = 2 * MAX_TOTAL
 
   function artifact(uri: string): Buffer | undefined {
+    if (uri.length > 1024) return
     const ref = /^zcode-artifact:\/\/([^/?#]+)\/([^/?#]+)$/.exec(uri)
     if (
       !ref ||
@@ -81,10 +92,14 @@ export function artifactLoader(home: string, session: string) {
   }
 
   return (mime: string, url: string): Block | undefined => {
-    if (slots === 0 || !remaining || !mime.startsWith('image/') || url.length > MAX_ENCODED) return
+    if (!slots || !remaining || inspected <= 0 || !attempts || url.length > MAX_ENCODED) return
+    if (!/^image\/(?:png|jpeg|gif|webp|\*)$/i.test(mime)) return
+    mime = mime.toLowerCase()
     try {
-      const value = url.startsWith('data:') ? url : artifact(url)
+      attempts--
+      const value = /^data:/i.test(url) ? url : artifact(url)
       if (!value) return
+      inspected -= value.length
       const bytes = decodeImage(value)
       if (!bytes || bytes.length > MAX_IMAGE || bytes.length > remaining) return
       const type = imageType(bytes)

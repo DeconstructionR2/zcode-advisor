@@ -1,5 +1,6 @@
 import { z } from 'zod'
-import { sessionId, type State, type Store } from './state-ledger.ts'
+import { supportsEffort } from './reasoning.ts'
+import { releaseReview, sessionId, type State, type Store } from './state-ledger.ts'
 import type { Provider, Selection } from './types.ts'
 
 const name = z
@@ -35,7 +36,7 @@ export const providerSchema = z.strictObject({
         contextWindow: z.int().min(1024).max(10000000),
         supportsImages: z.boolean(),
         efforts: z.array(effort),
-        mapping: z.enum(['effort', 'thinking', 'none']).optional(),
+        mapping: z.enum(['effort', 'thinking', 'switch', 'none']).optional(),
       }),
     )
     .refine((list) => new Set(list.map((m) => m.id)).size === list.length),
@@ -77,7 +78,7 @@ export function freeze(store: Store, id: string) {
 export function target(c: Config, s: Selection) {
   const provider = c.providers.find((p) => p.id === s.provider)
   const model = provider?.models.find((m) => m.id === s.model)
-  if (!provider || !model || (s.effort && (model.mapping === 'none' || !model.efforts.includes(s.effort))))
+  if (!provider || !model || !supportsEffort(provider.protocol, model, s.effort))
     throw Error('unavailable')
   return { provider, model }
 }
@@ -90,6 +91,19 @@ export function select(store: Store, id: string, patch: Partial<Selection>) {
       delete next.effort
     if (next.mode !== 'off' || patch.provider || patch.model || patch.effort) target(c, next)
     if (state) {
+      const changed = old.provider !== next.provider || old.model !== next.model || old.effort !== next.effort
+      const revokeReview =
+        changed ||
+        old.mode !== next.mode ||
+        (old.mode === 'hybrid' && old.midTurn && !next.midTurn && state.busy?.kind === 'proactive')
+      const revokeTest = changed || next.mode === 'off'
+      if ((revokeReview && state.busy) || (revokeTest && state.testing)) state.rev = (state.rev ?? 0) + 1
+      if (revokeReview) {
+        // Revoke the exact lease in the same critical section as selection. Even
+        // an off/on round trip between two polls must invalidate the old call.
+        releaseReview(state)
+      }
+      if (revokeTest) delete state.testing
       c.sessionOverrides[id] = next
       // The panel can disable and re-enable the tool between two hook events.
       if (next.mode === 'off' || next.mode === 'proactive') state.guidanceInjected = false
@@ -108,7 +122,7 @@ export function resolveKey(value?: string) {
   return env ? process.env[env[1]] : value
 }
 // Never rebind a saved credential to a newly edited origin.
-export function saveProvider(store: Store, input: Provider, credential?: string) {
+export function saveProvider(store: Store, input: Provider, credential?: string, clearCredential = false) {
   const p = providerSchema.parse(input)
   store.atomic(() => {
     const c = config(store)
@@ -117,14 +131,57 @@ export function saveProvider(store: Store, input: Provider, credential?: string)
     if (keys[p.id] && prev?.baseURL !== p.baseURL) throw Error('Use a new provider ID for another endpoint')
     if (prev) Object.assign(prev, p)
     else c.providers.push(p)
-    if (credential?.trim())
+    let secretsChanged = false
+    if (credential?.trim()) {
       keys[p.id] = z
         .string()
         .max(8192)
         .regex(/^[^\r\n]+$/)
         .parse(credential.trim())
+      secretsChanged = true
+    } else if (clearCredential && Object.hasOwn(keys, p.id)) {
+      delete keys[p.id]
+      secretsChanged = true
+    }
     store.write('config.json', c)
-    if (credential?.trim()) store.write('secrets.json', keys)
+    if (secretsChanged) store.write('secrets.json', keys)
+  })
+}
+export function deleteProvider(store: Store, providerId: string, activeSession?: string) {
+  const id = name.parse(providerId)
+  store.atomic(() => {
+    const c = config(store)
+    const index = c.providers.findIndex((x) => x.id === id)
+    if (index < 0) throw Error('Unknown provider')
+    c.providers.splice(index, 1)
+    const reset = (s: Selection) => {
+      if (s.provider !== id) return false
+      s.mode = 'off'
+      delete s.provider
+      delete s.model
+      delete s.effort
+      return true
+    }
+    const defaultReset = reset(c.defaultAdvisor)
+    const affected = new Set<string>()
+    for (const [sid, override] of Object.entries(c.sessionOverrides)) {
+      if (reset(override)) affected.add(sid)
+    }
+    if (activeSession && activeSession !== 'draft' && defaultReset && !c.sessionOverrides[activeSession])
+      affected.add(activeSession)
+    for (const sid of affected) {
+      const state = store.state(sid)
+      if (state.busy || state.testing) state.rev = (state.rev ?? 0) + 1
+      releaseReview(state)
+      delete state.testing
+      state.guidanceInjected = false
+      store.db.prepare('INSERT OR REPLACE INTO sessions VALUES (?,?)').run(sid, JSON.stringify(state))
+    }
+    const keys = secrets(store)
+    const hadKey = Object.hasOwn(keys, id)
+    if (hadKey) delete keys[id]
+    store.write('config.json', c)
+    if (hadKey) store.write('secrets.json', keys)
   })
 }
 export function redactor(store: Store) {

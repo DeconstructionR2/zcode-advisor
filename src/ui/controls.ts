@@ -1,3 +1,4 @@
+import { capabilities, reasoning } from '../core/reasoning.ts'
 import type { Effort, Model, Provider, Selection } from '../core/types.ts'
 import type { Action, Call, View } from './contract.ts'
 
@@ -153,7 +154,7 @@ function dom(doc: Document) {
   return { el, box, button, input, number, label, field, checkbox, option, select, disclosure }
 }
 type UI = ReturnType<typeof dom>
-type Run = (action: Action, args?: Record<string, unknown>) => Promise<boolean>
+type Run = (action: Action, args?: Record<string, unknown>) => Promise<View | undefined>
 function text(node: HTMLElement, value: string) {
   if (node.textContent !== value) node.textContent = value
 }
@@ -167,19 +168,71 @@ function source(value?: string) {
   return value === 'sidecar' ? '备用记录' : value === 'sqlite' ? '会话数据库' : value
 }
 
+// Display the actual wire value, not a catalog alias or a guessed model family.
+function wireOption(protocol: Provider['protocol'], model: Model, level: Effort) {
+  const payload = reasoning(protocol, model, level)
+  if ('generationConfig' in payload && payload.generationConfig) {
+    const config = payload.generationConfig.thinkingConfig
+    if (config.thinkingLevel) return { field: 'thinkingLevel', label: config.thinkingLevel }
+    return { field: 'thinkingBudget', label: `${level} (${config.thinkingBudget})` }
+  }
+  if ('output_config' in payload && payload.output_config) return { field: 'output_config.effort', label: level }
+  if ('thinking' in payload && payload.thinking) {
+    const thinking = payload.thinking
+    if ('budget_tokens' in thinking && thinking.budget_tokens)
+      return { field: 'thinking.budget_tokens', label: `${level} (${thinking.budget_tokens})` }
+    return { field: `thinking.type = ${thinking.type}`, label: '显式开启' }
+  }
+  return { field: 'reasoning' in payload ? 'reasoning.effort' : 'reasoning_effort', label: level }
+}
+
+function capability(protocol: Provider['protocol'], model: Model) {
+  const { kind, levels } = capabilities(protocol, model)
+  const options = levels.map((level) => ({ level, ...wireOption(protocol, model, level) }))
+  const hint = kind === 'none'
+    ? model.mapping === 'none' ? '已设为不传推理参数。' : '当前协议不支持此映射，不传推理参数。'
+    : kind === 'default'
+      ? '未声明推理能力，使用协议默认设置。'
+      : kind === 'switch'
+        ? `仅支持开关，显式开启时发送 ${options[0].field}。协议默认不代表关闭。`
+        : `按 ${options[0].field} 调节，协议默认不传推理参数。`
+  return { kind, options, hint }
+}
+
+export function selectionInfo(view: View) {
+  const { mode, effort } = view.selection
+  const provider = view.providers.find((p) => p.id === view.selection.provider)
+  const model = provider?.models.find((m) => m.id === view.selection.model)
+  const cap = provider && model ? capability(provider.protocol, model) : undefined
+  const effective = provider && model && effort && model.efforts.includes(effort) && cap?.options.length
+    ? wireOption(provider.protocol, model, effort).label : undefined
+  const unsupported = view.eligibility === 'unsupported_effort' || !!(model && effort && !effective)
+  const eligibility = mode === 'off' ? 'off' : !model ? 'missing_model' : !provider?.hasKey ? 'missing_key'
+    : unsupported ? 'unsupported_effort' : view.eligibility ?? 'ready'
+  return { provider, model, cap, effective, unsupported, eligibility }
+}
+
+function tokens(usage?: { input: number; output: number; cached: number }) {
+  if (!usage) return '用量未知（未报告）'
+  const { input, output, cached } = usage
+  const rate = input ? `${Number(((cached / input) * 100).toFixed(1))}%` : '未知'
+  return `输入 ${count(input)} · 输出 ${count(output)} · 缓存命中 ${count(cached)} tokens（命中率 ${rate}）`
+}
+
 function ledger(ui: UI, compact: boolean, run: Run) {
   const { el, box, button, disclosure } = ui
   const section = disclosure(compact ? '打开完整账本与建议' : '本会话账本', !compact, 'section')
   const preview = el('p', 'hint preview')
-  preview.hidden = !compact
-  const totals = el('p', 'hint advice')
+  const totals = el('p', 'hint advice totals')
   const list = el('ol')
   const more = button('加载更早记录', async () => {
     more.disabled = true
     await run('history', { before: cursor })
     more.disabled = false
   })
-  section.append(box('stack', totals, list, more))
+  const summary = box('stack', totals, preview)
+  if (!compact) section.append(summary)
+  section.append(box('stack', list, more))
   const kinds = { tool: '按需咨询', proactive: '巡检', final: '终审', test: '连接测试' }
   const outcomes = new Map(
     Object.entries({
@@ -194,18 +247,51 @@ function ledger(ui: UI, compact: boolean, run: Run) {
       rate_limited: '限流',
       context_overflow: '超出上下文',
       steered: '已中断',
+      superseded: '已被新请求取代',
+      non_english: '非英文回复',
       withheld: '未返回内容',
     }),
   )
   type Entry = View['history'][number]
   const known = new Set<number>()
-  let latest: Entry | undefined, cursor: number | undefined
-  let oldest = Infinity
-  let input = 0,
-    output = 0,
-    cached = 0,
-    elapsed = 0,
-    reported = 0
+  let cursor: number | undefined
+  let oldest = Infinity, newest = 0
+  const loaded = { calls: 0, duration: 0, input: 0, output: 0, cached: 0, reported: 0 }
+  function advice(details: HTMLDetailsElement, entry: Entry) {
+    const { seq, outcome, original } = entry
+    const hasOriginal = entry.hasOriginal || (original && original !== entry.text)
+    const clipped = hasOriginal || entry.text.includes('[The advice was cut to fit the conversation.]')
+    if (entry.kind !== 'test' && (outcome === 'advice' || outcome === 'truncated')) {
+      const label = clipped ? '会话版（已裁剪）' : outcome === 'truncated' ? '模型输出已截断' : '完整建议'
+      details.append(el('p', 'hint', label))
+    }
+    const body = el('p', 'advice', entry.text || (outcome === 'no_concerns' ? 'NO_CONCERNS' : '无正文'))
+    if (entry.text) body.lang = 'en'
+    details.append(body)
+    if (!hasOriginal) return
+
+    const full = el('p', 'advice', original)
+    full.lang = 'en'
+    full.id = `za-original-${seq}`
+    full.hidden = true
+    const toggle = button('查看脱敏原文', async () => {
+      if (toggle.hasAttribute('aria-disabled')) return
+      if (!full.textContent) {
+        toggle.setAttribute('aria-disabled', 'true')
+        text(toggle, '正在读取原文…')
+        const result = await run('original', { seq })
+        toggle.removeAttribute('aria-disabled')
+        if (!result?.original) return text(toggle, '读取原文失败，重试')
+        text(full, result.original)
+      }
+      full.hidden = !full.hidden
+      toggle.setAttribute('aria-expanded', String(!full.hidden))
+      text(toggle, full.hidden ? '查看脱敏原文' : '收起脱敏原文')
+    })
+    toggle.setAttribute('aria-controls', full.id)
+    toggle.setAttribute('aria-expanded', 'false')
+    details.append(toggle, full)
+  }
   function add(entry: Entry) {
     const { seq, at, kind, provider, model, effort, usage, outcome } = entry
     if (known.has(seq)) return
@@ -217,54 +303,57 @@ function ledger(ui: UI, compact: boolean, run: Run) {
       .filter(Boolean)
       .join(' · ')
     details.firstElementChild!.append(el('span', 'hint', meta))
-    const tokens = usage
-      ? `输入 ${count(usage.input)} · 输出 ${count(usage.output)} · 缓存命中 ${count(usage.cached)}`
-      : '未报告用量'
-    const body = el('p', 'advice', entry.text || (outcome === 'no_concerns' ? 'NO_CONCERNS' : '无正文'))
-    body.lang = 'en'
-    details.append(el('p', 'hint', `#${seq} · ${tokens}`), body)
+    details.append(el('p', 'hint', `#${seq} · ${tokens(usage)}`))
+    advice(details, entry)
     row.append(details)
     row.dataset.seq = String(seq)
     if (seq < oldest) {
       oldest = seq
       list.append(row)
-    } else if (latest && seq > latest.seq) list.prepend(row)
+    } else if (seq > newest) list.prepend(row)
     else {
       // A new page may span a gap if the app was hidden for many calls.
       const next = Array.from(list.children).find((node) => Number(node.getAttribute('data-seq')) < seq)
       list.insertBefore(row, next ?? null)
     }
     known.add(seq)
-    if (!latest || seq > latest.seq) {
-      latest = entry
-      text(preview, `最近${kinds[kind]} · ${entry.text || outcomes.get(outcome) || outcome}`)
-    }
-    elapsed += entry.duration
+    newest = Math.max(seq, newest)
+    loaded.calls++
+    loaded.duration += entry.duration
     if (usage) {
-      input += usage.input
-      output += usage.output
-      cached += usage.cached
-      reported++
+      loaded.input += usage.input
+      loaded.output += usage.output
+      loaded.cached += usage.cached
+      loaded.reported++
     }
   }
-  function update(entries: Entry[], older: boolean) {
-    // seq is global across sessions, not a per-session count. Stop only on an empty page.
-    const before = known.size
+  function update(view: View, action: Action) {
+    const { history: entries, latestAdvice } = view
+    const older = action === 'history'
+    // seq is global across sessions, not a per-session count.
     const overlaps = entries.some((e) => known.has(e.seq))
     if (entries.length && (older || !overlaps)) cursor = Math.min(...entries.map((e) => e.seq))
     if (older && !entries.length) cursor = undefined
     for (const entry of entries) add(entry)
-    more.hidden = !cursor || cursor <= 1
-    if (known.size === before && before) return
-    const summary = `已加载 ${known.size} 次 · 总耗时 ${duration(elapsed)}\n输入 ${count(input)} · 输出 ${count(output)} · 缓存命中 ${count(cached)} tokens`
+    more.hidden = !cursor || cursor <= 1 || known.size === view.totals?.calls
+    if (latestAdvice !== undefined || action === 'state')
+      text(preview, latestAdvice?.trim() ? `最近建议 · ${latestAdvice}` : '')
+    if (!view.totals && (older || action === 'original') && sessionTotals) return
+    sessionTotals = view.totals
+    const sum = sessionTotals ?? loaded
+    const scope = sessionTotals ? '本会话' : '已加载'
+    const missing = sum.calls - sum.reported
+    const coverage = missing ? ` · ${count(missing)} 次用量未知` : ''
     text(
       totals,
-      known.size
-        ? summary + (reported < known.size ? `（${known.size - reported} 次未报告用量）` : '')
+      sum.calls
+        ? `${scope} ${count(sum.calls)} 次 · 总耗时 ${duration(sum.duration)}${coverage}\n` +
+          (sum.reported ? `${missing ? '已报告：' : ''}${tokens(sum)}` : '输入、输出和缓存命中率未知')
         : '本会话暂无顾问记录。',
     )
   }
-  return { section, preview, update }
+  let sessionTotals: View['totals']
+  return { section: compact ? box('stack', summary, section) : section, update }
 }
 
 function providerEditor(ui: UI, run: Run) {
@@ -273,7 +362,33 @@ function providerEditor(ui: UI, run: Run) {
   const picker = select('editProvider')
   const edit = button('编辑', () => open(providers.find((p) => p.id === picker.value)))
   const create = button('新增供应商', () => open())
-  const choose = box('stack', field('管理供应商', picker), box('row', edit, create))
+  let armedDelete = ''
+  const removeProvider = button(
+    '删除供应商',
+    async () => {
+      const target = picker.value
+      if (!target) return
+      if (armedDelete !== target) {
+        armedDelete = target
+        text(removeProvider, '确认删除')
+        return
+      }
+      armedDelete = ''
+      text(removeProvider, '删除供应商')
+      removeProvider.disabled = true
+      await run('delete', { providerId: target })
+      removeProvider.disabled = false
+    },
+    'ghost',
+  )
+  function disarmDelete() {
+    if (!armedDelete) return
+    armedDelete = ''
+    text(removeProvider, '删除供应商')
+  }
+  picker.onchange = disarmDelete
+  removeProvider.onblur = disarmDelete
+  const choose = box('stack', field('管理供应商', picker), box('row', edit, create, removeProvider))
   const host = box('stack')
   section.append(choose, host)
   let providers: View['providers'] = []
@@ -296,6 +411,8 @@ function providerEditor(ui: UI, run: Run) {
     }
     picker.parentElement!.hidden = !providers.length
     edit.hidden = !providers.length
+    removeProvider.hidden = !providers.length
+    if (armedDelete && !providers.some((p) => p.id === armedDelete)) disarmDelete()
   }
   function close() {
     clearSecret()
@@ -338,21 +455,35 @@ function providerEditor(ui: UI, run: Run) {
     )
     hint.id = 'za-credential-hint'
     credential.setAttribute('aria-describedby', hint.id)
+    const clearKey = input('clearCredential', 'checkbox')
+    const clearKeyRow = checkbox('清除已保存凭据', clearKey)
+    clearKeyRow.hidden = !original?.hasKey
+    credential.oninput = () => {
+      if (credential.value.trim()) clearKey.checked = false
+      clearKey.disabled = !!credential.value.trim()
+    }
     form.append(
       box('pair', field('供应商 ID *', id), field('名称 *', name)),
       field('接口地址 *', url),
       field('协议', protocol),
       hint,
       field(key && crypto ? 'API Key 或环境变量引用' : '环境变量引用', credential),
+      clearKeyRow,
     )
 
     const models = box('stack')
-    const read = new Map<HTMLDetailsElement, () => Model>()
+    const read = new Map<HTMLDetailsElement, { draft(): Model; updateChoices(): void }>()
+    protocol.onchange = () => {
+      for (const row of read.values()) row.updateChoices()
+    }
     function add(model?: Model) {
       const row = disclosure(model?.id ?? '新模型', !model || original?.models.length === 1, 'card')
       const modelId = input('modelId', 'text', model?.id)
       modelId.required = true
-      modelId.oninput = () => text(row.querySelector('summary')!, modelId.value || '新模型')
+      modelId.oninput = () => {
+        text(row.querySelector('summary')!, modelId.value || '新模型')
+        updateChoices()
+      }
       const alias = input('modelName', 'text', model?.name)
       const context = number('contextWindow', 1024, 10000000, model?.contextWindow ?? 128000)
       const images = input('supportsImages', 'checkbox')
@@ -361,18 +492,55 @@ function providerEditor(ui: UI, run: Run) {
         '': '协议默认',
         effort: 'effort',
         thinking: 'thinking',
+        switch: '仅开关（switch）',
         none: '不传推理参数',
       })
       mapping.value = model?.mapping ?? ''
       const supported = el('fieldset')
       const choices = box('row')
-      supported.append(el('legend', 'hint', '支持的推理档位'), choices)
-      const checks = levels.map((level) => {
-        const control = input('efforts', 'checkbox', level)
-        control.checked = model?.efforts.includes(level) ?? false
-        choices.append(checkbox(level, control))
-        return control
-      })
+      const mappingHint = el('p', 'hint')
+      mappingHint.id = `${modelId.id || `za-model-${read.size}`}-mapping`
+      supported.append(el('legend', 'hint', '声明推理能力'), choices, mappingHint)
+      supported.setAttribute('aria-describedby', mappingHint.id)
+      mapping.setAttribute('aria-describedby', mappingHint.id)
+      let efforts = model?.efforts.slice() ?? []
+      function draft(): Model {
+        return {
+          id: modelId.value.trim(),
+          ...(alias.value.trim() && { name: alias.value.trim() }),
+          contextWindow: context.valueAsNumber,
+          supportsImages: images.checked,
+          efforts,
+          ...(mapping.value && { mapping: mapping.value as Model['mapping'] }),
+        }
+      }
+      function updateChoices() {
+        const p = protocol.value as Provider['protocol']
+        // Probe all declarations so an empty model can still be configured. Preserve
+        // imported aliases when saving unrelated changes or switching protocols.
+        const probe = { ...draft(), efforts: levels }
+        const available = capability(p, probe)
+        choices.replaceChildren()
+        function explain() {
+          text(mappingHint, capability(p, draft()).hint)
+        }
+        for (const { level, label } of available.options) {
+          const aliases = levels.filter((l) => wireOption(p, probe, l).label === label)
+          const control = input('efforts', 'checkbox', level)
+          control.checked = efforts.some((l) => aliases.includes(l))
+          control.onchange = () => {
+            const next = control.checked
+              ? [...efforts.filter((l) => !aliases.includes(l)), level]
+              : efforts.filter((l) => !aliases.includes(l))
+            efforts = levels.filter((l) => next.includes(l))
+            explain()
+          }
+          choices.append(checkbox(label, control))
+        }
+        explain()
+      }
+      mapping.onchange = updateChoices
+      updateChoices()
       const remove = button(
         '移除此模型',
         () => {
@@ -391,14 +559,7 @@ function providerEditor(ui: UI, run: Run) {
           box('row split', checkbox('支持图片', images), remove),
         ),
       )
-      read.set(row, () => ({
-        id: modelId.value.trim(),
-        ...(alias.value.trim() && { name: alias.value.trim() }),
-        contextWindow: context.valueAsNumber,
-        supportsImages: images.checked,
-        efforts: levels.filter((_, i) => checks[i].checked),
-        ...(mapping.value && { mapping: mapping.value as Model['mapping'] }),
-      }))
+      read.set(row, { draft, updateChoices })
       models.append(row)
       if (!model) modelId.focus()
     }
@@ -427,7 +588,7 @@ function providerEditor(ui: UI, run: Run) {
         name: name.value.trim(),
         baseURL: url.value.trim(),
         protocol: protocol.value as Provider['protocol'],
-        models: Array.from(read.values(), (fn) => fn()),
+        models: Array.from(read.values(), (item) => item.draft()),
       }
       const current = providers.find((p) => p.id === provider.id)
       if (JSON.stringify(current) !== JSON.stringify(original)) {
@@ -458,6 +619,7 @@ function providerEditor(ui: UI, run: Run) {
       }
       const args: Record<string, unknown> = { provider }
       const value = credential.value.trim()
+      if (!value && original?.hasKey && clearKey.checked) args.clearCredential = true
       clearSecret()
       save.disabled = true
       form.inert = true
@@ -558,9 +720,10 @@ export function mount(
   slider.step = '1'
   const effort = el('span', 'mono')
   const scale = box('row split hint')
-  let allowed: Effort[] = []
+  let effortOptions: { level: Effort; label: string; field: string }[] = []
   function showEffort() {
-    const value = allowed[slider.valueAsNumber - 1] ?? '默认'
+    const choice = effortOptions[slider.valueAsNumber - 1]
+    const value = choice ? choice.label : '默认'
     text(effort, value)
     slider.setAttribute('aria-valuetext', value)
   }
@@ -570,7 +733,7 @@ export function mount(
   }
   slider.onchange = () => {
     editing.delete(slider)
-    change({ effort: allowed[slider.valueAsNumber - 1] ?? null })
+    change({ effort: effortOptions[slider.valueAsNumber - 1]?.level ?? null })
   }
   slider.onblur = () => editing.delete(slider)
   const reset = button('恢复默认', () => change({ effort: null }), 'ghost')
@@ -611,7 +774,6 @@ export function mount(
     advanced,
     editor.section,
     sourceInfo,
-    history.preview,
     history.section,
   )
 
@@ -622,11 +784,19 @@ export function mount(
   function render(v: View) {
     content.hidden = false
     const s = v.selection
-    const provider = v.providers.find((p) => p.id === s.provider)
-    const model = provider?.models.find((m) => m.id === s.model)
+    const info = selectionInfo(v)
+    const { provider, model, cap, effective, eligibility } = info
     text(
       state,
-      v.busy ? '评审中' : s.mode === 'off' ? '已关闭' : !model || !provider?.hasKey ? '待配置' : '已启用',
+      v.busy
+        ? '评审中'
+        : eligibility === 'off'
+          ? '已关闭'
+          : eligibility === 'missing_model' || eligibility === 'missing_key'
+            ? '待配置'
+            : eligibility === 'same_model' || eligibility === 'unsupported_effort'
+              ? '不可用'
+              : '已启用',
     )
     state.classList.toggle('busy', v.busy)
     text(counters, `· 已执行 ${v.steps} 步`)
@@ -685,26 +855,44 @@ export function mount(
           : '请先选择模型，再启用顾问。'
         : !provider?.hasKey
           ? '缺少凭据。请在「供应商与凭据」中编辑，系统密钥链无法直接导入。'
-          : '',
+          : eligibility === 'unsupported_effort'
+            ? '当前选择的推理档位不受支持，请调整推理强度或恢复默认。'
+            : eligibility === 'same_model'
+              ? '当前顾问与主模型相同且没有独立推理档位，实际咨询不可用。请更换更强模型或选择独立档位。'
+              : '',
     )
     if (!editing.has(slider)) {
-      allowed = levels.filter((level) => model?.mapping !== 'none' && model?.efforts.includes(level))
+      effortOptions = cap?.options ?? []
       effortBox.hidden = !model
-      slider.max = String(allowed.length)
-      slider.disabled = !allowed.length
-      slider.value = String(s.effort ? allowed.indexOf(s.effort) + 1 : 0)
+      slider.max = String(effortOptions.length)
+      slider.disabled = !effortOptions.length
+      const index = s.effort
+        ? effortOptions.findIndex((opt) => opt.level === s.effort || (effective && opt.label === effective))
+        : -1
+      slider.value = String(index >= 0 ? index + 1 : 0)
       showEffort()
       reset.hidden = !s.effort
-      if (s.effort && !allowed.includes(s.effort)) text(effort, '档位不可用')
-      text(scale, allowed.length ? `默认 · ${allowed.join(' · ')}` : '此模型使用默认推理设置')
+      if (s.effort && index < 0) {
+        text(effort, '档位不可用')
+        slider.setAttribute('aria-valuetext', '档位不可用')
+      }
+      const scaleText =
+        !cap
+          ? ''
+          : cap.kind === 'default'
+            ? `${cap.hint}可在「供应商与凭据」中手动配置推理能力。`
+            : cap.kind === 'none'
+              ? cap.hint
+              : `默认 · ${effortOptions.map((o) => o.label).join(' · ')}（${cap.hint}）`
+      text(scale, scaleText)
     }
   }
 
   // Serialize calls so a poll started before an edit cannot win a race against the edit.
   let queue = Promise.resolve()
-  function run(action: Action, args?: Record<string, unknown>): Promise<boolean> {
+  function run(action: Action, args?: Record<string, unknown>): Promise<View | undefined> {
     const work = queue.then(async () => {
-      if (disposed) return false
+      if (disposed) return
       if (action === 'state') scheduled = undefined
       if (action === 'import') importButton.disabled = true
       if (action === 'test') test.disabled = true
@@ -712,12 +900,12 @@ export function mount(
         text(status, action === 'test' ? '正在测试连接…' : '正在导入…')
       try {
         const result = await call(action, args)
-        if (disposed) return false
+        if (disposed) return
         view = result
-        history.update(result.history, action === 'history')
-        if (result.message || (action !== 'state' && action !== 'history')) text(status, result.message ?? '')
+        history.update(result, action)
+        if (result.message || !['state', 'history', 'original'].includes(action)) text(status, result.message ?? '')
         if (action !== 'state' || error.dataset.action === 'state') text(error, '')
-        return true
+        return result
       } catch {
         if (!disposed) {
           error.dataset.action = action
@@ -727,7 +915,6 @@ export function mount(
           )
           if (action !== 'state') text(status, '')
         }
-        return false
       } finally {
         if (action === 'select') pending--
         if (action === 'import') importButton.disabled = false

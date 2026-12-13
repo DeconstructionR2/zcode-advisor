@@ -124,6 +124,14 @@ export function fallback(outcome: string): string {
     case 'unavailable':
     case 'model_unavailable':
       return 'The advisor model selected for this session is currently unavailable. Continue with your own judgement.'
+    case 'off':
+      return 'Advisor is off for this session. Continue with your own judgement.'
+    case 'proactive':
+      return 'Advisor is in proactive mode. Reviews run automatically; manual consultations are disabled.'
+    case 'superseded':
+      return 'Advisor settings changed. The previous consultation was cancelled; ignore any stale advice.'
+    case 'non_english':
+      return 'The advisor did not return advice in English. Continue with your own judgement.'
     case 'cancelled':
       return 'Cancelled.'
     case 'withheld':
@@ -165,6 +173,15 @@ function fit(text: string, maxWords: number, maxChars = Infinity): string {
       .replace(/[\uD800-\uDBFF]$/u, '')
       .trimEnd() + CUT_NOTE
   )
+}
+
+// Preserve quoted requirements, source identifiers and code. Reject clear
+// non-English prose without a second paid translation or a fabricated review.
+export function foreignProse(text: string) {
+  const prose = text.replace(/```[\s\S]*?```|`[^`\n]*`|“[^”\n]*”|「[^」\n]*」|『[^』\n]*』|《[^》\n]*》|"[^"\n]*"/gu, ' ')
+  const letters = prose.match(/\p{L}/gu) ?? []
+  const latin = prose.match(/\p{Script=Latin}/gu)?.length ?? 0
+  return letters.length > 0 && (latin === 0 || (letters.length - latin >= 8 && latin * 2 < letters.length))
 }
 
 export function adviseText(raw: string, truncated = false): string {

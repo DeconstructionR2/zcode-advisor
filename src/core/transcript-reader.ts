@@ -2,18 +2,16 @@ import { closeSync, fstatSync, openSync, readSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
-import { artifactLoader } from './artifact-loader.ts'
+import { artifactLoader, MAX_ENCODED } from './artifact-loader.ts'
 import type { Hook, Message, Transcript } from './types.ts'
 
 type Main = { provider: string; model: string; effort?: string }
 type ReadResult = Transcript & { source: 'sqlite' | 'sidecar'; main?: Main }
 type ObjectData = Record<string, unknown>
 type Blocks = Message['blocks']
-const MAX_REASON = 32_768
-const MAX_INPUT = 32_768
-const MAX_OUTPUT = 65_536
-const MAX_FILE_TEXT = 32_768
+// Safety ceilings for ingestion, not a second context-window estimator.
 const MAX_ROW = 8 * 1024 * 1024
+const MAX_HISTORY = 48 * 1024 * 1024
 const MAX_SIDECAR = 16 * 1024 * 1024
 
 function object(value: unknown): ObjectData {
@@ -22,30 +20,35 @@ function object(value: unknown): ObjectData {
 function str(value: unknown): string {
   return typeof value === 'string' ? value : ''
 }
-function clip(text: string, limit: number): string {
-  const note = '\n[truncated]'
-  return text.length <= limit ? text : text.slice(0, limit - note.length) + note
+const secretField = /^(?:api[_-]?key|authorization|access[_-]?token|password|image_ref|frame_id)$/i
+function cleanText(text: string): string {
+  return text
+    .replace(/data:[\w.+/-]+;base64,[^\s"'<>)]*/gi, '[media omitted]')
+    .replace(/("(?:base64|blob|dataUrl)"\s*:\s*")[^"]*"/gi, '$1[media omitted]"')
+    .replace(/(\bBearer\s+|"?(?:api[_-]?key|access[_-]?token|authorization|password|frame_id)"?\s*[:=]\s*"?(?:Bearer\s+)?)[^\s,"'}]+/gi, '$1[REDACTED]')
 }
+
+// Preserve arbitrary JSON tool results, but not private transport metadata,
+// binary fields or credentials. Do not stringify an image as a fallback.
 function serialized(value: unknown): string {
-  if (typeof value === 'string') return value
+  if (typeof value === 'string') return cleanText(value)
   try {
-    return JSON.stringify(value ?? '') ?? ''
+    return JSON.stringify(value ?? '', function (key, v) {
+      if (secretField.test(key)) return '[REDACTED]'
+      if (key === '_meta') return undefined
+      if (key === 'base64' || key === 'blob' || key === 'dataUrl' ||
+          (key === 'data' && (this.type === 'image' || this.mimeType || this.mediaType)))
+        return '[media omitted]'
+      return typeof v === 'string' ? cleanText(v) : v
+    }) ?? ''
   } catch {
     return '[unavailable]'
   }
 }
 function toolInput(value: unknown): unknown {
-  const raw = serialized(value)
-  return raw.length > MAX_INPUT ? clip(raw, MAX_INPUT) : (value ?? {})
-}
-function result(name: string, callID: string, output: unknown, error: boolean): Blocks[number] {
-  return {
-    type: 'result',
-    name,
-    callID,
-    output: clip(serialized(output), MAX_OUTPUT),
-    ...(error ? { error } : {}),
-  }
+  if (typeof value === 'string') return cleanText(value)
+  const raw = serialized(value ?? {})
+  return raw === '[unavailable]' ? raw : JSON.parse(raw)
 }
 
 function snapshot<T>(home: string, read: (db: DatabaseSync) => T): T | undefined {
@@ -169,40 +172,157 @@ function orderParts(parts: ObjectData[]): ObjectData[] {
   return active.map((p) => (p.type === 'tool' ? tools[i++]! : p))
 }
 
-// Retain only bounded references while reading the WAL. Resolve them after close().
+// Resolve only surviving blocks after the read transaction and hook merge.
+// A failed snapshot, duplicate Post or discarded message cannot spend a slot.
 function imageQueue() {
-  const pending: { blocks: Blocks; index: number; mime: string; url: string }[] = []
-  let remaining = 32 * 1024 * 1024
+  const pending = new WeakMap<Blocks[number], { mime: string; url: string }>()
   function file(blocks: Blocks, part: ObjectData) {
     const metadata = object(part.metadata)
-    const mime = str(part.mime)
+    const source = object(part.source)
+    const declared = str(part.mime) || str(part.mimeType) || str(part.mediaType) || str(source.mimeType) || str(source.media_type)
     const reference = metadata.storageKind === 'local_ref' && str(metadata.pathReferenceText)
-    const preview = reference || (mime.startsWith('text/') && str(object(metadata.preview).text))
-    const label = clip(str(part.filename) || mime || 'file', 256)
-    const index = blocks.length
-    blocks.push({
-      type: 'text',
-      text: preview ? clip(preview, MAX_FILE_TEXT) : `[Attachment omitted: ${label}]`,
-    })
-    if (preview || !mime.startsWith('image/')) return
-    const original = str(part.url)
-    const url = original.startsWith('data:') ? original : str(metadata.artifactUri) || original
-    if (!url || url.length > remaining || (!url.startsWith('data:') && !url.startsWith('zcode-artifact://')))
-      return
-    remaining -= url.length
-    pending.push({ blocks, index, mime, url })
+    const preview = reference || (declared.startsWith('text/') && str(object(metadata.preview).text))
+    const placeholder = { type: 'text' as const, text: preview ? cleanText(preview) : '[Attachment omitted]' }
+    blocks.push(placeholder)
+    if (preview || metadata.storageKind === 'local_ref') return
+    const raw = str(part.base64) || str(part.data) || str(source.data) || str(part.blob)
+    const direct = str(part.dataUrl) || str(part.url) || str(part.content) || raw
+    const mime = declared || 'image/*'
+    if (mime.length > 64 || !/^image\//i.test(mime) || direct.length > MAX_ENCODED) return
+    let url = str(metadata.artifactUri) || str(part.artifactUri) || str(source.uri) || str(part.uri) || direct
+    if (/^data:/i.test(direct)) url = direct
+    else if (raw && url === raw && !raw.startsWith('zcode-artifact://')) url = `data:${mime};base64,${raw}`
+    if (url.length <= MAX_ENCODED && (/^data:/i.test(url) || url.startsWith('zcode-artifact://')))
+      pending.set(placeholder, { mime, url })
   }
-  function resolve(home: string, id: string) {
+  function resolve(home: string, id: string, messages: Message[]) {
     const load = artifactLoader(home, id)
-    for (const { blocks, index, mime, url } of pending) {
-      const image = load(mime, url)
-      if (image) blocks[index] = image
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const { blocks } = messages[i]!
+      for (let j = blocks.length - 1; j >= 0; j--) {
+        const ref = pending.get(blocks[j]!)
+        if (ref) blocks[j] = load(ref.mime, ref.url) ?? blocks[j]!
+      }
     }
   }
   return { file, resolve }
 }
 
 type Images = ReturnType<typeof imageQueue>
+
+// Hook stdin contains raw handler output, not the formatted model content.
+// Reconstruct the same text/media order as state.metadata.modelContentLayout.
+function toolResult(name: string, callID: string, output: unknown, error: boolean, images: Images): Blocks {
+  const result = { type: 'result' as const, name, callID, output: '', ...(error ? { error } : {}) }
+  const blocks: Blocks = [result]
+  let remaining = 4096
+  function text(value: string) {
+    if (!value) return
+    if (blocks.length === 1 && !result.output) result.output = value
+    else blocks.push({ type: 'text', text: value })
+  }
+  function visit(value: unknown, depth = 0) {
+    if (--remaining < 0 || depth > 16) {
+      if (remaining >= -1) text('[Content omitted]')
+      return
+    }
+    if (typeof value === 'string') {
+      const trimmed = value.trim()
+      if (/^data:image\//i.test(trimmed) || trimmed.startsWith('zcode-artifact://')) {
+        images.file(blocks, { url: trimmed })
+        return
+      }
+      if (/^[\[{]/.test(trimmed) && /"(?:base64|dataUrl|image|artifactUri)"|data:image\//i.test(trimmed)) {
+        try {
+          const parsed = JSON.parse(trimmed)
+          visit(parsed, depth + 1)
+          return
+        } catch { /* Not structured media. */ }
+      }
+      text(cleanText(value))
+      // ZCode replaces oversized MCP images with this specific text block.
+      const artifact = /^MCP image content saved instead of being inlined: (image\/[\w.+-]+),[^\n]*\nArtifact: [^\n]*\nArtifact URI: (zcode-artifact:\/\/\S+)$/.exec(trimmed)
+      if (artifact) images.file(blocks, { mime: artifact[1], url: artifact[2] })
+      return
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (remaining < 0) break
+        visit(item, depth + 1)
+      }
+      return
+    }
+    const part = object(value)
+    if (part.isImage === true && typeof part.stdout === 'string') {
+      images.file(blocks, { dataUrl: part.stdout.replace(/\s/g, '') })
+      return
+    }
+    const mediaMime = str(part.mime) || str(part.mimeType) || str(part.mediaType)
+    const mediaUrl = str(part.url) || str(part.uri)
+    if (
+      part.type === 'image' ||
+      part.type === 'file' ||
+      part.type === 'mcp-image-artifact' ||
+      part.base64 != null ||
+      part.dataUrl != null ||
+      part.artifactUri != null ||
+      object(part.metadata).artifactUri != null ||
+      (/^image\//i.test(mediaMime) && (part.data != null || part.blob != null || mediaUrl)) ||
+      /^data:image\//i.test(mediaUrl) ||
+      mediaUrl.startsWith('zcode-artifact://')
+    ) {
+      images.file(blocks, part)
+      return
+    }
+    if (part.type === 'text' && typeof part.text === 'string') {
+      visit(part.text, depth + 1)
+      return
+    }
+    if (part.type === 'resource') {
+      visit(part.resource, depth + 1)
+      return
+    }
+    if (Array.isArray(part.images)) {
+      visit(part.images, depth + 1)
+      const summary = [str(part.logs), part.result !== undefined ? `=> ${str(part.result)}` : '']
+        .filter(Boolean).join('\n')
+      text(cleanText(summary || '(no output)'))
+      return
+    }
+    const content = Array.isArray(part.content) && !part.content.length ? part.structuredContent : part.content
+    const primary = content ?? part.output ?? part.result ?? part.text ?? part.pages
+    if (primary !== undefined || part.attachments || part.artifacts) {
+      if (primary !== undefined) visit(primary, depth + 1)
+      if (part.attachments) visit(part.attachments, depth + 1)
+      if (part.artifacts) visit(part.artifacts, depth + 1)
+      return
+    }
+    text(serialized(value))
+  }
+  if (error) text(serialized(output))
+  else visit(output)
+  return blocks
+}
+
+function completedResult(name: string, callID: string, state: ObjectData, images: Images) {
+  const attachments = Array.isArray(state.attachments) ? state.attachments : []
+  const layout = object(state.metadata).modelContentLayout
+  if (Array.isArray(layout) && attachments.length) {
+    let next = 0
+    const valid = layout.every((entry) => {
+      const item = object(entry)
+      return item.type === 'text' ? typeof item.text === 'string'
+        : item.type === 'attachment' && item.attachmentIndex === next++
+    })
+    if (valid && next === attachments.length)
+      return toolResult(name, callID, layout.map((entry) =>
+        entry.type === 'text' ? entry : attachments[entry.attachmentIndex]), false, images)
+  }
+  const blocks = toolResult(name, callID, state.output, false, images)
+  for (const attachment of attachments) images.file(blocks, object(attachment))
+  return blocks
+}
+
 function project(id: string, info: ObjectData, parts: ObjectData[], images: Images): Message[] {
   const role = info.role
   if (role !== 'assistant' && role !== 'user') throw new Error('Unknown message schema')
@@ -223,7 +343,7 @@ function project(id: string, info: ObjectData, parts: ObjectData[], images: Imag
     if (part.type === 'file') images.file(blocks, part)
     if (role !== 'assistant') continue
     if (part.type === 'reasoning' && str(part.text))
-      blocks.push({ type: 'reasoning', text: clip(str(part.text), MAX_REASON) })
+      blocks.push({ type: 'reasoning', text: str(part.text) })
     if (part.type !== 'tool') continue
     const state = object(part.state)
     const name = str(part.tool)
@@ -237,13 +357,8 @@ function project(id: string, info: ObjectData, parts: ObjectData[], images: Imag
     )
       throw new Error('Unknown tool schema')
     blocks.push({ type: 'call', name, callID, input: toolInput(state.input) })
-    if (state.status === 'error') results.push(result(name, callID, state.error, true))
-    if (state.status === 'completed') {
-      results.push(result(name, callID, state.output, false))
-      if (Array.isArray(state.attachments)) {
-        for (const attachment of state.attachments) images.file(results, object(attachment))
-      }
-    }
+    if (state.status === 'error') results.push(...toolResult(name, callID, state.error, true, images))
+    if (state.status === 'completed') results.push(...completedResult(name, callID, state, images))
   }
   if (!blocks.length) return []
   const messages: Message[] = [{ id, role, blocks, ...(synthetic ? { synthetic } : {}) }]
@@ -251,16 +366,29 @@ function project(id: string, info: ObjectData, parts: ObjectData[], images: Imag
   return messages
 }
 
+function latestEntry(db: DatabaseSync, id: string, type: string, modelOnly = false): ObjectData {
+  const row = db.prepare(`SELECT CASE WHEN length(CAST(data AS BLOB)) <= ? THEN
+      CASE WHEN ? THEN json_extract(data, '$.model') ELSE data END END AS data
+    FROM (SELECT data FROM session_entry WHERE session_id = ? AND type = ?
+      ORDER BY time_created DESC, rowid DESC LIMIT 1)`).get(MAX_ROW, Number(modelOnly), id, type)
+  return typeof row?.data === 'string' ? object(JSON.parse(row.data)) : {}
+}
+
+function selectedModel(db: DatabaseSync, id: string) {
+  const selected = latestEntry(db, id, 'runtime/model_selection')
+  return selection('modelSelection' in selected ? selected.modelSelection : selected)
+}
+
+// Eligibility probes must not hydrate the transcript or return the system prompt.
+export function readMain(home: string, id: string): Main | undefined {
+  return snapshot(home, (db) =>
+    selectedModel(db, id) ?? selection(latestEntry(db, id, 'runtime/prompt_snapshot', true)),
+  )
+}
+
 function metadata(db: DatabaseSync, id: string) {
-  const entry = db.prepare(`SELECT data FROM session_entry WHERE session_id = ? AND type = ?
-    ORDER BY time_created DESC, rowid DESC LIMIT 1`)
-  function latest(type: string): ObjectData {
-    const raw = entry.get(id, type)?.data
-    return typeof raw === 'string' ? object(JSON.parse(raw)) : {}
-  }
-  const prompt = latest('runtime/prompt_snapshot')
-  const selected = latest('runtime/model_selection')
-  const current = selection('modelSelection' in selected ? selected.modelSelection : selected)
+  const current = selectedModel(db, id)
+  const prompt = latestEntry(db, id, 'runtime/prompt_snapshot')
   return { prompt, current }
 }
 
@@ -269,6 +397,7 @@ function fromSqlite(db: DatabaseSync, id: string, images: Images, { prompt, curr
   let latestUser: Main | undefined
   let askUser: boolean | undefined
   const groups: Message[][] = []
+  let historyBytes = 0
   const messages = db.prepare(`SELECT id, data FROM message WHERE session_id = ?
     ORDER BY sequence IS NULL DESC, sequence DESC, time_created DESC, rowid DESC`)
   const parts = db.prepare(`SELECT CASE WHEN length(CAST(data AS BLOB)) <= ? THEN data END AS data
@@ -283,10 +412,16 @@ function fromSqlite(db: DatabaseSync, id: string, images: Images, { prompt, curr
     if (info.tools && typeof info.tools === 'object') askUser ??= object(info.tools).AskUserQuestion === true
     const items: ObjectData[] = []
     for (const partRow of parts.iterate(MAX_ROW, id, str(row.id))) {
+      const raw = partRow.data === null ? undefined : str(partRow.data)
+      if (raw && historyBytes + raw.length > MAX_HISTORY) {
+        items.push({ type: 'text', text: '[Oversized part omitted]', synthetic: true })
+        continue
+      }
+      if (raw) historyBytes += raw.length
       const part =
-        partRow.data === null
+        raw === undefined
           ? { type: 'text', text: '[Oversized part omitted]', synthetic: true }
-          : object(JSON.parse(str(partRow.data)))
+          : object(JSON.parse(raw))
       if (part.ignored || object(part.semantics).providerVisibility === 'hidden') continue
       if (
         !str(part.type) ||
@@ -322,7 +457,7 @@ function fromSqlite(db: DatabaseSync, id: string, images: Images, { prompt, curr
   }
 }
 
-function hookMerger(transcript: ReadResult, id: string) {
+function hookMerger(transcript: ReadResult, id: string, images: Images) {
   const calls = new Set<string>()
   const results = new Set<string>()
   const { messages } = transcript
@@ -386,7 +521,7 @@ function hookMerger(transcript: ReadResult, id: string) {
     const output = error
       ? (object(hook.error).message ?? hook.error ?? hook.error_details?.message)
       : (hook.tool_response ?? hook.toolResponse ?? hook.toolResultPreview)
-    append('tool', result(name, callID, output, error))
+    messages.push({ id: `hook:${messages.length}`, role: 'tool', blocks: toolResult(name, callID, output, error, images) })
     results.add(callID)
   }
 }
@@ -432,19 +567,18 @@ export function readTranscript(home: string, id: string, sidecar: string, live?:
     messages: [],
     askUser: false,
   }
-  if (transcript.source === 'sqlite') {
-    images.resolve(home, id)
-    if (!live) return transcript
-  }
-  const merge = hookMerger(transcript, id)
-  if (transcript.source === 'sidecar') {
-    try {
-      replay(sidecar, merge)
-    } catch {
-      /* A first hook may precede sidecar creation. */
+  if (transcript.source === 'sidecar' || live) {
+    const merge = hookMerger(transcript, id, images)
+    if (transcript.source === 'sidecar') {
+      try {
+        replay(sidecar, merge)
+      } catch {
+        /* A first hook may precede sidecar creation. */
+      }
     }
+    if (live) merge(live, true)
+    if (transcript.source === 'sidecar' && pinned) transcript.main = pinned
   }
-  if (live) merge(live, true)
-  if (transcript.source === 'sidecar' && pinned) transcript.main = pinned
+  images.resolve(home, id, transcript.messages)
   return transcript
 }

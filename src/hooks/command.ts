@@ -1,5 +1,5 @@
 import { config, current, select } from '../core/config.ts'
-import { toolMode, type Engine } from '../core/consultation.ts'
+import { eligibilityOf, toolMode, type Engine } from '../core/consultation.ts'
 import type { Selection } from '../core/types.ts'
 
 type CommandResult = { feedback: string; ask?: boolean }
@@ -58,7 +58,11 @@ export function command(engine: Engine, id: string, prompt: string): CommandResu
   try {
     const next = patch ? select(store, id, patch) : s
     if (patch) engine.notify?.(id, 'changed')
-    return { feedback: `Advisor: ${JSON.stringify(next)}` }
+    const state = store.state(id)
+    const status = eligibilityOf(store, id, config(store), next, state)
+    const note = cmd === 'mid' && next.mode !== 'hybrid'
+      ? ' This preference applies only to Hybrid. Proactive always runs mid-turn reviews.' : ''
+    return { feedback: `Advisor: ${JSON.stringify({ ...next, status, steps: state.steps })}${note}` }
   } catch {
     return { feedback: `Advisor: invalid or unavailable selection. ${help.feedback}` }
   }

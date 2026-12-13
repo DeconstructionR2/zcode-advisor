@@ -38,7 +38,16 @@ test('distribution: metadata, discoverable commands/hooks, exact official matche
     const target = (h.command === 'node' ? h.args.at(-1) : h.command).replace('${ZCODE_PLUGIN_ROOT}', root)
     assert.ok(existsSync(target))
   }
-  for (const file of ['server.mjs', 'hook.mjs', 'extension.js', 'panel.html', 'cdp.mjs', 'zcode-pro.mjs'])
+  for (const file of [
+    'server.mjs',
+    'hook.mjs',
+    'extension.js',
+    'panel.html',
+    'cdp.mjs',
+    'zcode-pro.mjs',
+    'standalone.mjs',
+    'start-advisor.cmd',
+  ])
     assert.ok(existsSync(join(root, 'dist', file)))
 })
 
@@ -68,9 +77,23 @@ test('extension installs once, calls scoped API and updates busy/active UI on st
     if (String(url).endsWith('/events')) return new Response(stream)
     const request = JSON.parse(String(init?.body))
     calls.push(request.id)
+    const providers = [
+      {
+        id: 'p',
+        name: 'Provider',
+        baseURL: 'https://example.org/v1',
+        protocol: 'chat',
+        hasKey: true,
+        models: [{ id: 'M4', contextWindow: 128000, supportsImages: false, efforts: ['high'] }],
+      },
+    ]
     return Response.json({
-      selection: { ...defaults, mode: 'hybrid', model: 'M4', effort: 'high' },
-      providers: [],
+      selection:
+        request.id === 'second'
+          ? defaults
+          : { ...defaults, mode: 'hybrid', provider: 'p', model: 'M4', effort: 'high' },
+      providers,
+      eligibility: request.id === 'second' ? 'off' : 'ready',
       history: [],
       steps: 0,
       busy,
@@ -88,6 +111,7 @@ test('extension installs once, calls scoped API and updates busy/active UI on st
   assert.ok(shadow)
   const signal = shadow.querySelector<HTMLButtonElement>('#signal')!
   assert.equal(signal.title, 'Advisor: M4 · high (Hybrid)')
+  assert.equal(signal.querySelector('span')?.textContent, '顾问 · M4')
   assert.equal(win.document.querySelector('main')!.children.length, 2)
   assert.equal(signal.getAttribute('popovertarget') || signal.getAttribute('commandfor'), 'popover')
   assert.ok(calls.length > 0 && calls.every((v) => v === 'first'))
@@ -102,4 +126,6 @@ test('extension installs once, calls scoped API and updates busy/active UI on st
   win.document.querySelector('main')!.dataset.sessionId = 'second'
   await wait(25)
   assert.equal(calls.at(-1), 'second')
+  assert.equal(shadow.querySelector('#signal span')?.textContent, '顾问')
+  assert.equal(shadow.querySelector('#signal')?.getAttribute('aria-label'), 'Advisor: Off')
 })

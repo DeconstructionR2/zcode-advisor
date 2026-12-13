@@ -23,6 +23,7 @@ const backend = await build({
     hook: 'src/hooks/cli.ts',
     cdp: 'widget/cdp.ts',
     'zcode-pro': 'widget/zcode-pro.ts',
+    standalone: 'widget/standalone.ts',
   },
 })
 const browser = {
@@ -52,6 +53,8 @@ writeFileSync(
   `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Advisor</title></head><body><main id="app"></main><script>${js}</script></body></html>`,
 )
 
+copyFileSync('widget/start-advisor.cmd', 'dist/start-advisor.cmd')
+
 // Marketplace installs copy the whole tree. Stage a positive list, never the checkout.
 const stage = 'dist/marketplace'
 for (const path of [
@@ -65,6 +68,8 @@ for (const path of [
   'dist/hook.mjs',
   'dist/cdp.mjs',
   'dist/zcode-pro.mjs',
+  'dist/standalone.mjs',
+  'dist/start-advisor.cmd',
   'dist/extension.js',
 ]) {
   mkdirSync(join(stage, dirname(path)), { recursive: true })

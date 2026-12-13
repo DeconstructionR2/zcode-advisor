@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import { config, current, target, resolveKey, secrets, redact, redactor } from './config.ts'
-import { readTranscript } from './transcript-reader.ts'
+import { readMain, readTranscript } from './transcript-reader.ts'
 import { serialize } from './transcript-serializer.ts'
-import { distinctEffort, request } from './provider-client.ts'
-import { fallback, reviewText, adviseText } from './prompts.ts'
+import { request } from './provider-client.ts'
+import { canAdvise, supportsEffort } from './reasoning.ts'
+import { fallback, foreignProse, reviewText, adviseText } from './prompts.ts'
 import type { Audit, State, Store } from './state-ledger.ts'
 import type { Hook, Kind, Selection } from './types.ts'
 
@@ -34,6 +35,25 @@ const failures: Record<string, string> = {
   withheld: 'withheld',
   steered: 'steered',
 }
+export type Eligibility = 'ready' | 'off' | 'missing_model' | 'missing_key' | 'same_model' | 'unsupported_effort'
+export function eligibilityOf(
+  store: Store,
+  id: string,
+  c = config(store),
+  selection = current(c, id),
+  state = store.state(id),
+): Eligibility {
+  const keys = secrets(store)
+  const provider = c.providers.find((p) => p.id === selection.provider)
+  const model = provider?.models.find((m) => m.id === selection.model)
+  const main = id === 'draft' ? undefined : (readMain(store.home, id) ?? state.main)
+  if (!provider || !model) return 'missing_model'
+  if (!resolveKey(keys[provider.id])?.trim()) return 'missing_key'
+  if (!supportsEffort(provider.protocol, model, selection.effort)) return 'unsupported_effort'
+  if (!canAdvise(provider, model, selection.effort, main)) return 'same_model'
+  if (selection.mode === 'off') return 'off'
+  return 'ready'
+}
 export function unavailable() {
   return { outcome: 'model_unavailable', text: fallback('model_unavailable') }
 }
@@ -47,22 +67,29 @@ export async function consult(
   const { store, send = request, notify } = engine
   const at = Date.now()
   const owner = randomUUID()
-  const c = config(store)
-  const s = current(c, id)
   if (options.signal?.aborted) return { outcome: 'cancelled', text: fallback('cancelled') }
   const slot = kind === 'test' ? 'testing' : 'busy'
-  const lease = store.update(id, (state) => {
-    if (!allowed(s, kind, state) || state[slot]) return
-    state[slot] = { owner, until: at + s.timeoutMs + 5000, turn: state.turn }
-    const reserved = { steps: state.steps, compacted: state.compacted }
-    if (kind !== 'test') {
-      // Reserve only work already visible. A parallel tool finishing during the request stays dirty.
+  const admission = store.update(id, (state) => {
+    const c = config(store)
+    const s = current(c, id)
+    if (kind === 'tool' && !toolMode(s)) return { denied: { outcome: s.mode, text: fallback(s.mode) } }
+    if (!allowed(s, kind, state) || state[slot]) return { denied: unavailable() }
+    const lease = { owner, until: at + s.timeoutMs + 5000, turn: state.turn }
+    const rev = state.rev ?? 0
+    const reserved = { steps: state.steps, compacted: !!state.compacted }
+    const boundaries = state.boundaries.slice()
+    if (kind === 'test') state.testing = lease
+    else {
+      // Keep the reservation in shared state so another process can revoke it
+      // without losing work completed before or during the request.
+      state.busy = { ...lease, kind, reserved: reserved.steps, compacted: reserved.compacted }
       state.steps = 0
       state.compacted = false
     }
-    return { ...state, reserved }
+    return { c, s, lease, rev, reserved, main: state.main, boundaries }
   })
-  if (!lease) return unavailable()
+  if (admission.denied) return admission.denied
+  const { c, s, lease, rev, reserved, boundaries } = admission
   const audit: Audit = {
     at,
     kind,
@@ -84,7 +111,7 @@ export async function consult(
     }
   }, 250)
   let boundary: string | undefined
-  let main = lease.main
+  let main = admission.main
   try {
     notify?.(id, 'consultation_started')
     const { provider, model } = target(c, s)
@@ -97,20 +124,13 @@ export async function consult(
       const data = readTranscript(store.home, id, store.log(id), options.live)
       audit.source = data.source
       main = data.main ?? main
-      // Same model at an explicitly different effort is a valid MiniMax selection.
-      if (
-        main &&
-        main.provider.toLowerCase() === provider.id.toLowerCase() &&
-        main.model.toLowerCase() === model.id.toLowerCase() &&
-        !distinctEffort(provider.protocol, model, s.effort, main.effort)
-      )
-        throw Error('unavailable')
+      if (!canAdvise(provider, model, s.effort, main)) throw Error('unavailable')
       if (!data.messages.length) throw Error('unavailable')
       const transcript = serialize(data, {
         kind,
         supportsImages: model.supportsImages,
         contextWindow: model.contextWindow,
-        boundaries: lease.boundaries,
+        boundaries,
         question: options.question,
       })
       if (transcript.overflow) throw Error('overflow')
@@ -129,7 +149,7 @@ export async function consult(
     }
     signal.throwIfAborted()
     const response = await send(provider, model, s.effort, key, prompt, signal)
-    audit.usage = response.usage
+    if (response.usageReported !== false && response.usage) audit.usage = response.usage
     signal.throwIfAborted()
     if (store.state(id)[slot]?.owner !== owner) throw Error('steered')
     const raw = redact(store, response.text)
@@ -138,8 +158,16 @@ export async function consult(
       audit.text = 'OK'
       audit.outcome = 'connected'
     } else {
-      audit.text = kind === 'tool' ? adviseText(raw, truncated) : reviewText(raw)
-      audit.outcome = truncated ? 'truncated' : audit.text ? 'advice' : 'no_concerns'
+      const text = kind === 'tool' ? adviseText(raw, truncated) : reviewText(raw)
+      if (text && foreignProse(raw)) {
+        audit.original = raw
+        audit.outcome = 'non_english'
+        audit.text = fallback('non_english')
+      } else {
+        if (text) audit.original = raw
+        audit.text = text
+        audit.outcome = !text ? 'no_concerns' : truncated ? 'truncated' : 'advice'
+      }
     }
   } catch (err) {
     const reason = err instanceof Error ? err.message : ''
@@ -158,21 +186,28 @@ export async function consult(
     audit.duration = Date.now() - at
     store.update(id, (state) => {
       if (state[slot]?.owner !== owner) {
-        audit.outcome = 'steered'
-        audit.text = fallback('steered')
+        const outcome = (state.rev ?? 0) !== rev ? 'superseded' : 'steered'
+        audit.outcome = outcome
+        audit.text = fallback(outcome)
+        delete audit.original
       } else {
         delete state[slot]
         if (kind !== 'test') {
           if (audit.outcome === 'cancelled') {
-            state.steps += lease.reserved.steps
-            state.compacted ||= lease.reserved.compacted
+            state.steps += reserved.steps
+            state.compacted ||= reserved.compacted
           }
           if (audit.source) state.source = audit.source as State['source']
           state.main = main
-          if (boundary && audit.usage && !state.boundaries.includes(boundary)) state.boundaries.push(boundary)
+          if (
+            boundary &&
+            ['advice', 'no_concerns', 'truncated'].includes(audit.outcome) &&
+            !state.boundaries.includes(boundary)
+          )
+            state.boundaries.push(boundary)
         }
       }
-      store.db.prepare('INSERT INTO audit(id,entry) VALUES (?,?)').run(id, JSON.stringify(audit))
+      store.appendAudit(id, audit)
     })
     notify?.(id, 'consultation_finished')
   }

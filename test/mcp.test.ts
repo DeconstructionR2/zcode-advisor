@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
+import { createServer } from 'node:http'
+import { once } from 'node:events'
 import { spawnSync } from 'node:child_process'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
@@ -13,6 +15,22 @@ test(
   'production stdio + CLI: ZCode resource, app-only tools, scoped session, progress, fallback and one-shot binding',
   { timeout: 30000 },
   async (t) => {
+    // Exercise the packaged entry point against a disposable discovery endpoint,
+    // never the developer's live Desktop or a real debugger.
+    const discovery = createServer((req, res) => {
+      assert.equal(req.url, '/json/list')
+      assert.equal(req.headers.authorization, undefined)
+      res.end('[]')
+    })
+    discovery.listen(0, '127.0.0.1')
+    await once(discovery, 'listening')
+    t.after(() => {
+      discovery.closeAllConnections()
+      discovery.close()
+    })
+    const address = discovery.address()
+    assert.ok(address && typeof address !== 'string')
+    const probe = once(discovery, 'request')
     const root = mkdtempSync(join(tmpdir(), 'advisor mcp-'))
     const env = {
       USERPROFILE: root,
@@ -20,12 +38,23 @@ test(
       PATH: process.env.PATH!,
       SystemRoot: process.env.SystemRoot ?? '',
       ZCODE_PLUGIN_DATA: join(root, 'data'),
-      ZCODE_PLUGIN_ROOT: resolve('.'),
+      ZCODE_PLUGIN_ROOT: resolve('dist/marketplace'),
+      ZCODEPRO_CDP_PORT: String(address.port),
     }
+    const manifest = JSON.parse(readFileSync('dist/marketplace/.zcode-plugin/plugin.json', 'utf8'))
+    assert.deepEqual(manifest.mcpServers.advisor.args, [
+      '--disable-warning=ExperimentalWarning',
+      '${ZCODE_PLUGIN_ROOT}/dist/server.mjs',
+      '--composer',
+    ])
     const client = new Client({ name: 'fixture', version: '1' })
     const transport = new StdioClientTransport({
       command: process.execPath,
-      args: ['--disable-warning=ExperimentalWarning', resolve('dist/server.mjs')],
+      args: [
+        '--disable-warning=ExperimentalWarning',
+        resolve('dist/marketplace/dist/server.mjs'),
+        '--composer',
+      ],
       env,
       stderr: 'pipe',
     })
@@ -119,5 +148,8 @@ test(
     const view = (await app('state')).structuredContent
     assert.ok(view && typeof view === 'object' && 'history' in view && Array.isArray(view.history))
     assert.equal(view.history.length, 1)
+    await probe
+    // A missing renderer must not interrupt the MCP channel.
+    assert.ok(!(await app('state')).isError)
   },
 )

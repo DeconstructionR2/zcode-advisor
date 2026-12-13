@@ -203,6 +203,31 @@ test('a generic Electron page, navigation or exception cannot receive bridge cre
   assert.equal(exception.sent.length, 1)
 })
 
+test('an installed Composer needs only a probe until its page reloads or its bridge rotates', async () => {
+  const { sent, evaluate, reply, done } = handshake()
+  const key = Symbol.for('zcode-advisor.installed')
+  const window = { zcode: preload, [key]: { version: 'test-version' } }
+  assert.equal(evaluate(window, { href: custom }), true)
+  reply(1, { result: { type: 'boolean', value: true } })
+  assert.equal(await done, true)
+  assert.equal(sent.length, 1)
+  assert.equal(evaluate({ zcode: preload }, { href: custom }), preload)
+  window[key].version = 'previous-bridge'
+  assert.equal(evaluate(window, { href: custom }), preload)
+})
+
+test('shutdown cancels an in-flight Composer probe before credentials are sent', async () => {
+  const shutdown = new AbortController()
+  const sent: string[] = []
+  const ws = { send: (message: string) => sent.push(message), close() {} } as unknown as WebSocket
+  const done = attach(ws, custom, '', credentials, 'test-version', shutdown.signal)
+  ws.onopen!(new Event('open'))
+  shutdown.abort()
+  assert.equal(await done, false)
+  assert.equal(sent.length, 1)
+  assert.ok(!sent[0].includes(credentials.token))
+})
+
 test('verified ZCode preload receives credentials only on the same object and URL', async () => {
   const { sent, evaluate, reply, done } = handshake()
   const installed: unknown[] = []

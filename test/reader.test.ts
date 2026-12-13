@@ -292,11 +292,59 @@ test('bounded projections: text previews, reasoning, tool IO and both durable an
   )
   for (const b of blocks) {
     if (b.type === 'image') assert.ok(b.data === png && b.mime === 'image/png')
+    else if (b.type === 'call') assert.equal((b.input as { text: string }).text, large)
     else {
-      const text = b.type === 'call' ? String(b.input) : b.type === 'result' ? b.output : b.text
-      assert.ok(text.length <= 65_536 && text.endsWith('[truncated]'))
+      const text = b.type === 'result' ? b.output : b.text
+      assert.equal(text, large)
     }
   }
+})
+
+test('live hooks and sidecar replay preserve screenshots without mangling JSON url fields', (t) => {
+  const f = paths(t)
+  writeFileSync(join(f.artifacts, filename), url)
+  const events = [
+    hook('UserPromptSubmit', { prompt: 'Check the screenshot and URL.' }),
+    hook('PostToolUse', {
+      tool_use_id: 'call-json',
+      tool_name: 'WebFetch',
+      tool_input: { url: 'https://example.org/docs' },
+      tool_response: { url: 'https://example.org/docs', title: 'Keep this title' },
+    }),
+    hook('PostToolUse', {
+      tool_use_id: 'call-mcp-img',
+      tool_name: 'Browser',
+      tool_input: {},
+      tool_response: {
+        content: [
+          { type: 'text', text: 'Captured page' },
+          { type: 'image', mimeType: 'image/png', data: png },
+        ],
+      },
+    }),
+    hook('PostToolUse', {
+      tool_use_id: 'call-artifact-text',
+      tool_name: 'Browser',
+      tool_input: {},
+      tool_response: `MCP image content saved instead of being inlined: image/png, 68 bytes\nArtifact: ${filename}\nArtifact URI: ${ref}`,
+    }),
+  ]
+  writeFileSync(f.sidecar, events.map((e) => JSON.stringify(e)).join('\n') + '\n')
+  const live = hook('PostToolUse', {
+    tool_use_id: 'call-live-img',
+    tool_name: 'Screenshot',
+    tool_input: {},
+    tool_response: { isImage: true, stdout: url },
+  })
+  const data = readTranscript(f.home, session, f.sidecar, live)
+  assert.equal(data.source, 'sidecar')
+  const blocks = data.messages.flatMap((m) => m.blocks)
+  const jsonResult = blocks.find((b) => b.type === 'result' && b.callID === 'call-json')
+  assert.ok(jsonResult && jsonResult.type === 'result')
+  assert.match(jsonResult.output, /Keep this title/)
+  const images = blocks.filter((b) => b.type === 'image')
+  assert.equal(images.length, 3)
+  assert.ok(images.every((img) => img.type === 'image' && img.mime === 'image/png' && img.data === png))
 })
 
 test('artifact store rejects foreign sessions, escapes, oversized files and non-images', (t) => {

@@ -5,7 +5,11 @@ import { act } from './actions.ts'
 import type { Engine, Notify } from '../core/consultation.ts'
 import { sessionId } from '../core/state-ledger.ts'
 
-export async function bridge(engine: Engine, shutdown: AbortSignal) {
+export async function bridge(
+  engine: Engine,
+  shutdown: AbortSignal,
+  onOwner?: (descriptor: { port: number; token: string }) => void,
+) {
   const { store } = engine
   const clients = new Set<ServerResponse>()
   const token = randomBytes(32).toString('hex')
@@ -106,6 +110,9 @@ export async function bridge(engine: Engine, shutdown: AbortSignal) {
         }
       }
       if (owner.token !== token) store.write('bridge.json', descriptor)
+      // Only the published bridge may refresh the widget. Other workspace
+      // servers must not keep replacing it with different bearer tokens.
+      onOwner?.(descriptor)
     } catch {
       /* A failed descriptor refresh cannot disable the MCP server. */
     }

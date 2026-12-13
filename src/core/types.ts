@@ -22,7 +22,7 @@ export type Model = {
   contextWindow: number
   supportsImages: boolean
   efforts: Effort[]
-  mapping?: 'effort' | 'thinking' | 'none'
+  mapping?: 'effort' | 'thinking' | 'switch' | 'none'
 }
 export type Protocol =
   | 'chat'

@@ -234,6 +234,11 @@ function legacy(id: string, p: Row): Candidate | undefined {
 
 // Only match bounded, simple built-in patterns. Never execute option map expressions.
 function matches(pattern: unknown, value: string, ignoreCase = false) {
+  // These bundled model selectors exceed the generic pattern guard. Match
+  // them literally rather than relaxing it for arbitrary imported regexes.
+  if (ignoreCase && pattern === '(?:.*/)?glm-5(?:-[0-9]{6,8})?')
+    return /^glm-5(?:-\d{6,8})?$/i.test(value.slice(value.lastIndexOf('/') + 1))
+  if (ignoreCase && pattern === '.*glm-4\\.6(?!v).*') return /glm-4\.6(?!v)/i.test(value)
   if (
     typeof pattern !== 'string' ||
     pattern.length > 256 ||
@@ -247,6 +252,22 @@ function matches(pattern: unknown, value: string, ignoreCase = false) {
   } catch {
     return false
   }
+}
+
+// Recognize only the static thinking.type shapes used by ZCode. Neither
+// enable_thinking nor a map that also sets effort is this wire protocol.
+function switchMap(protocol: Protocol, map: string, values: string[]) {
+  if (protocol === 'responses' || protocol === 'gemini' || map.length > 1024) return false
+  const compact = map.replace(/\s+/g, '').replaceAll("'", '"')
+  if (protocol.startsWith('minimax'))
+    return compact === '{"thinking":{"type":reasoningLevel=="disabled"?"disabled":"adaptive"}}'
+  return (
+    compact === '{"thinking":{"type":reasoningLevel=="enabled"?"enabled":"disabled"}}' ||
+    compact === '{"thinking":{"type":reasoningLevel=="disabled"?"disabled":"enabled"}}' ||
+    compact === '{"thinking":{"type":"enabled"}}' ||
+    (compact === '{"thinking":{"type":reasoningLevel}}' && values.includes('enabled')) ||
+    compact === 'reasoningLevel=="off"?{"thinking":{"type":"disabled"}}:{"thinking":{"type":"enabled"}}'
+  )
 }
 
 function modelRules(builtin: Row, personal: Row) {
@@ -275,7 +296,7 @@ function modelRules(builtin: Row, personal: Row) {
     let enabled = true,
       contextWindow = fallback?.contextWindow ?? 200_000,
       supportsImages = fallback?.supportsImages ?? false
-    let choices = fallback?.efforts ?? [],
+    let values: string[] = fallback?.efforts ?? [],
       map = '',
       name = fallback?.name
     for (const rule of rules) {
@@ -287,26 +308,33 @@ function modelRules(builtin: Row, personal: Row) {
       if (typeof properties.contextWindow === 'number') contextWindow = properties.contextWindow
       if (typeof input.supportsImage === 'boolean') supportsImages = input.supportsImage
       if (spec === null || c.optionSpecs === null) {
-        choices = []
+        values = []
         map = ''
       }
-      if (row(spec).values !== undefined) choices = efforts(strings(row(spec).values))
+      if (row(spec).values !== undefined) values = strings(row(spec).values)
       if (row(spec).map !== undefined) map = text(row(spec).map)
       name = text(rule.modelName ?? c.alias) || name
     }
     if (!enabled) return
-    const thinking = /budget_tokens|thinkingBudget|\bthinking\b/i.test(map) && !/effort/i.test(map)
+    const choices = /^\{\s*\}$/.test(map) ? [] : efforts(values)
+    let mapping: Model['mapping']
+    if (switchMap(p.protocol, map, values)) {
+      mapping = 'switch'
+      // Selections store Effort, not a boolean. Reserve one internal key only
+      // for a source that explicitly supports enabling the switch.
+      if (!choices.length && values.some((v) => v === 'enabled' || v === 'on')) choices.push(levels[0])
+    } else if (/budget_tokens|thinkingBudget|\bthinking\b/i.test(map) && !/effort/i.test(map)) {
+      mapping = 'thinking'
+    } else if (p.protocol === 'kimi' && /effort/i.test(map)) {
+      mapping = 'effort'
+    }
     const model = providerSchema.shape.models.element.safeParse({
       id,
       ...(name && { name }),
       contextWindow,
       supportsImages,
       efforts: choices,
-      ...(thinking
-        ? { mapping: 'thinking' }
-        : p.protocol === 'kimi' && /effort/i.test(map)
-          ? { mapping: 'effort' }
-          : {}),
+      ...(mapping && { mapping }),
     })
     return model.data
   }
@@ -440,6 +468,7 @@ export function importProviders(store: Store): string {
       let added = 0,
         models = 0,
         newLevels = 0,
+        newSwitches = 0,
         missing = 0,
         filled = 0
       for (const entry of candidates) {
@@ -473,6 +502,17 @@ export function importProviders(store: Store): string {
               models++
               continue
             }
+            if (!current.mapping && !current.efforts.length && model.mapping && model.efforts.length)
+              current.mapping = model.mapping
+            // Never leak the switch's internal selection key into a tiered
+            // model or reinterpret saved choices under a different mapping.
+            if (model.mapping === 'switch' || current.mapping === 'switch') {
+              if (model.mapping === 'switch' && current.mapping === 'switch' && !current.efforts.length && model.efforts.length) {
+                current.efforts.push(model.efforts[0])
+                newSwitches++
+              }
+              continue
+            }
             const fresh = model.efforts.filter((level) => !current.efforts.includes(level))
             if (fresh.length) {
               current.efforts.push(...fresh)
@@ -497,9 +537,10 @@ export function importProviders(store: Store): string {
         if (!resolveKey(keys[p.id])?.trim()) missing++
       }
       // Publish the catalog first: an interrupted import can leave a missing credential, never an unbound one.
-      if (models || newLevels) store.write('config.json', c)
+      if (models || newLevels || newSwitches) store.write('config.json', c)
       if (filled) store.write('secrets.json', keys)
-      const extra = newLevels ? `、${newLevels} 个推理档位` : ''
+      const extra =
+        (newLevels ? `、${newLevels} 个推理档位` : '') + (newSwitches ? `、${newSwitches} 个思考开关` : '')
       return `新增 ${added} 个供应商、${models} 个模型${extra}；跳过 ${skipped} 项；${missing} 个供应商缺少凭据${missing ? '，请手动填写或配置环境变量' : ''}。`
     })
   } catch {
