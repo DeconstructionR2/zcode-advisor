@@ -129,3 +129,91 @@ test('extension installs once, calls scoped API and updates busy/active UI on st
   assert.equal(shadow.querySelector('#signal span')?.textContent, '顾问')
   assert.equal(shadow.querySelector('#signal')?.getAttribute('aria-label'), 'Advisor: Off')
 })
+
+test('composer button collapses to icon-only or clamps label when toolbar space is tight', async (t) => {
+  const dom = new JSDOM(
+    `<main data-session-id="draft">
+      <div id="row" style="display:flex;column-gap:12px">
+        <div id="left" style="display:flex;flex-grow:1"><div id="left-inner"></div></div>
+        <div id="right" style="display:flex">
+          <span id="group" style="display:flex"><button data-testid="chat-model-select-trigger"></button></span>
+        </div>
+      </div>
+    </main>`,
+  )
+  const win = dom.window
+  Object.assign(globalThis, {
+    window: win,
+    document: win.document,
+    HTMLButtonElement: win.HTMLButtonElement,
+    getComputedStyle: win.getComputedStyle.bind(win),
+  })
+  const attach = win.HTMLElement.prototype.attachShadow
+  let shadow: ShadowRoot | undefined
+  win.HTMLElement.prototype.attachShadow = function (options) {
+    shadow = attach.call(this, options)
+    return shadow
+  }
+  const row = win.document.querySelector<HTMLElement>('#row')!
+  const left = win.document.querySelector<HTMLElement>('#left')!
+  const leftInner = win.document.querySelector<HTMLElement>('#left-inner')!
+  const right = win.document.querySelector<HTMLElement>('#right')!
+  let rowWidth = 647
+  let selfWidth = 140
+  Object.defineProperty(row, 'clientWidth', { get: () => rowWidth })
+  Object.defineProperty(left, 'scrollWidth', { get: () => 151 })
+  leftInner.getBoundingClientRect = () => ({ width: 151 }) as DOMRect
+  right.getBoundingClientRect = () => ({ width: 440 + selfWidth }) as DOMRect
+
+  const bridge = { port: 34344, token: randomBytes(32).toString('hex') }
+  const stream = new ReadableStream<Uint8Array>({ start() {} })
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (String(url).endsWith('/events')) return new Response(stream)
+    return Response.json({
+      selection: { ...defaults, mode: 'hybrid', provider: 'p', model: 'glm-5.4' },
+      providers: [
+        {
+          id: 'p',
+          name: 'P',
+          baseURL: 'https://example.org/v1',
+          protocol: 'anthropic',
+          hasKey: true,
+          models: [{ id: 'glm-5.4', contextWindow: 128000, supportsImages: false, efforts: [] }],
+        },
+      ],
+      eligibility: 'ready',
+      history: [],
+      steps: 0,
+      busy: false,
+    })
+  })
+  t.after(() => {
+    ;(win as any)[Symbol.for('zcode-advisor.installed')]?.dispose()
+    win.close()
+    for (const key of ['window', 'document', 'HTMLButtonElement', 'getComputedStyle'])
+      Reflect.deleteProperty(globalThis, key)
+  })
+  install(bridge, 'v-fit')
+  const host = win.document.querySelector('#group')!.firstElementChild as HTMLElement
+  host.getBoundingClientRect = () => ({ width: selfWidth }) as DOMRect
+  await wait(25)
+  assert.ok(shadow)
+  const signal = shadow.querySelector<HTMLButtonElement>('#signal')!
+  // 647 - 151 - 12 - 440 - 4 = 40px -> collapses to icon-only without overlapping left controls.
+  assert.equal(signal.classList.contains('icon-only'), true)
+  selfWidth = 28
+  win.dispatchEvent(new win.Event('resize'))
+  assert.equal(signal.classList.contains('icon-only'), true)
+
+  // Intermediate room (710 -> 103px available) shows truncated label clamped to budget.
+  rowWidth = 710
+  win.dispatchEvent(new win.Event('resize'))
+  assert.equal(signal.classList.contains('icon-only'), false)
+  assert.equal(signal.style.getPropertyValue('--label-max'), '63px')
+
+  // Wide toolbar (860 -> 253px available) shows full label without clamping.
+  rowWidth = 860
+  win.dispatchEvent(new win.Event('resize'))
+  assert.equal(signal.classList.contains('icon-only'), false)
+  assert.equal(signal.style.getPropertyValue('--label-max'), '')
+})

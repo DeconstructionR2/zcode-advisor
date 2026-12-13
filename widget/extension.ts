@@ -3,21 +3,25 @@ import { mount, selectionInfo } from '../src/ui/controls.ts'
 import type { Call, View } from '../src/ui/contract.ts'
 
 const css = `
-:host{display:inline-flex;align-items:center;flex:none;position:relative;font:inherit}
+:host{display:inline-flex;align-items:center;flex:0 1 auto;min-width:0;max-width:100%;position:relative;font:inherit}
 #signal{
   --unit:var(--spacing,.25rem);
   display:inline-flex;align-items:center;gap:var(--unit);box-sizing:border-box;
+  min-width:0;max-width:100%;
   min-block-size:calc(7 * var(--unit));padding:0 calc(2 * var(--unit));
   font:inherit;font-size:var(--text-ui-base,var(--ui-font-size,1rem));line-height:1.5;
   color:var(--color-foreground,CanvasText);background:transparent;border:1px solid transparent;
-  border-radius:var(--radius-lg,.5rem);cursor:pointer;
+  border-radius:var(--radius-lg,.5rem);cursor:pointer;position:relative;
 }
+#signal.icon-only{padding:0;inline-size:calc(7 * var(--unit));justify-content:center}
+#signal.icon-only span{display:none}
+#signal.icon-only.issue::after{content:"";position:absolute;inset-block-start:3px;inset-inline-end:3px;inline-size:6px;block-size:6px;border-radius:999px;background:currentColor}
 #signal:hover,#signal:focus-visible{background:var(--color-hover,ButtonFace)}
 #signal.active{color:var(--color-primary,Highlight)}
 #signal.issue{color:var(--color-warning,var(--color-foreground-subtle,GrayText))}
 #signal svg{width:1.25em;height:1.25em;flex:none}
 #signal:not(.active):not(.issue) svg{color:var(--color-foreground-subtle,GrayText)}
-#signal span{max-width:8em;text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
+#signal span{max-width:var(--label-max,8em);text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
 #signal:focus-visible{outline:2px solid var(--color-primary,Highlight);outline-offset:1px}
 #signal:has(+ #popover:popover-open){background:var(--color-hover,ButtonFace)}
 #signal.busy svg{animation:review 1.25s ease-in-out infinite}
@@ -52,6 +56,58 @@ export function install({ port, token }: Descriptor, version: string) {
       button.setAttribute('command', 'toggle-popover')
     } else button.setAttribute('popovertarget', 'popover')
     let disposed = false
+    function toolbar() {
+      let branch: HTMLElement | null = host
+      for (let i = 0; i < 6 && branch?.parentElement; i++) {
+        const row: HTMLElement = branch.parentElement
+        const left = branch.previousElementSibling as HTMLElement | null
+        const rowStyle = window.getComputedStyle(row)
+        if (left && rowStyle.display.includes('flex') && Number(window.getComputedStyle(left).flexGrow) > 0)
+          return { row, left, right: branch }
+        branch = row
+      }
+      return undefined
+    }
+    let observed: ReturnType<typeof toolbar>
+    const resizer = typeof ResizeObserver === 'function' ? new ResizeObserver(() => fit()) : undefined
+    function watchLayout() {
+      const next = toolbar()
+      if (next?.row === observed?.row && next?.left === observed?.left && next?.right === observed?.right) return
+      resizer?.disconnect()
+      observed = next
+      if (next && resizer) {
+        resizer.observe(next.row)
+        resizer.observe(next.left)
+        resizer.observe(next.right)
+        resizer.observe(trigger)
+      }
+    }
+    function fit() {
+      watchLayout()
+      if (!observed) return
+      const { row, left, right } = observed
+      const rowWidth = row.clientWidth
+      if (rowWidth <= 0) return
+      const rowStyle = window.getComputedStyle(row)
+      const gap = parseFloat(rowStyle.columnGap || rowStyle.gap) || 0
+      const leftNeed = Math.max(
+        left.scrollWidth,
+        ...Array.from(left.children, (child) => child.getBoundingClientRect().width),
+      )
+      const rightWidth = right.getBoundingClientRect().width
+      const selfWidth = host.getBoundingClientRect().width
+      const otherRight = Math.max(0, rightWidth - selfWidth)
+      const available = Math.floor(rowWidth - leftNeed - gap - otherRight - 4)
+      if (available < 72) {
+        button.classList.add('icon-only')
+        button.style.removeProperty('--label-max')
+      } else {
+        button.classList.remove('icon-only')
+        const labelBudget = Math.max(28, available - 40)
+        if (labelBudget < 128) button.style.setProperty('--label-max', `${labelBudget}px`)
+        else button.style.removeProperty('--label-max')
+      }
+    }
     function paint(view: View) {
       const { mode } = view.selection
       const { model, effective, eligibility } = selectionInfo(view)
@@ -77,6 +133,7 @@ export function install({ port, token }: Descriptor, version: string) {
       }
       if (view.busy) button.title += ' · Reviewing…'
       button.setAttribute('aria-label', button.title)
+      fit()
     }
     let sequence = 0
     const call: Call = async (action, args = {}) => {
@@ -118,14 +175,20 @@ export function install({ port, token }: Descriptor, version: string) {
       position()
       if (pop.matches(':popover-open')) receive(id, 'changed')
     })
-    window.addEventListener('resize', position)
+    function onResize() {
+      position()
+      fit()
+    }
+    window.addEventListener('resize', onResize)
+    queueMicrotask(fit)
     return {
       host,
       dispose: () => {
         disposed = true
+        resizer?.disconnect()
         listeners.delete(receive)
         controls.dispose()
-        window.removeEventListener('resize', position)
+        window.removeEventListener('resize', onResize)
       },
     }
   })
