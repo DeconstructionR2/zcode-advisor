@@ -1,0 +1,16 @@
+{
+  "name": "dev-zcode-advisor",
+  "owner": { "name": "ZCode Advisor contributors" },
+  "plugins": [
+    {
+      "name": "zcode-advisor",
+      "source": "./",
+      "version": "0.1.1",
+      "description": "Consult an independent model or review work automatically before delivery.",
+      "displayName": "Advisor",
+      "displayName_i18n": { "zh-CN": "顾问 · Advisor" },
+      "description_i18n": { "zh-CN": "按需请教独立模型，或在工作中和交付前自动复核。" },
+      "category": "developer-tools"
+    }
+  ]
+}

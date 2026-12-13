@@ -1,0 +1,26 @@
+{
+  "name": "zcode-advisor",
+  "description": "Consult an independent model or review work automatically before delivery.",
+  "version": "0.1.1",
+  "commands": "./commands",
+  "ui": {
+    "surfaces": [
+      {
+        "id": "advisor",
+        "title": "Advisor",
+        "server": "advisor",
+        "resourceUri": "ui://advisor/panel.html",
+        "availability": "session"
+      }
+    ]
+  },
+  "mcpServers": {
+    "advisor": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["--disable-warning=ExperimentalWarning", "${ZCODE_PLUGIN_ROOT}/dist/server.mjs"],
+      "timeoutMs": 190000,
+      "alwaysLoad": true
+    }
+  }
+}

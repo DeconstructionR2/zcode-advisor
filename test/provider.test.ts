@@ -1,0 +1,545 @@
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { Resolver } from 'node:dns/promises'
+import { EventEmitter } from 'node:events'
+import http from 'node:http'
+import https from 'node:https'
+import { Readable } from 'node:stream'
+import { test, type TestContext } from 'node:test'
+import { request } from '../src/core/provider-client.ts'
+import type { Block, Effort, Model, Protocol, Provider } from '../src/core/types.ts'
+
+const marker = randomUUID()
+const model: Model = {
+  id: 'reviewer',
+  contextWindow: 128000,
+  supportsImages: true,
+  efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+}
+const blocks: Block[] = [
+  { type: 'text', text: 'history', cache: true },
+  { type: 'image', mime: 'image/png', data: 'YQ==' },
+  { type: 'text', text: 'note' },
+]
+const ok = { choices: [{ message: { content: 'answer' } }] }
+const base = 'https://api.example.com:8443/gateway/v1/'
+
+function call(
+  protocol: Protocol,
+  options: {
+    baseURL?: string
+    model?: Partial<Model>
+    effort?: Effort
+    blocks?: Block[]
+    signal?: AbortSignal
+  } = {},
+) {
+  const target = { ...model, ...options.model }
+  const provider: Provider = {
+    id: 'p',
+    name: 'p',
+    baseURL: options.baseURL ?? base,
+    protocol,
+    models: [target],
+  }
+  return request(
+    provider,
+    target,
+    options.effort,
+    marker,
+    { system: 'rules', blocks: options.blocks ?? blocks },
+    options.signal ?? new AbortController().signal,
+  )
+}
+
+// Every test replaces both protocols and both address families before calling
+// request. No real sockets, provider credentials, DNS queries or loopback servers.
+function transport(t: TestContext) {
+  // Payload and direct DNS tests must not depend on the developer's shell proxy.
+  const env = { ...process.env, no_proxy: '*', NO_PROXY: '*' }
+  t.mock.property(process, 'env', env)
+  const wire = {
+    v4: ['8.8.8.8'],
+    v6: ['2606:4700:4700::1111'],
+    status: 200,
+    reply: ok as unknown,
+    requests: 0,
+    lookups: 0,
+    secure: false,
+    path: '',
+    host: '',
+    address: '',
+    sni: '',
+    auth: '',
+    body: {} as Record<string, any>,
+    wait: false,
+    failure: undefined as Error | undefined,
+    started: () => {},
+  }
+  t.mock.method(Resolver.prototype, 'resolve4', async () => {
+    wire.lookups++
+    return wire.v4
+  })
+  t.mock.method(Resolver.prototype, 'resolve6', async () => {
+    wire.lookups++
+    return wire.v6
+  })
+  function stub(secure: boolean) {
+    return (options: https.RequestOptions, respond: (stream: Readable) => void) => {
+      const headers = options.headers as http.OutgoingHttpHeaders
+      wire.requests++
+      wire.secure = secure
+      wire.path = String(options.path)
+      wire.address = String(options.hostname)
+      wire.host = String(headers.host)
+      wire.sni = options.servername ?? ''
+      assert.equal(options.agent, false)
+      assert.equal(options.method, 'POST')
+      if (secure) assert.equal(options.rejectUnauthorized, true)
+      assert.equal(headers['content-type'], 'application/json')
+      assert.ok(!wire.path.includes(marker))
+      const auth = [
+        headers.authorization === `Bearer ${marker}` && 'bearer',
+        headers['x-api-key'] === marker && headers['anthropic-version'] === '2023-06-01' && 'messages',
+        headers['x-goog-api-key'] === marker && 'google',
+      ].filter(Boolean)
+      assert.equal(auth.length, 1)
+      wire.auth = String(auth[0])
+      const req = new EventEmitter()
+      return Object.assign(req, {
+        end(body: string) {
+          assert.ok(!body.includes(marker))
+          assert.equal(headers['content-length'], Buffer.byteLength(body))
+          wire.body = JSON.parse(body)
+          wire.started()
+          if (wire.failure) return req.emit('error', wire.failure)
+          if (wire.wait) {
+            options.signal?.addEventListener('abort', () => req.emit('error', new Error('aborted')), {
+              once: true,
+            })
+            return
+          }
+          const bytes = Buffer.from(typeof wire.reply === 'string' ? wire.reply : JSON.stringify(wire.reply))
+          const stream = Readable.from([bytes.subarray(0, 1), bytes.subarray(1)])
+          respond(
+            Object.assign(stream, { statusCode: wire.status, headers: { location: 'http://127.0.0.1/' } }),
+          )
+        },
+      })
+    }
+  }
+  t.mock.method(http, 'request', stub(false))
+  t.mock.method(https, 'request', stub(true))
+  return wire
+}
+
+test('Chat preserves block order, pins DNS but keeps Host and TLS identity', async (t) => {
+  const w = transport(t)
+  w.reply = {
+    choices: [{ message: { content: ' final ', reasoning_content: 'private' } }],
+    usage: { prompt_tokens: 100, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 80 } },
+  }
+  assert.deepEqual(await call('chat', { effort: 'high' }), {
+    text: 'final',
+    usage: { input: 100, output: 5, cached: 80 },
+  })
+  assert.equal(w.lookups, 2)
+  assert.equal(w.requests, 1)
+  assert.equal(w.secure, true)
+  assert.equal(w.address, '8.8.8.8')
+  assert.equal(w.host, 'api.example.com:8443')
+  assert.equal(w.sni, 'api.example.com')
+  assert.equal(w.auth, 'bearer')
+  assert.equal(w.path, '/gateway/v1/chat/completions')
+  assert.deepEqual(w.body, {
+    model: 'reviewer',
+    stream: false,
+    reasoning_effort: 'high',
+    messages: [
+      { role: 'system', content: 'rules' },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'history' },
+          { type: 'image_url', image_url: { url: 'data:image/png;base64,YQ==' } },
+          { type: 'text', text: 'note' },
+        ],
+      },
+    ],
+  })
+  w.v4 = ['127.0.0.1']
+  await assert.rejects(call('chat'), { message: 'unavailable' })
+  assert.equal(w.requests, 1)
+})
+
+test('Responses uses typed inputs and only visible assistant output', async (t) => {
+  const w = transport(t)
+  w.reply = {
+    status: 'completed',
+    output: [
+      { type: 'reasoning', content: [{ type: 'output_text', text: 'private' }] },
+      {
+        type: 'message',
+        content: [
+          { type: 'output_text', text: 'a' },
+          { type: 'output_text', text: 'b' },
+        ],
+      },
+    ],
+    usage: { input_tokens: 34, output_tokens: 8, input_tokens_details: { cached_tokens: 13 } },
+  }
+  assert.deepEqual(await call('responses', { baseURL: base + 'chat/completions', effort: 'xhigh' }), {
+    text: 'ab',
+    usage: { input: 34, output: 8, cached: 13 },
+  })
+  assert.equal(w.path, '/gateway/v1/responses')
+  assert.equal(w.auth, 'bearer')
+  assert.deepEqual(w.body, {
+    model: 'reviewer',
+    stream: false,
+    store: false,
+    instructions: 'rules',
+    reasoning: { effort: 'xhigh' },
+    input: [
+      {
+        role: 'user',
+        content: [
+          { type: 'input_text', text: 'history' },
+          { type: 'input_image', image_url: 'data:image/png;base64,YQ==' },
+          { type: 'input_text', text: 'note' },
+        ],
+      },
+    ],
+  })
+  w.reply = { output_text: 'plain' }
+  assert.equal((await call('responses')).text, 'plain')
+  assert.ok(!('reasoning' in w.body))
+})
+
+test('Messages protocols apply explicit cache boundaries and normalize reads and writes', async (t) => {
+  const w = transport(t)
+  w.reply = {
+    content: [
+      { type: 'thinking', text: 'private' },
+      { type: 'text', text: 'answer' },
+    ],
+    usage: { input_tokens: 7, cache_read_input_tokens: 10, cache_creation_input_tokens: 3, output_tokens: 4 },
+  }
+  for (const protocol of ['anthropic', 'minimax-anthropic'] as const) {
+    const baseURL = protocol === 'anthropic' ? base + 'messages/' : 'https://api.example.com/anthropic'
+    assert.deepEqual(await call(protocol, { baseURL, effort: 'max' }), {
+      text: 'answer',
+      usage: { input: 20, output: 4, cached: 10 },
+    })
+    assert.equal(w.auth, 'messages')
+    assert.equal(w.path, protocol === 'anthropic' ? '/gateway/v1/messages' : '/anthropic/v1/messages')
+    assert.equal(w.body.system, 'rules')
+    assert.deepEqual(w.body.output_config, { effort: 'max' })
+    assert.deepEqual(w.body.thinking, { type: 'adaptive' })
+    assert.deepEqual(w.body.messages[0].content, [
+      { type: 'text', text: 'history', cache_control: { type: 'ephemeral' } },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'YQ==' } },
+      { type: 'text', text: 'note' },
+    ])
+  }
+  await call('anthropic', {
+    model: { mapping: 'thinking' },
+    effort: 'high',
+    blocks: Array.from({ length: 6 }, (_, i) => ({ type: 'text', text: String(i), cache: true })),
+  })
+  assert.deepEqual(
+    w.body.messages[0].content.map((b: object) => 'cache_control' in b),
+    [false, false, true, true, true, true],
+  )
+  assert.equal(w.body.thinking.type, 'enabled')
+  assert.ok(w.body.max_tokens > w.body.thinking.budget_tokens)
+  assert.ok(!('output_config' in w.body))
+})
+
+test('MiniMax and Kimi: thinking switches, explicit effort, no image leakage', async (t) => {
+  const w = transport(t)
+  w.reply = {
+    choices: [{ message: { content: '<think>private</think>ok' } }],
+    usage: { cached_tokens: 5, prompt_tokens: 8 },
+  }
+  assert.deepEqual(await call('minimax', { effort: 'xhigh', model: { supportsImages: false } }), {
+    text: 'ok',
+    usage: { input: 8, output: 0, cached: 5 },
+  })
+  assert.equal(w.body.reasoning_effort, 'xhigh')
+  assert.equal(w.body.reasoning_split, true)
+  assert.deepEqual(w.body.messages[1].content, [
+    { type: 'text', text: 'history' },
+    { type: 'text', text: 'note' },
+  ])
+  await call('kimi', { effort: 'medium' })
+  assert.deepEqual(w.body.thinking, { type: 'enabled' })
+  assert.ok(!('reasoning_effort' in w.body))
+  await call('kimi', { effort: 'medium', model: { mapping: 'effort' } })
+  assert.equal(w.body.reasoning_effort, 'medium')
+  await call('minimax', { effort: 'high', model: { mapping: 'thinking' } })
+  assert.deepEqual(w.body.thinking, { type: 'adaptive' })
+  for (const override of [{ mapping: 'none' as const }, { efforts: [] }]) {
+    await call('chat', { effort: 'low', model: override })
+    assert.ok(!('reasoning_effort' in w.body) && !('thinking' in w.body))
+  }
+})
+
+test('Gemini POST uses header auth, encoded model, thought-free parts and complete usage', async (t) => {
+  const w = transport(t)
+  w.reply = {
+    candidates: [{ content: { parts: [{ thought: true, text: 'private' }, { text: 'visible' }] } }],
+    usageMetadata: {
+      promptTokenCount: 30,
+      candidatesTokenCount: 5,
+      thoughtsTokenCount: 4,
+      cachedContentTokenCount: 10,
+    },
+  }
+  assert.deepEqual(
+    await call('gemini', {
+      baseURL: 'https://api.example.com',
+      model: { id: 'models/gemini-3' },
+      effort: 'high',
+    }),
+    { text: 'visible', usage: { input: 30, output: 9, cached: 10 } },
+  )
+  assert.equal(w.auth, 'google')
+  assert.equal(w.path, '/v1beta/models/gemini-3:generateContent')
+  assert.deepEqual(
+    { ...w.body },
+    {
+      systemInstruction: { parts: [{ text: 'rules' }] },
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            { text: 'history' },
+            { inlineData: { mimeType: 'image/png', data: 'YQ==' } },
+            { text: 'note' },
+          ],
+        },
+      ],
+      generationConfig: { thinkingConfig: { thinkingLevel: 'HIGH' } },
+    },
+  )
+  await call('gemini', { model: { id: 'gemini-2.5/a?b' }, effort: 'low' })
+  assert.equal(w.path, '/gateway/v1/models/gemini-2.5%2Fa%3Fb:generateContent')
+  assert.ok(w.body.generationConfig.thinkingConfig.thinkingBudget > 0)
+})
+
+test('explicit loopback gateways use the exact local address; TUN answers retain origin identity', async (t) => {
+  const w = transport(t)
+  for (const host of ['127.0.0.1', 'localhost', '[::1]']) {
+    await call('chat', { baseURL: `http://${host}:8787/v1` })
+    assert.equal(w.address, host === '[::1]' ? '::1' : '127.0.0.1')
+    assert.equal(w.host, `${host}:8787`)
+    assert.equal(w.path, '/v1/chat/completions')
+  }
+  assert.equal(w.lookups, 0)
+  for (const ip of ['198.18.0.1', '198.19.255.254']) {
+    w.v4 = [ip]
+    await call('chat')
+    assert.equal(w.address, ip)
+    assert.equal(w.sni, 'api.example.com')
+    assert.equal(w.host, 'api.example.com:8443')
+  }
+  for (const ip of ['169.254.169.254', '168.63.129.16', '100.100.100.200', '127.0.0.1', '192.168.1.1']) {
+    w.v4 = ['198.18.0.1', ip]
+    await assert.rejects(call('chat'), { message: 'unavailable' })
+  }
+  assert.equal(w.requests, 5)
+})
+
+test('unsafe base URLs and unconfigured non-public IPs fail before DNS or transport', async (t) => {
+  const w = transport(t)
+  for (const baseURL of [
+    'not a url',
+    'file:///etc',
+    'ftp://api.example.com',
+    'https://user@api.example.com',
+    base + '?a=b',
+    base + '#fragment',
+    ...[
+      'localhost.',
+      'sub.localhost.',
+      'host.local',
+      'gateway.internal',
+      'printer',
+      '0',
+      '127.1',
+      '0x7f000001',
+      '10.1.2.3',
+      '100.64.0.1',
+      '169.254.169.254',
+      '172.31.0.1',
+      '192.168.0.1',
+      '192.0.2.1',
+      '198.18.1.2',
+      '198.51.100.1',
+      '203.0.113.1',
+      '224.0.0.1',
+      '255.255.255.255',
+      '[::]',
+      '[fd00:ec2::254]',
+      '[::ffff:127.0.0.1]',
+      '[::127.0.0.1]',
+      '[64:ff9b::a00:1]',
+      '[fc00::1]',
+      '[fe80::1]',
+      '[fec0::1]',
+      '[ff02::1]',
+      '[2001:db8::1]',
+      '[2002:7f00:1::]',
+      '[3fff::1]',
+    ].map((host) => `http://${host}/v1`),
+  ])
+    await assert.rejects(call('chat', { baseURL }), { message: 'unavailable' }, baseURL)
+  assert.equal(w.lookups, 0)
+  assert.equal(w.requests, 0)
+})
+
+test('mixed DNS, empty DNS and private IPv6 answers cannot reach the wire; public literals skip DNS', async (t) => {
+  const w = transport(t)
+  w.v6.push('::1')
+  await assert.rejects(call('chat'), { message: 'unavailable' })
+  w.v4 = []
+  w.v6 = []
+  await assert.rejects(call('chat'), { message: 'unavailable' })
+  assert.equal(w.requests, 0)
+  await call('chat', { baseURL: 'http://[2606:4700:4700::1111]:8080/v1' })
+  assert.equal(w.lookups, 4)
+  assert.equal(w.secure, false)
+  assert.equal(w.address, '2606:4700:4700::1111')
+  assert.equal(w.host, '[2606:4700:4700::1111]:8080')
+})
+
+test('redirects, API errors, partial and malformed replies return only normalized failures', async (t) => {
+  const w = transport(t)
+  const cases: [number, unknown, string][] = [
+    [307, '', 'unavailable'],
+    [401, marker, 'unavailable'],
+    [403, '', 'unavailable'],
+    [404, '', 'unavailable'],
+    [429, 'busy', 'rate_limited'],
+    [413, '', 'overflow'],
+    [400, { error: { code: 'context_length_exceeded' } }, 'overflow'],
+    [400, { error: { message: 'prompt is too long' } }, 'overflow'],
+    [408, '', 'timeout'],
+    [504, '', 'timeout'],
+    [200, { error: { status: 'RESOURCE_EXHAUSTED' } }, 'rate_limited'],
+    [200, { base_resp: { status_code: 1004 } }, 'unavailable'],
+    [200, { ...ok, error: { message: marker } }, 'failed'],
+    [500, marker, 'failed'],
+    [200, '{', 'failed'],
+    [204, '', 'failed'],
+    [200, { choices: [{ message: { content: marker } }] }, 'failed'],
+    [200, { choices: [{ message: { content: '  ' } }] }, 'failed'],
+    [200, { choices: [{ finish_reason: 'length', message: { content: '' } }] }, 'failed'],
+    [400, { base_resp: { status_code: 2013, status_msg: 'invalid params' } }, 'failed'],
+    [400, { base_resp: { status_code: 2013, status_msg: 'context window exceeds limit' } }, 'overflow'],
+    [400, { error: { code: 'content_policy_violation' } }, 'withheld'],
+    [200, 'x'.repeat(4 * 1024 * 1024 + 1), 'failed'],
+  ]
+  for (const [status, reply, message] of cases) {
+    w.status = status
+    w.reply = reply
+    await assert.rejects(call('chat'), { name: 'Error', message })
+  }
+  assert.equal(w.requests, cases.length)
+  w.failure = Object.assign(new Error(marker), { code: 'ETIMEDOUT' })
+  await assert.rejects(call('chat'), { message: 'timeout' })
+  w.failure = new Error(marker)
+  await assert.rejects(call('chat'), { message: 'unavailable' })
+})
+
+test('length limits flag valid partial advice without returning reasoning', async (t) => {
+  const w = transport(t)
+  const cases: [Protocol, unknown][] = [
+    ['chat', { choices: [{ finish_reason: 'length', message: { content: 'partial' } }] }],
+    ['anthropic', { stop_reason: 'max_tokens', content: [{ type: 'text', text: 'partial' }] }],
+    [
+      'responses',
+      { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output_text: 'partial' },
+    ],
+    ['gemini', { candidates: [{ finishReason: 'MAX_TOKENS', content: { parts: [{ text: 'partial' }] } }] }],
+  ]
+  for (const [protocol, reply] of cases) {
+    w.reply = reply
+    assert.deepEqual(await call(protocol), {
+      text: 'partial',
+      truncated: true,
+      usage: { input: 0, output: 0, cached: 0 },
+    })
+  }
+})
+
+test('refusals and safety blocks suppress even otherwise valid text', async (t) => {
+  const w = transport(t)
+  const cases: [Protocol, unknown][] = [
+    ['chat', { choices: [{ message: { refusal: 'refused', content: 'partial' } }] }],
+    ['kimi', { choices: [{ finish_reason: 'content_filter', message: { content: 'partial' } }] }],
+    ['minimax-anthropic', { stop_reason: 'refusal', content: [{ type: 'text', text: 'partial' }] }],
+    ['responses', { output_text: 'partial', output: [{ type: 'message', content: [{ type: 'refusal' }] }] }],
+    ['responses', { status: 'incomplete', incomplete_details: { reason: 'content_filter' } }],
+    ['gemini', { candidates: [{ finishReason: 'SAFETY', content: { parts: [{ text: 'partial' }] } }] }],
+    ['gemini', { promptFeedback: { blockReason: 'PROHIBITED_CONTENT' } }],
+  ]
+  for (const [protocol, reply] of cases) {
+    w.reply = reply
+    await assert.rejects(call(protocol), { message: 'withheld' })
+  }
+})
+
+test('different models and pinned snapshots fail closed; canonical aliases pass', async (t) => {
+  const w = transport(t)
+  for (const id of ['reviewer-mini', 'other', 'reviewer-v2', 'reviewer-2026-01-01-mini']) {
+    w.reply = { ...ok, model: id }
+    await assert.rejects(call('chat'), { message: 'unavailable' })
+  }
+  w.reply = { ...ok, model: 'Reviewer-2026-01-01' }
+  assert.equal((await call('chat')).text, 'answer')
+  await assert.rejects(call('chat', { model: { id: 'reviewer-2025-01-01' } }), { message: 'unavailable' })
+  w.reply = { model: 'reviewer-20261201', content: [{ type: 'text', text: 'valid' }] }
+  assert.equal((await call('anthropic')).text, 'valid')
+  w.reply = {
+    modelVersion: 'gemini-2.5-flash-001',
+    candidates: [{ content: { parts: [{ text: 'valid' }] } }],
+  }
+  assert.equal((await call('gemini', { model: { id: 'models/gemini-2.5-flash' } })).text, 'valid')
+  await assert.rejects(call('gemini', { model: { id: 'gemini-2.5-pro' } }), { message: 'unavailable' })
+})
+
+test('caller cancellation before and during DNS cancels only the active resolver', async (t) => {
+  const w = transport(t)
+  await assert.rejects(call('chat', { signal: AbortSignal.abort(marker) }), { message: 'cancelled' })
+  assert.equal(w.lookups, 0)
+  let rejectDNS: (err: Error) => void
+  const pending = new Promise<string[]>((_, reject) => {
+    rejectDNS = reject
+  })
+  t.mock.method(Resolver.prototype, 'resolve4', () => pending)
+  const cancel = t.mock.method(Resolver.prototype, 'cancel', () => rejectDNS(new Error(marker)))
+  const controller = new AbortController()
+  const result = call('chat', { signal: controller.signal })
+  controller.abort(marker)
+  await assert.rejects(result, { message: 'cancelled' })
+  assert.equal(cancel.mock.callCount(), 1)
+  assert.equal(w.requests, 0)
+})
+
+test('transport propagates cancellation and distinguishes whole-call deadlines', async (t) => {
+  const w = transport(t)
+  w.wait = true
+  const controller = new AbortController()
+  w.started = () => queueMicrotask(() => controller.abort())
+  await assert.rejects(call('chat', { signal: controller.signal }), { message: 'cancelled' })
+  // AbortSignal.timeout uses an unref'd timer, unlike a real in-flight socket.
+  const keepAlive = setTimeout(() => {}, 1000)
+  try {
+    await assert.rejects(call('chat', { signal: AbortSignal.timeout(10) }), { message: 'timeout' })
+  } finally {
+    clearTimeout(keepAlive)
+  }
+  assert.equal(w.requests, 2)
+})

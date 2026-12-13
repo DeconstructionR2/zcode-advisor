@@ -1,0 +1,29 @@
+{
+  "name": "zcode-advisor",
+  "version": "0.1.1",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.16"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build.mjs",
+    "test": "node --disable-warning=ExperimentalWarning --experimental-strip-types --test --test-concurrency=1 test/*.test.ts",
+    "bench": "node scripts/bench.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "1.7.5",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "ipaddr.js": "2.3.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/jsdom": "27.0.0",
+    "@types/node": "22.20.8",
+    "esbuild": "0.28.2",
+    "jsdom": "28.1.0",
+    "typescript": "5.9.3"
+  }
+}

@@ -1,0 +1,148 @@
+import { config, current, freeze, redactor } from '../core/config.ts'
+import { digest, sessionId, type State, type Store } from '../core/state-ledger.ts'
+import { guidance, reviewContext } from '../core/prompts.ts'
+import { consult, toolMode, midTurn, reviewing, type Engine } from '../core/consultation.ts'
+import type { Hook } from '../core/types.ts'
+import { bind } from './binding.ts'
+import { command } from './command.ts'
+
+export const toolName = 'mcp__plugin_zcode-advisor_advisor__advisor'
+function context(h: Hook, text?: string) {
+  return text
+    ? { hookSpecificOutput: { hookEventName: h.hook_event_name, additionalContext: text.slice(0, 10000) } }
+    : {}
+}
+function updateProbe(state: State, sample: State['probe']) {
+  if (!sample) return false
+  const prev = state.probe
+  state.probe = sample
+  if (
+    (sample.marker && sample.marker !== prev?.marker) ||
+    (prev && (sample.first !== prev.first || sample.count < prev.count))
+  ) {
+    state.guidanceInjected = false
+    return true
+  }
+  return false
+}
+function takeGuidance(store: Store, h: Hook, state: State) {
+  const s = current(config(store), h.session_id)
+  // Without mid-turn checks, detect silent compaction here rather than on every tool call.
+  if (h.hook_event_name === 'SessionStart' || (toolMode(s) && !midTurn(s)))
+    updateProbe(state, store.reader.sample(store.home, h.session_id))
+  if (!toolMode(s) || state.guidanceInjected) return
+  state.guidanceInjected = true
+  return guidance
+}
+function record(store: Store, h: Hook) {
+  const {
+    hook_event_name,
+    session_id,
+    model,
+    prompt,
+    tool_name,
+    tool_use_id,
+    tool_input,
+    tool_response,
+    error,
+    last_assistant_message,
+  } = h
+  const clean = redactor(store)
+  const line = JSON.stringify(
+    {
+      hook_event_name,
+      session_id,
+      model,
+      prompt,
+      tool_name,
+      tool_use_id,
+      tool_input,
+      tool_response,
+      error,
+      last_assistant_message,
+    },
+    (name, value) =>
+      /^(api[_-]?key|authorization|access[_-]?token|password)$/i.test(name)
+        ? '[REDACTED]'
+        : typeof value === 'string'
+          ? clean(value)
+          : value,
+  )
+  store.append(session_id, line)
+}
+export async function dispatch(engine: Engine, h: Hook, signal?: AbortSignal) {
+  const { store } = engine
+  const id = sessionId(h.session_id)
+  if (id === 'draft') return {}
+  const event = h.hook_event_name
+  switch (event) {
+    case 'SessionStart': {
+      freeze(store, id)
+      record(store, h)
+      const instruction = store.update(id, (state) => {
+        if (h.source === 'compact') {
+          state.steps = 0
+          state.compacted = true
+          state.guidanceInjected = false
+        }
+        return takeGuidance(store, h, state)
+      })
+      return context(h, instruction)
+    }
+    case 'PreToolUse':
+      return h.tool_name === toolName ? bind(store, h) : {}
+    case 'UserPromptSubmit': {
+      const result = command(engine, id, h.prompt)
+      const instruction = store.update(id, (state) => {
+        if (!result || result.ask) {
+          state.steps = 0
+          state.turn++
+          delete state.busy
+          store.db.prepare('DELETE FROM seen WHERE id=?').run(id)
+          store.db.prepare('DELETE FROM pending WHERE id=?').run(id)
+          record(store, h)
+        }
+        return takeGuidance(store, h, state)
+      })
+      return context(h, [result?.feedback, instruction].filter(Boolean).join('\n'))
+    }
+    case 'PostToolUse':
+    case 'PostToolUseFailure':
+    case 'Stop':
+      break
+    default:
+      return {}
+  }
+  const stop = event === 'Stop'
+  if (!stop && h.tool_name === toolName) {
+    store.db.prepare('DELETE FROM pending WHERE call=?').run(digest(`${id}:${h.tool_use_id}`))
+    return {}
+  }
+  const s = current(config(store), id)
+  const sample = !stop && midTurn(s) ? store.reader.sample(store.home, id) : undefined
+  const due = store.update(id, (state) => {
+    if (
+      !stop &&
+      h.tool_use_id &&
+      !store.db.prepare('INSERT OR IGNORE INTO seen VALUES (?,?)').run(id, h.tool_use_id).changes
+    )
+      return false
+    record(store, h)
+    if (!reviewing(s)) return false
+    if (stop) return state.steps > 0
+    if (updateProbe(state, sample)) {
+      state.steps = 0
+      state.compacted = true
+      state.boundaries = []
+    }
+    state.steps++
+    return midTurn(s) && (state.compacted || state.steps >= s.reviewEverySteps)
+  })
+  if (!due || h.is_interrupt) return {}
+  const kind = stop ? 'final' : 'proactive'
+  const result = await consult(engine, id, kind, { live: h, signal })
+  if (result.outcome !== 'advice' && result.outcome !== 'truncated') return {}
+  const feedback = reviewContext(result.text, kind)
+  if (!feedback) return {}
+  return stop ? { decision: 'block', reason: feedback } : context(h, feedback)
+}

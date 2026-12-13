@@ -1,0 +1,41 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [{ "type": "process", "command": "${ZCODE_PLUGIN_ROOT}/dist/relay.exe", "timeoutMs": 5000 }]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [{ "type": "process", "command": "${ZCODE_PLUGIN_ROOT}/dist/relay.exe", "timeoutMs": 5000 }]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "^mcp__plugin_zcode-advisor_advisor__advisor$",
+        "hooks": [{ "type": "process", "command": "${ZCODE_PLUGIN_ROOT}/dist/relay.exe", "timeoutMs": 5000 }]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          { "type": "process", "command": "${ZCODE_PLUGIN_ROOT}/dist/relay.exe", "timeoutMs": 180000 }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "hooks": [
+          { "type": "process", "command": "${ZCODE_PLUGIN_ROOT}/dist/relay.exe", "timeoutMs": 180000 }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          { "type": "process", "command": "${ZCODE_PLUGIN_ROOT}/dist/relay.exe", "timeoutMs": 180000 }
+        ]
+      }
+    ]
+  }
+}

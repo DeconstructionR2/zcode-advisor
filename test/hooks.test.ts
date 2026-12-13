@@ -1,0 +1,444 @@
+import { test, type TestContext } from 'node:test'
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { setTimeout as delay } from 'node:timers/promises'
+import { Store } from '../src/core/state-ledger.ts'
+import { config, current, select, saveProvider } from '../src/core/config.ts'
+import { consult, type Engine } from '../src/core/consultation.ts'
+import { guidance } from '../src/core/prompts.ts'
+import { dispatch, toolName } from '../src/hooks/dispatch.ts'
+import { consume } from '../src/hooks/binding.ts'
+import type { Selection } from '../src/core/types.ts'
+
+function setup(t: TestContext, mode: Selection['mode'] = 'tool') {
+  const dir = mkdtempSync(join(tmpdir(), 'advisor-'))
+  const store = new Store(dir, join(dir, 'isolated'))
+  t.after(() => {
+    store.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const key = randomUUID()
+  saveProvider(
+    store,
+    {
+      id: 'review',
+      name: 'Reviewer',
+      baseURL: 'https://example.org/v1',
+      protocol: 'chat',
+      models: [{ id: 'strong', efforts: ['high'], supportsImages: false, contextWindow: 64000 }],
+    },
+    key,
+  )
+  select(store, 'draft', { mode, provider: 'review', model: 'strong', effort: 'high' })
+  const calls: string[] = []
+  const engine: Engine = {
+    store,
+    send: async (p, m, e, k, prompt) => {
+      calls.push(JSON.stringify(prompt))
+      return { text: 'NO_CONCERNS', usage: { input: 10, output: 2, cached: 4 } }
+    },
+  }
+  const run = (event: string, args: Record<string, unknown> = {}, id = 'a') =>
+    dispatch(engine, { session_id: id, hook_event_name: event, cwd: process.cwd(), ...args }) as Promise<any>
+  const post = (id = randomUUID() as string) =>
+    run('PostToolUse', { tool_name: 'Read', tool_use_id: id, tool_input: {}, tool_response: 'OK' })
+  const user = (prompt = 'review this') => run('UserPromptSubmit', { prompt })
+  const stop = () => run('Stop', { last_assistant_message: 'ready' })
+  return { engine, store, run, post, user, stop, calls, key }
+}
+test('draft freezes once, commands use ZCode expanded text, sessions never inherit later edits', async (t) => {
+  const { store, run, user } = setup(t)
+  const start = await run('SessionStart')
+  assert.match(start.hookSpecificOutput.additionalContext, /^<advisor>/)
+  select(store, 'draft', { mode: 'off' })
+  assert.deepEqual(await run('SessionStart', {}, 'b'), {})
+  await user(
+    'Run custom command /advisor.\nCommand source: user/plugin.\n\nZCODE_ADVISOR_COMMAND: steps 8\nReport only…',
+  )
+  await user('/advisor mode hybrid')
+  await run('SessionStart', {}, 'c')
+  await run('SessionStart', { source: 'resume' }, 'b')
+  const c = config(store)
+  assert.deepEqual(current(c, 'a'), current(c, 'draft'))
+  assert.equal(current(c, 'b').mode, 'off')
+  assert.equal(current(c, 'c').reviewEverySteps, 8)
+  assert.equal(current(c, 'c').midTurn, false)
+  for (const n of [0, -1, 1.5, 31]) assert.throws(() => select(store, 'a', { reviewEverySteps: n }))
+  assert.equal(JSON.stringify(c).includes('apiKey'), false)
+})
+test('guidance is shared by start and prompt, per session, and rearmed by UI mode changes', async (t) => {
+  const { run, user, store } = setup(t)
+  assert.equal((await run('SessionStart')).hookSpecificOutput.additionalContext, guidance)
+  assert.deepEqual(await run('SessionStart', { source: 'resume' }), {})
+  assert.deepEqual(await user(), {})
+  const first = await run('UserPromptSubmit', { prompt: 'first' }, 'b')
+  assert.equal(first.hookSpecificOutput.additionalContext, guidance)
+  assert.deepEqual(await run('SessionStart', {}, 'b'), {})
+
+  select(store, 'a', { mode: 'hybrid' })
+  assert.deepEqual(await user(), {})
+  select(store, 'a', { mode: 'tool' })
+  select(store, 'a', { mode: 'off' })
+  select(store, 'a', { mode: 'tool' })
+  assert.equal((await user()).hookSpecificOutput.additionalContext, guidance)
+  assert.deepEqual(await user(), {})
+  select(store, 'a', { mode: 'proactive' })
+  assert.deepEqual(await user(), {})
+  select(store, 'a', { mode: 'hybrid' })
+  const feedback = (await user('/advisor status')).hookSpecificOutput.additionalContext
+  assert.match(feedback, /"mode":"hybrid"/)
+  assert.equal(feedback.slice(feedback.indexOf('<advisor>')), guidance)
+  assert.deepEqual(await user(), {})
+  assert.deepEqual(await run('UserPromptSubmit', { prompt: 'again' }, 'b'), {})
+})
+test('compact start injects immediately; a probe-detected compaction rearms the next prompt', async (t) => {
+  const { run, user, store, post } = setup(t, 'hybrid')
+  select(store, 'a', { midTurn: true })
+  let marker = ''
+  store.reader.sample = () => ({ first: 'first', count: 3, marker })
+  await run('SessionStart')
+  marker = 'compact-1'
+  const compact = await run('SessionStart', { source: 'compact' })
+  assert.equal(compact.hookSpecificOutput.additionalContext, guidance)
+  assert.deepEqual(await user(), {})
+  await post()
+  assert.deepEqual(await user(), {})
+  marker = 'compact-2'
+  await post()
+  assert.equal((await user()).hookSpecificOutput.additionalContext, guidance)
+  assert.deepEqual(await user(), {})
+})
+test('tool mode notices silent compaction at prompt time without starting a review', async (t) => {
+  const { run, user, store, calls } = setup(t)
+  let marker = 'before'
+  store.reader.sample = () => ({ first: 'first', count: 3, marker })
+  await run('SessionStart')
+  assert.deepEqual(await user(), {})
+  marker = 'after'
+  assert.equal((await user()).hookSpecificOutput.additionalContext, guidance)
+  assert.deepEqual(await user(), {})
+  assert.equal(calls.length, 0)
+})
+function expanded(name: string, source: string, args: string) {
+  return `Run custom command /${name}.\r\nCommand source: ${source}.\r\n\r\nZCODE_ADVISOR_COMMAND: ${args}\r\nReport only the hook result.`
+}
+test('raw and expanded controls preserve work, lease, dedup, pending bindings and sidecar', async (t) => {
+  const { run, user, store, post, calls } = setup(t, 'hybrid')
+  await run('SessionStart')
+  await user()
+  await post('same')
+  await run('PreToolUse', { tool_name: toolName, tool_use_id: 'pending' })
+  store.update('a', (state) => {
+    state.busy = { owner: 'active', turn: state.turn, until: Date.now() + 30000 }
+  })
+  const before = store.state('a')
+  const log = readFileSync(store.log('a'), 'utf8')
+  for (const prompt of [
+    '/advisor',
+    '/advisor status',
+    '/zcode-advisor:advisor status',
+    expanded('zcode-advisor:advisor', 'local', 'status'),
+    '/zcode-advisor/advisor steps 3',
+    expanded('advisor', 'user/plugin', 'mid on'),
+    expanded('zcode-advisor:advisor', 'project/local', 'model review/strong high'),
+    expanded('zcode-advisor/advisor', 'local/commands', 'steps 8'),
+    '/advisor steps 99',
+    '/advisor unknown',
+    '/advisor ask extra',
+    expanded('advisor', 'user/zcode', 'ask extra'),
+    '/advisor off',
+    '/advisor ask',
+    '/advisor mode proactive',
+  ]) {
+    const output = await user(prompt)
+    assert.match(output.hookSpecificOutput.additionalContext, /^Advisor: /, prompt)
+    assert.doesNotMatch(output.hookSpecificOutput.additionalContext, /<advisor>|call advisor/, prompt)
+    assert.equal(store.state('a').turn, before.turn, prompt)
+    assert.equal(store.state('a').steps, before.steps, prompt)
+    assert.deepEqual(store.state('a').busy, before.busy, prompt)
+  }
+  assert.equal(current(config(store), 'a').reviewEverySteps, 8)
+  assert.equal(current(config(store), 'a').midTurn, true)
+  const on = (await user('/zcode-advisor:advisor mode hybrid')).hookSpecificOutput.additionalContext
+  assert.match(on, /"mode":"hybrid"/)
+  assert.equal(on.slice(on.indexOf('<advisor>')), guidance)
+  assert.doesNotMatch((await user('/advisor on')).hookSpecificOutput.additionalContext, /<advisor>/)
+  await post('same')
+  assert.deepEqual(store.state('a'), before)
+  assert.equal(consume(store, {}), 'a')
+  assert.equal(readFileSync(store.log('a'), 'utf8'), log)
+  assert.deepEqual(await user(), {})
+  assert.equal(calls.length, 0)
+})
+test('valid ask starts a real turn and can carry pending guidance', async (t) => {
+  const { run, user, store, post } = setup(t, 'hybrid')
+  await user()
+  for (const prompt of ['/advisor ask', expanded('zcode-advisor/advisor', 'local/plugin', 'ask')]) {
+    await post('reuse')
+    assert.equal(store.state('a').steps, 1)
+    await run('PreToolUse', { tool_name: toolName, tool_use_id: 'pending' })
+    const turn = store.state('a').turn
+    select(store, 'a', { mode: 'off' })
+    select(store, 'a', { mode: 'hybrid' })
+    const output = (await user(prompt)).hookSpecificOutput.additionalContext
+    assert.match(output, /call advisor\(\{\}\)/)
+    assert.equal(output.slice(output.indexOf('<advisor>')), guidance)
+    assert.equal(store.state('a').turn, turn + 1)
+    assert.equal(store.state('a').steps, 0)
+    assert.equal(consume(store, {}), undefined)
+    assert.equal(JSON.parse(readFileSync(store.log('a'), 'utf8').trim().split('\n').at(-1)!).prompt, prompt)
+  }
+})
+test('embedded text, unrelated commands and incomplete expansion are ordinary prompts', async (t) => {
+  const { store, user, run } = setup(t)
+  await run('SessionStart')
+  for (const prompt of [
+    'please explain /advisor off',
+    '/advisor off\nthis is an example',
+    '/advisor-other off',
+    '/other:advisor off',
+    'ZCODE_ADVISOR_COMMAND: off',
+    `example:\n${expanded('advisor', 'local/plugin', 'off')}`,
+    expanded('other/advisor', 'user/plugin', 'off'),
+    'Run custom command /advisor.\nCommand source: user/plugin.\n\nExample:\nZCODE_ADVISOR_COMMAND: off',
+  ]) {
+    const turn = store.state('a').turn
+    assert.deepEqual(await user(prompt), {}, prompt)
+    assert.equal(store.state('a').turn, turn + 1)
+    assert.equal(current(config(store), 'a').mode, 'tool')
+  }
+})
+test('PreToolUse overwrites forged ID, ambiguous pending calls fail closed, consumed once', async (t) => {
+  const { run, store } = setup(t)
+  const input = { tool_name: toolName, tool_input: { _session_id: 'other' }, tool_use_id: 'call' }
+  const pre = await run('PreToolUse', input)
+  assert.deepEqual(pre.hookSpecificOutput, {
+    permissionDecision: 'allow',
+    hookEventName: 'PreToolUse',
+    updatedInput: { _session_id: 'a' },
+  })
+  await run('PreToolUse', input, 'b')
+  assert.equal(consume(store, {}), undefined)
+  assert.equal(consume(store, { _session_id: 'a' }), 'a')
+  assert.equal(consume(store, { _session_id: 'a' }), undefined)
+  assert.equal(consume(store, {}, 'wrong'), undefined)
+  assert.equal(consume(store, {}), 'b')
+  assert.deepEqual(await run('PreToolUse', { ...input, tool_name: 'mcp__other__advisor' }), {})
+})
+test('proactive: N, self-ignore, failure, silence, new work after block, JSONL and cap', async (t) => {
+  const { run, post, stop, calls, store, user, engine } = setup(t, 'proactive')
+  assert.deepEqual(await run('SessionStart'), {})
+  await user()
+  assert.equal(current(config(store), 'a').reviewEverySteps, 5)
+  await post('dup')
+  await post('dup')
+  await run('PostToolUse', { tool_name: toolName, tool_use_id: 'self' })
+  assert.equal(store.state('a').steps, 1)
+  await run('PostToolUseFailure', { tool_name: 'Bash', error: 'failure', tool_use_id: 'failed' })
+  await post()
+  await post()
+  assert.equal(calls.length, 0)
+  assert.deepEqual(await post(), {})
+  assert.equal(calls.length, 1)
+  assert.match(calls[0], /failure/)
+  assert.equal(store.state('a').source, 'sidecar')
+  await stop()
+  assert.equal(calls.length, 1)
+  await post()
+  assert.deepEqual(await stop(), {})
+  assert.equal(calls.length, 2)
+  assert.match(calls[1], /ready/)
+  engine.send = async () => ({
+    text: 'Missing verification. ' + 'x'.repeat(12000),
+    usage: { input: 10, output: 5, cached: 2 },
+  })
+  await post()
+  const blocked = await stop()
+  assert.equal(blocked.decision, 'block')
+  assert.match(blocked.reason, /<advisor-review>/)
+  assert.deepEqual(await stop(), {})
+  assert.equal(store.history('a').length, 3)
+  select(store, 'a', { reviewEverySteps: 1 })
+  const review = await post()
+  assert.ok(review.hookSpecificOutput.additionalContext.length <= 10000)
+  assert.match(review.hookSpecificOutput.additionalContext, /Missing verification/)
+  assert.equal(store.history('a')[0].usage?.cached, 2)
+})
+test('hybrid: explicit consultation resets work, no double billing, compact forces check, prompt resets N', async (t) => {
+  const { run, post, user, store, stop, calls, engine } = setup(t, 'hybrid')
+  await run('SessionStart')
+  await user()
+  select(store, 'a', { reviewEverySteps: 1 })
+  await post()
+  assert.equal(calls.length, 0)
+  await consult(engine, 'a', 'tool')
+  await run('PostToolUse', { tool_name: toolName, tool_use_id: 'self' })
+  await stop()
+  assert.equal(calls.length, 1)
+  await post()
+  await stop()
+  assert.equal(calls.length, 2)
+  select(store, 'a', { midTurn: true, reviewEverySteps: 2 })
+  await post()
+  await user()
+  await post()
+  assert.equal(calls.length, 2)
+  await post()
+  assert.equal(calls.length, 3)
+  await run('SessionStart', { source: 'compact' })
+  await stop()
+  assert.equal(calls.length, 3)
+  await post()
+  assert.equal(calls.length, 4)
+  await stop()
+  assert.equal(calls.length, 4)
+})
+test('off and below N: dispatcher latency includes disk sidecar and persisted counter', async (t) => {
+  const { run, post, store, calls } = setup(t, 'off')
+  await run('SessionStart')
+  for (const mode of ['off', 'proactive'] as const) {
+    select(store, 'a', { mode, reviewEverySteps: 30 })
+    const samples = []
+    for (let n = 0; n < 25; n++) {
+      const start = performance.now()
+      await post()
+      samples.push(performance.now() - start)
+    }
+    const sorted = samples.sort((a, b) => a - b)
+    t.diagnostic(
+      `${mode}: p50 ${sorted[12].toFixed(2)} ms; p95 ${sorted[23].toFixed(2)} ms; max ${sorted[24].toFixed(2)} ms`,
+    )
+    assert.ok(sorted[23] < 15)
+  }
+  assert.equal(calls.length, 0)
+})
+test('test and review leases are independent, cancellation preserves work, stale results cannot block', async (t) => {
+  const { engine, user, post, store, stop } = setup(t, 'hybrid')
+  await user()
+  await post()
+  assert.equal((await consult(engine, 'a', 'tool', { signal: AbortSignal.abort() })).outcome, 'cancelled')
+  assert.equal(store.state('a').steps, 1)
+  const gate = Promise.withResolvers<void>()
+  engine.send = async (_p, _m, _e, _k, prompt) => {
+    if (prompt.system === 'Respond with OK.') await gate.promise
+    return { text: 'Missing evidence.', usage: { input: 1, output: 2, cached: 0 } }
+  }
+  const testing = consult(engine, 'a', 'test')
+  assert.equal((await stop()).decision, 'block')
+  gate.resolve()
+  await testing
+  assert.equal(store.state('a').testing, undefined)
+  await post()
+  const result = stop()
+  store.update('a', (s) => {
+    s.busy = { owner: 'replacement', turn: s.turn, until: Date.now() + 10000 }
+  })
+  assert.deepEqual(await result, {})
+  assert.equal(store.history('a')[0].outcome, 'steered')
+  assert.equal(store.state('a').busy?.owner, 'replacement')
+})
+test('orphaned key never binds to a different endpoint, effort must really be transmitted', (t) => {
+  const { store } = setup(t)
+  const p = config(store).providers[0]
+  store.write('secrets.json', { orphan: randomUUID() })
+  assert.throws(() => saveProvider(store, { ...p, id: 'orphan', baseURL: 'https://example.com/v1' }))
+  saveProvider(store, { ...p, models: [{ ...p.models[0], mapping: 'none' }] })
+  assert.throws(() => select(store, 'a', { mode: 'hybrid', effort: 'high' }))
+})
+test('same model with omitted main effort accepts only explicit high, xhigh and max', async (t) => {
+  const { run, user, engine, store, calls } = setup(t)
+  const p = config(store).providers[0]
+  saveProvider(store, {
+    ...p,
+    models: [{ ...p.models[0], efforts: ['low', 'medium', 'high', 'xhigh', 'max'] }],
+  })
+  await run('SessionStart', { model: 'review/strong' })
+  await user()
+  for (const effort of [undefined, 'low', 'medium', 'high', 'xhigh', 'max'] as const) {
+    select(store, 'a', { effort })
+    const result = await consult(engine, 'a', 'tool')
+    assert.equal(
+      result.outcome,
+      effort && ['high', 'xhigh', 'max'].includes(effort) ? 'advice' : 'model_unavailable',
+    )
+  }
+  assert.equal(calls.length, 3)
+})
+
+test('same model blocks equivalent effort and permits distinct tiers, including token budgets', async (t) => {
+  const { user, engine, store, calls } = setup(t)
+  await user()
+  const p = config(store).providers[0]
+  for (const effort of ['high', 'HIGH', 'medium', 'default']) {
+    store.update('a', (state) => {
+      state.main = { provider: 'review', model: 'strong', effort }
+    })
+    const result = await consult(engine, 'a', 'tool')
+    assert.equal(result.outcome, effort.toLowerCase() === 'high' ? 'model_unavailable' : 'advice')
+  }
+  saveProvider(store, { ...p, protocol: 'anthropic', models: [{ ...p.models[0], mapping: 'thinking' }] })
+  assert.equal((await consult(engine, 'a', 'tool')).outcome, 'advice')
+  saveProvider(store, { ...p, protocol: 'gemini' })
+  store.update('a', (state) => {
+    state.main = { provider: 'review', model: 'strong', effort: 'xhigh' }
+  })
+  assert.equal((await consult(engine, 'a', 'tool')).outcome, 'model_unavailable')
+  assert.equal(calls.length, 3)
+})
+
+test('same model rejects switch-only mappings even at high; explicit Kimi effort is independent', async (t) => {
+  const { run, user, engine, store, calls } = setup(t)
+  await run('SessionStart', { model: 'review/strong' })
+  await user()
+  const p = config(store).providers[0]
+  for (const protocol of ['kimi', 'chat', 'minimax', 'minimax-anthropic'] as const) {
+    saveProvider(store, {
+      ...p,
+      protocol,
+      models: [{ ...p.models[0], mapping: protocol === 'kimi' ? undefined : 'thinking' }],
+    })
+    assert.equal((await consult(engine, 'a', 'tool')).outcome, 'model_unavailable')
+  }
+  assert.equal(calls.length, 0)
+  saveProvider(store, { ...p, protocol: 'kimi', models: [{ ...p.models[0], mapping: 'effort' }] })
+  assert.equal((await consult(engine, 'a', 'tool')).outcome, 'advice')
+  assert.equal(calls.length, 1)
+})
+
+test('never substitutes main, no secret in audit, normalized fail-open outcomes, cancellation and deadline', async (t) => {
+  const { run, engine, store, key, calls, user, post, stop } = setup(t, 'hybrid')
+  await run('SessionStart', { model: 'review/strong' })
+  await user()
+  select(store, 'a', { effort: undefined })
+  assert.equal((await consult(engine, 'a', 'tool')).outcome, 'model_unavailable')
+  assert.equal(calls.length, 0)
+  await run('SessionStart', { model: 'main/small' })
+  await user(key)
+  assert.ok(!readFileSync(store.log('a'), 'utf8').includes(key))
+  for (const [error, outcome] of [
+    ['overflow', 'context_overflow'],
+    ['unavailable', 'model_unavailable'],
+    ['rate_limited', 'rate_limited'],
+    [key, 'provider_error'],
+  ]) {
+    engine.send = async () => {
+      throw Error(error)
+    }
+    const r = await consult(engine, 'a', 'tool')
+    assert.equal(r.outcome, outcome)
+    assert.ok(!r.text.includes(key))
+    await post()
+    assert.deepEqual(await stop(), {})
+  }
+  select(store, 'a', { timeoutMs: 15 })
+  engine.send = async (...args) => {
+    await delay(100, undefined, { signal: args[5] })
+    throw Error('failed')
+  }
+  assert.equal((await consult(engine, 'a', 'tool')).outcome, 'timed_out')
+  assert.equal((await consult(engine, 'a', 'tool', { signal: AbortSignal.abort() })).outcome, 'cancelled')
+  assert.ok(!JSON.stringify(store.history('a')).includes(key))
+})

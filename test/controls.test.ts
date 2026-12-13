@@ -1,0 +1,318 @@
+import assert from 'node:assert/strict'
+import { test, type TestContext } from 'node:test'
+import { setImmediate as settle } from 'node:timers/promises'
+import { JSDOM } from 'jsdom'
+import type { Call, View } from '../src/ui/contract.ts'
+import { mount } from '../src/ui/controls.ts'
+
+function sample(): View {
+  const model = {
+    id: 'model/1',
+    name: '<img src=x>',
+    supportsImages: true,
+    contextWindow: 32768,
+    efforts: ['low', 'xhigh'] as const,
+  }
+  return {
+    busy: false,
+    steps: 3,
+    source: 'sidecar',
+    selection: {
+      mode: 'hybrid',
+      midTurn: false,
+      reviewEverySteps: 5,
+      timeoutMs: 180000,
+      provider: 'a/b',
+      model: model.id,
+      effort: 'xhigh',
+    },
+    providers: [
+      {
+        id: 'a/b',
+        name: 'First',
+        baseURL: 'https://example.com/v1',
+        protocol: 'chat',
+        hasKey: true,
+        models: [
+          { ...model, efforts: [...model.efforts] },
+          { id: 'two', contextWindow: 2048, supportsImages: false, efforts: [], mapping: 'none' },
+        ],
+      },
+      {
+        id: 'a',
+        name: 'Second',
+        baseURL: 'https://example.org',
+        protocol: 'gemini',
+        hasKey: false,
+        models: [{ ...model, efforts: ['high'] }],
+      },
+    ],
+    history: [],
+  }
+}
+function fixture(t: TestContext, compact = false, view = sample(), handler?: Call) {
+  const { window } = new JSDOM('<!doctype html><main></main>')
+  const main = window.document.querySelector('main')!
+  const tree = compact ? main.attachShadow({ mode: 'open' }) : window.document
+  const root = window.document.createElement('div')
+  ;(compact ? tree : main).appendChild(root)
+  const calls: Parameters<Call>[] = []
+  const controls = mount(
+    root,
+    async (action, args) => {
+      calls.push([action, args])
+      if (handler) return handler(action, args)
+      if (action === 'select') {
+        Object.assign(view.selection, args)
+        if (args?.effort === null) delete view.selection.effort
+      }
+      return { ...view, message: action === 'test' ? '连接成功' : undefined }
+    },
+    compact,
+  )
+  t.after(() => {
+    controls.dispose()
+    window.close()
+  })
+  function get<T extends HTMLElement = HTMLInputElement>(selector: string) {
+    const node = root.querySelector<T>(selector)
+    assert.ok(node, selector)
+    return node
+  }
+  function button(name: string) {
+    const b = Array.from(root.querySelectorAll('button')).find((b) => b.textContent === name)
+    assert.ok(b, name)
+    return b
+  }
+  function change(node: HTMLElement, type = 'change') {
+    node.dispatchEvent(new window.Event(type, { bubbles: true }))
+  }
+  return { window, tree, root, get, button, change, calls, view, ...controls }
+}
+
+test('shared shadow controls select exact provider/model, filter effort levels and change review settings', async (t) => {
+  const { root, get, change, calls, refresh, button } = fixture(t, true)
+  await refresh()
+  assert.equal(calls.length, 1)
+  assert.equal(root.querySelectorAll('optgroup').length, 2)
+  assert.equal(root.querySelector('img'), null)
+  assert.match(root.textContent!, /备用记录/)
+  assert.equal(get('[name=effort]').getAttribute('aria-valuetext'), 'xhigh')
+  const effort = get('[name=effort]')
+  effort.value = '1'
+  change(effort, 'input')
+  assert.equal(effort.getAttribute('aria-valuetext'), 'low')
+  change(effort)
+  await settle()
+  assert.deepEqual(calls.at(-1), ['select', { effort: 'low' }])
+  button('恢复默认').click()
+  await settle()
+  assert.deepEqual(calls.at(-1), ['select', { effort: null }])
+  get('[name=midTurn]').click()
+  await settle()
+  assert.deepEqual(calls.at(-1), ['select', { midTurn: true }])
+  const steps = get('[name=reviewEverySteps]')
+  assert.equal(steps.parentElement!.hidden, false)
+  steps.value = '31'
+  change(steps)
+  await settle()
+  assert.equal(steps.value, '5')
+  steps.value = '30'
+  change(steps)
+  get('[name=mode][value=proactive]').click()
+  await settle()
+  assert.deepEqual(calls.slice(-2), [
+    ['select', { reviewEverySteps: 30 }],
+    ['select', { mode: 'proactive' }],
+  ])
+  assert.equal(get('[name=midTurn]').parentElement!.hidden, true)
+  const timeout = get('[name=timeoutMs]')
+  timeout.value = '11000'
+  change(timeout)
+  await settle()
+  assert.deepEqual(calls.at(-1), ['select', { timeoutMs: 11000 }])
+  button('测试连通性').click()
+  await settle()
+  assert.match(root.textContent!, /连接成功/)
+  const picker = get<HTMLSelectElement>('[name=model]')
+  picker.selectedIndex = 3
+  change(picker)
+  await settle()
+  assert.deepEqual(calls.at(-1), ['select', { provider: 'a', model: 'model/1', effort: null }])
+  assert.equal(effort.max, '1')
+  assert.equal(button('测试连通性').disabled, true)
+  assert.match(root.textContent!, /缺少凭据/)
+  button('导入 ZCode 供应商').click()
+  await settle()
+  assert.equal(calls.at(-1)?.[0], 'import')
+})
+
+test('polls preserve drafts and focus; edit sends a full schema-safe provider, never plaintext', async (t) => {
+  const { get, button, calls, view, tree, refresh, change, root } = fixture(t, true)
+  await refresh()
+  const steps = get('[name=reviewEverySteps]')
+  steps.value = '2'
+  change(steps, 'input')
+  await refresh()
+  assert.equal(steps.value, '2')
+  get<HTMLSelectElement>('select[name=editProvider]').closest('details')!.open = true
+  button('编辑').click()
+  const name = get('[name=name]')
+  name.value = 'Edited'
+  name.focus()
+  name.setSelectionRange(1, 3)
+  view.busy = true
+  await refresh()
+  assert.equal(tree.activeElement, name)
+  assert.equal(name.selectionStart, 1)
+  assert.equal(name.value, 'Edited')
+  assert.match(root.textContent!, /评审中/)
+  const key = get('[name=credential]')
+  key.value = 'not-a-reference'
+  button('保存供应商').click()
+  await settle()
+  assert.equal(key.value, '')
+  assert.equal(
+    calls.some(([action]) => action === 'save'),
+    false,
+  )
+  key.value = '${ADVISOR_KEY}'
+  button('保存供应商').click()
+  await settle()
+  const { hasKey, ...provider } = view.providers[0]
+  assert.deepEqual(calls.at(-1), [
+    'save',
+    { provider: { ...provider, name: 'Edited' }, credential: '${ADVISOR_KEY}' },
+  ])
+  assert.equal(root.querySelector('form'), null)
+})
+
+test('empty catalog accepts a new provider and seals a direct key with RSA-OAEP SHA-256', async (t) => {
+  const subtle = globalThis.crypto.subtle
+  const pair = await subtle.generateKey(
+    { name: 'RSA-OAEP', hash: 'SHA-256', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]) },
+    true,
+    ['encrypt', 'decrypt'],
+  )
+  const view: View = { ...sample(), providers: [], publicKey: await subtle.exportKey('jwk', pair.publicKey) }
+  const { window, get, button, calls, refresh, root } = fixture(t, false, view)
+  Object.defineProperty(window.crypto, 'subtle', { value: subtle })
+  await refresh()
+  assert.equal(get('[name=model]').disabled, true)
+  button('新增供应商').click()
+  get('[name=id]').value = 'demo'
+  get('[name=name]').value = 'Demo'
+  get('[name=baseURL]').value = 'https://example.org'
+  get('[name=modelId]').value = 'model'
+  get('[name=efforts][value=high]').click()
+  const key = get('[name=credential]')
+  assert.equal(key.type, 'password')
+  const secret = globalThis.crypto.randomUUID()
+  key.value = secret
+  button('保存供应商').click()
+  assert.equal(key.value, '')
+  await t.waitFor(() => assert.equal(calls.at(-1)?.[0], 'save'))
+  const args = calls.at(-1)![1]!
+  assert.ok(!('credential' in args))
+  assert.deepEqual(args.provider, {
+    id: 'demo',
+    name: 'Demo',
+    protocol: 'chat',
+    baseURL: 'https://example.org',
+    models: [{ id: 'model', supportsImages: false, contextWindow: 128000, efforts: ['high'] }],
+  })
+  assert.equal(JSON.stringify(calls).includes(secret), false)
+  assert.equal(root.textContent!.includes(secret), false)
+  const raw = await subtle.decrypt(
+    { name: 'RSA-OAEP' },
+    pair.privateKey,
+    Buffer.from(String(args.sealed), 'base64'),
+  )
+  assert.equal(new TextDecoder().decode(raw), secret)
+})
+
+test('history pages merge by sequence without double-counting cache or closing open details', async (t) => {
+  const view = sample()
+  const entry = {
+    seq: 16,
+    at: 1000,
+    kind: 'tool' as const,
+    outcome: 'advice',
+    duration: 120,
+    text: '<script>unsafe()</script>',
+    usage: { input: 90, output: 40, cached: 50 },
+  }
+  view.history = [entry]
+  const { root, get, button, calls, refresh } = fixture(t, false, view, async (action, args) =>
+    action === 'history' ? { ...view, history: args?.before === 16 ? [{ ...entry, seq: 7 }] : [] } : view,
+  )
+  await refresh()
+  const row = get<HTMLDetailsElement>('li details')
+  row.open = true
+  button('加载更早记录').click()
+  await settle()
+  assert.deepEqual(calls.at(-1), ['history', { before: 16 }])
+  view.history = [{ ...entry, seq: 18 }, entry]
+  await refresh()
+  assert.equal(root.querySelectorAll('li').length, 3)
+  assert.equal(row.open, true)
+  assert.equal(row.isConnected, true)
+  assert.match(root.textContent!, /输入 270 · 输出 120 · 缓存命中 150/)
+  assert.equal(root.querySelector('script'), null)
+  assert.ok(row.textContent!.includes(entry.text))
+  button('加载更早记录').click()
+  await settle()
+  assert.deepEqual(calls.at(-1), ['history', { before: 7 }])
+  assert.equal(button('加载更早记录').hidden, true)
+})
+
+test('an event burst during an in-flight poll keeps one trailing read and ordered edits', async (t) => {
+  const view = sample()
+  let resume!: (value: View) => void
+  let reads = 0
+  const { get, refresh, calls } = fixture(t, true, view, async (action, args) => {
+    if (action === 'state' && ++reads === 2)
+      return new Promise((done) => {
+        resume = done
+      })
+    if (action === 'select') Object.assign(view.selection, args)
+    return view
+  })
+  await refresh()
+  const poll = refresh()
+  await settle()
+  get('[name=mode][value=tool]').click()
+  const events = [refresh(), refresh(), refresh()]
+  resume(structuredClone(view))
+  await Promise.all([poll, ...events])
+  assert.deepEqual(
+    calls.map(([action]) => action),
+    ['state', 'state', 'select', 'state'],
+  )
+  assert.equal(get('[name=mode][value=tool]').checked, true)
+})
+
+test('failed state can be retried; a late response cannot repopulate a disposed mount', async (t) => {
+  let resolve!: (view: View) => void
+  let first = true
+  const { root, refresh, dispose, calls } = fixture(t, false, sample(), async () => {
+    if (first) {
+      first = false
+      throw Error('private error')
+    }
+    return new Promise((done) => {
+      resolve = done
+    })
+  })
+  await refresh()
+  assert.match(root.textContent!, /刷新重试/)
+  assert.ok(!root.textContent!.includes('private error'))
+  const pending = refresh()
+  await settle()
+  dispose()
+  resolve(sample())
+  await pending
+  await refresh()
+  assert.equal(calls.length, 2)
+  assert.equal(root.childElementCount, 0)
+})

@@ -1,0 +1,321 @@
+import { test, type TestContext } from 'node:test'
+import assert from 'node:assert/strict'
+import { randomUUID, publicEncrypt, createPublicKey } from 'node:crypto'
+import {
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { JSDOM } from 'jsdom'
+import { Store } from '../src/core/state-ledger.ts'
+import { bridge } from '../src/mcp/bridge.ts'
+import { secrets } from '../src/core/config.ts'
+import { observe, owner, selector } from '../widget/anchors.ts'
+import { attach, descriptor, pageSocket, renderer } from '../widget/loader.ts'
+import type { Engine } from '../src/core/consultation.ts'
+
+test('actual loopback: bearer required for SSE and API, encrypted app credential never returned, event delivered, teardown', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'bridge-'))
+  const store = new Store(root, join(root, 'isolated'))
+  const shutdown = new AbortController()
+  t.after(() => {
+    shutdown.abort()
+    store.close()
+    rmSync(root, { recursive: true, force: true })
+  })
+  const engine: Engine = { store }
+  const port = await bridge(engine, shutdown.signal)
+  const base = `http://127.0.0.1:${port}`
+  const { token } = store.read('bridge.json', { token: '' })
+  assert.equal(token.length, 64)
+  if (process.platform !== 'win32') assert.equal(statSync(store.file('bridge.json')).mode & 0o777, 0o600)
+  const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, Origin: 'null' }
+  for (const path of ['/call', '/events']) {
+    assert.equal((await fetch(base + path)).status, 401)
+    assert.equal(
+      (await fetch(base + path, { headers: { Authorization: 'Bearer ' + randomUUID() } })).status,
+      401,
+    )
+    assert.equal(
+      (await fetch(base + path, { headers: { ...headers, Origin: 'https://example.org' } })).status,
+      403,
+    )
+  }
+  const call = async (action: string, args = {}) =>
+    fetch(base + '/call', { method: 'POST', headers, body: JSON.stringify({ action, args, id: 'draft' }) })
+  const response = await call('state')
+  assert.equal(response.headers.get('access-control-allow-origin'), 'null')
+  const state = await response.json()
+  assert.equal(state.selection.mode, 'off')
+  const provider = {
+    id: 'test',
+    name: 'Test',
+    baseURL: 'https://example.org/v1',
+    protocol: 'chat',
+    models: [{ id: 'x', efforts: ['high'], contextWindow: 32000, supportsImages: false }],
+  }
+  const secret = randomUUID()
+  assert.equal((await call('save', { provider, credential: secret })).status, 400)
+  const sealed = publicEncrypt(
+    { key: createPublicKey({ key: state.publicKey, format: 'jwk' }), oaepHash: 'sha256' },
+    Buffer.from(secret),
+  ).toString('base64')
+  const save = await call('save', { provider, sealed })
+  assert.equal(save.status, 200)
+  assert.ok(!(await save.text()).includes(secret))
+  assert.ok(secrets(store).test === secret)
+  assert.equal((await call('select', { reviewEverySteps: 31 })).status, 400)
+  const events = await fetch(base + '/events', { headers, signal: AbortSignal.timeout(5000) })
+  const stream = events.body!.getReader()
+  await stream.read()
+  engine.notify!('a', 'consultation_started')
+  const text = new TextDecoder().decode((await stream.read()).value)
+  assert.match(text, /event: consultation_started\ndata: {"sessionId":"a"}/)
+  await stream.cancel()
+  shutdown.abort()
+  assert.equal(existsSync(store.file('bridge.json')), false)
+})
+
+test('MutationObserver anchors immediately left, preserves split IDs, rebinds draft and removes stale mounts', async () => {
+  const dom = new JSDOM('<main></main>')
+  const d = dom.window.document
+  const dispose = observe(d, (_, id) => {
+    const host = d.createElement('span')
+    host.dataset.owner = id
+    return { host, dispose() {} }
+  })
+  const wait = () => new Promise((resolve) => setImmediate(resolve))
+  d.querySelector('main')!.innerHTML = ['draft', 'other']
+    .map(
+      (id) => `<div data-session-id="${id}"><button data-testid="chat-model-select-trigger"></button></div>`,
+    )
+    .join('')
+  await wait()
+  const triggers = [...d.querySelectorAll(selector)]
+  assert.deepEqual(triggers.map(owner), ['draft', 'other'])
+  const ids = () => triggers.map((t) => t.previousElementSibling?.getAttribute('data-owner'))
+  assert.deepEqual(ids(), ['draft', 'other'])
+  triggers[0].parentElement!.dataset.sessionId = 'created'
+  triggers[1].previousElementSibling!.remove()
+  await wait()
+  assert.deepEqual(ids(), ['created', 'other'])
+  assert.equal(d.querySelectorAll('span').length, 2)
+  triggers[0].remove()
+  await wait()
+  assert.equal(d.querySelectorAll('span').length, 1)
+  dispose()
+  assert.equal(d.querySelectorAll('span').length, 0)
+  dom.window.close()
+})
+test('loaders refuse unrelated tabs, update windows, non-loopback or wrong debugger port', () => {
+  const target = {
+    type: 'page',
+    url: 'file:///C:/Programs/ZCode/resources/app.asar/out/renderer/index.html?workspace=1',
+    webSocketDebuggerUrl: 'ws://127.0.0.1:9333/devtools/page/123',
+  }
+  assert.equal(pageSocket(target, 9333), target.webSocketDebuggerUrl)
+  for (const patch of [
+    { type: 'worker' },
+    { url: 'https://example.org' },
+    { url: target.url + '&windowKind=update-status' },
+    { webSocketDebuggerUrl: 'ws://example.org/devtools/page/123' },
+  ])
+    assert.equal(pageSocket({ ...target, ...patch }, 9333), undefined)
+  assert.equal(pageSocket(target, 9229), undefined)
+})
+
+const custom = 'file:///D:/Tools/My%20Editor/resources/app.asar/out/renderer/index.html'
+const mac = 'file:///Applications/ZCode.app/Contents/Resources/app.asar/out/renderer/index.html'
+
+test('production renderer candidates allow macOS bundles and arbitrary Windows installs, only main windows', () => {
+  for (const url of [
+    mac,
+    mac.replace('/Applications/', '/Users/test/My%20Apps/') + '?locale=zh&windowKind=main',
+    custom,
+    custom.replace('Tools/My%20Editor', 'ZCode%20Insiders') + '?initialWorkspacePath=D%3A%5Ctest',
+    custom.replace('Tools/My%20Editor', '%E7%BC%96%E8%BE%91%E5%99%A8') + '?windowKind=main',
+  ])
+    assert.equal(renderer(url), true, url)
+  for (const url of [
+    'not a URL',
+    mac.replace('ZCode.app', 'Other.app'),
+    mac.replace('/Contents', ''),
+    custom.replace('file:///', 'file://server/'),
+    custom.replace('file:///', 'https://example.org/'),
+    custom.replace('My%20Editor', 'bad%2Fpath'),
+    custom.replace('app.asar', 'app.asar.unpacked'),
+    custom.replace('index.html', 'login.html'),
+    custom + '.bak',
+    custom + '?windowKind=update-status',
+    custom + '?windowKind=other',
+    mac + '?windowKind=',
+    mac + '?windowKind=main&windowKind=update-status',
+  ])
+    assert.equal(renderer(url), false, url)
+})
+
+const credentials = { port: 49876, token: 'b'.repeat(64) }
+const live = { ...credentials, pid: process.pid }
+
+// Exercise both messages in memory; no browser, debugger or real extension script.
+function handshake() {
+  const sent: string[] = []
+  const ws = { send: (message: string) => sent.push(message), close() {} } as unknown as WebSocket
+  const script = 'const AdvisorExtension = { install: window.install };'
+  const done = attach(ws, custom, script, credentials, 'test-version')
+  ws.onopen!(new Event('open'))
+  assert.equal(sent.length, 1)
+  assert.ok(!sent[0].includes(credentials.token) && !sent[0].includes(script))
+  const probe = JSON.parse(sent[0])
+  assert.equal(probe.method, 'Runtime.evaluate')
+  const evaluate = new Function('window', 'location', `return (${probe.params.expression})`)
+  function reply(id: number, result: object) {
+    ws.onmessage!(new MessageEvent('message', { data: JSON.stringify({ id, result }) }))
+  }
+  return { sent, evaluate, reply, done }
+}
+
+const preload = { bindRemoteWorkspaceSessionContext() {}, loadMcpFromUserDirectory() {} }
+
+test('a generic Electron page, navigation or exception cannot receive bridge credentials', async () => {
+  const { sent, evaluate, reply, done } = handshake()
+  for (const zcode of [
+    undefined,
+    {},
+    { loadMcpFromUserDirectory() {} },
+    { bindRemoteWorkspaceSessionContext() {} },
+  ])
+    assert.equal(evaluate({ zcode, title: 'ZCode' }, { href: custom }), false)
+  assert.equal(evaluate({ zcode: preload }, { href: mac }), false)
+  reply(1, { result: { type: 'boolean', value: false } })
+  assert.equal(await done, false)
+  assert.equal(sent.length, 1)
+  const exception = handshake()
+  exception.reply(1, { exceptionDetails: {}, result: { type: 'object', objectId: 'exception' } })
+  assert.equal(await exception.done, false)
+  assert.equal(exception.sent.length, 1)
+})
+
+test('verified ZCode preload receives credentials only on the same object and URL', async () => {
+  const { sent, evaluate, reply, done } = handshake()
+  const installed: unknown[] = []
+  const window = { zcode: preload, install: (...args: unknown[]) => installed.push(args) }
+  const location = { href: custom }
+  assert.equal(evaluate(window, location), preload)
+  reply(1, { result: { type: 'object', objectId: 'preload-1' } })
+  assert.equal(sent.length, 2)
+  const { method, params } = JSON.parse(sent[1])
+  assert.equal(method, 'Runtime.callFunctionOn')
+  assert.equal(params.objectId, 'preload-1')
+  const install = new Function('window', 'location', `return (${params.functionDeclaration})`)(
+    window,
+    location,
+  )
+  const args = params.arguments.map((arg: { value: unknown }) => arg.value)
+  assert.equal(install.call({}, ...args), false)
+  location.href = mac
+  assert.equal(install.call(preload, ...args), false)
+  assert.deepEqual(installed, [])
+  location.href = custom
+  const value = install.call(preload, ...args)
+  reply(2, { result: { type: 'boolean', value } })
+  assert.equal(await done, true)
+  assert.deepEqual(installed, [[credentials, 'test-version']])
+})
+
+function fixture(t: TestContext) {
+  const root = mkdtempSync(join(tmpdir(), 'advisor-discovery-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const home = join(root, 'home')
+  mkdirSync(home)
+  const data = join(home, '.zcode', 'cli', 'plugins', 'data')
+  function write(dir: string, value: unknown = live) {
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'bridge.json'), typeof value === 'string' ? value : JSON.stringify(value))
+    return dir
+  }
+  return { root, home, data, write }
+}
+
+test('discovery ignores missing, malformed, stale and unrelated entries, then selects the sole live PID', (t) => {
+  const { home, data, write } = fixture(t)
+  assert.throws(() => descriptor(home))
+  mkdirSync(join(data, 'zcode-advisor@empty'), { recursive: true })
+  mkdirSync(join(data, 'zcode-advisor@directory', 'bridge.json'), { recursive: true })
+  for (const name of ['other@store', 'zcode-advisor@', 'zcode-advisor@nested/other', 'zcode-advisor@a@b'])
+    write(join(data, name))
+  const invalid = [
+    '{',
+    null,
+    credentials,
+    { ...live, token: 'g'.repeat(64) },
+    { ...live, token: 'a'.repeat(63) },
+    ...[1023, 65536, 1024.5, '1234'].map((port) => ({ ...live, port })),
+    ...[0, -1, 1.25, String(process.pid), 0x80000000].map((pid) => ({ ...live, pid })),
+  ]
+  invalid.forEach((value, i) => write(join(data, `zcode-advisor@invalid-${i}`), value))
+  const stale = write(join(data, 'zcode-advisor@dev-zcode-advisor'), { ...live, pid: 0x7fffffff })
+  assert.throws(() => descriptor(home), /valid live/)
+  write(join(data, 'zcode-advisor@market.place_1'))
+  assert.deepEqual(descriptor(home), credentials)
+  assert.throws(() => descriptor(home, stale), /ZCODE_PLUGIN_DATA/)
+})
+
+test('ambiguous live bridges signal the override; explicit data never falls back or escapes home', (t) => {
+  const { root, home, data, write } = fixture(t)
+  write(join(data, 'zcode-advisor@dev-zcode-advisor'))
+  const second = write(join(data, 'zcode-advisor@official'), { ...live, port: 12345 })
+  assert.throws(() => descriptor(home), /Multiple live .*ZCODE_PLUGIN_DATA/)
+  assert.deepEqual(descriptor(home, second), { ...credentials, port: 12345 })
+  assert.deepEqual(descriptor(home, write(join(home, 'custom'))), credentials)
+  const outside = write(join(root, 'outside'))
+  for (const path of ['', 'custom', home, outside, join(home, 'missing'), write(join(home, 'broken'), '{')])
+    assert.throws(() => descriptor(home, path))
+})
+
+test('discovery and explicit paths reject linked directories, including ancestors inside home', (t) => {
+  const { home, data, write } = fixture(t)
+  const dir = write(join(home, 'actual', 'bridge'))
+  mkdirSync(data, { recursive: true })
+  const link = join(data, 'zcode-advisor@linked')
+  symlinkSync(dir, link, 'junction')
+  assert.throws(() => descriptor(home), /valid live/)
+  assert.throws(() => descriptor(home, link))
+  symlinkSync(join(home, 'actual'), join(home, 'alias'), 'junction')
+  assert.throws(() => descriptor(home, join(home, 'alias', 'bridge')))
+  const other = fixture(t)
+  other.write(join(other.home, 'config', 'cli', 'plugins', 'data', 'zcode-advisor@market'))
+  symlinkSync(join(other.home, 'config'), join(other.home, '.zcode'), 'junction')
+  assert.throws(() => descriptor(other.home), /non-linked/)
+})
+
+test('bridge descriptors with a second filesystem link are rejected', (t) => {
+  const { home, data, write } = fixture(t)
+  const dir = write(join(data, 'zcode-advisor@market'))
+  linkSync(join(dir, 'bridge.json'), join(home, 'copy.json'))
+  assert.throws(() => descriptor(home), /valid live/)
+  assert.throws(() => descriptor(home, dir), /ZCODE_PLUGIN_DATA/)
+})
+
+test('a symlinked bridge.json is never a candidate', (t) => {
+  const { home, data, write } = fixture(t)
+  const dir = join(data, 'zcode-advisor@linked')
+  mkdirSync(dir, { recursive: true })
+  const source = write(join(home, 'actual'))
+  try {
+    symlinkSync(join(source, 'bridge.json'), join(dir, 'bridge.json'), 'file')
+  } catch (error) {
+    if (process.platform === 'win32' && (error as NodeJS.ErrnoException).code === 'EPERM')
+      return t.skip('Windows file symlinks require Developer Mode or extra privileges')
+    throw error
+  }
+  assert.throws(() => descriptor(home), /valid live/)
+  assert.throws(() => descriptor(home, dir), /ZCODE_PLUGIN_DATA/)
+})

@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.mimosa/
+*.log
+.env*
+secrets.json
+bridge.json
+*.sqlite*
+*.jsonl
+coverage/

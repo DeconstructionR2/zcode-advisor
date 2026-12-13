@@ -1,0 +1,105 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { JSDOM } from 'jsdom'
+import { randomBytes } from 'node:crypto'
+import { setTimeout as wait } from 'node:timers/promises'
+import { defaults } from '../src/core/config.ts'
+import { toolName } from '../src/hooks/dispatch.ts'
+import { install } from '../widget/extension.ts'
+
+const root = 'dist/marketplace'
+const json = (path: string) => JSON.parse(readFileSync(join(root, path), 'utf8'))
+test('distribution: metadata, discoverable commands/hooks, exact official matcher, host timeouts, UI resource', () => {
+  const manifest = json('.zcode-plugin/plugin.json')
+  const market = json('marketplace.json')
+  assert.equal(market.name, 'dev-zcode-advisor')
+  for (const field of ['version', 'description', 'name'])
+    assert.equal(market.plugins[0][field], manifest[field])
+  assert.equal(market.plugins[0].source, './')
+  assert.equal(manifest.ui.surfaces[0].availability, 'session')
+  assert.ok(manifest.mcpServers[manifest.ui.surfaces[0].server])
+  assert.ok(existsSync(join(root, 'commands/advisor.md')))
+  const { hooks } = json('hooks/hooks.json')
+  assert.deepEqual(Object.keys(hooks).sort(), [
+    'PostToolUse',
+    'PostToolUseFailure',
+    'PreToolUse',
+    'SessionStart',
+    'Stop',
+    'UserPromptSubmit',
+  ])
+  assert.equal(hooks.PreToolUse[0].matcher, `^${toolName}$`)
+  for (const name of Object.keys(hooks)) {
+    const h = hooks[name][0].hooks[0]
+    assert.equal(h.type, 'process')
+    assert.equal(h.timeoutMs, ['PostToolUse', 'PostToolUseFailure', 'Stop'].includes(name) ? 180000 : 5000)
+    const target = (h.command === 'node' ? h.args.at(-1) : h.command).replace('${ZCODE_PLUGIN_ROOT}', root)
+    assert.ok(existsSync(target))
+  }
+  for (const file of ['server.mjs', 'hook.mjs', 'extension.js', 'panel.html', 'cdp.mjs', 'zcode-pro.mjs'])
+    assert.ok(existsSync(join(root, 'dist', file)))
+})
+
+test('extension installs once, calls scoped API and updates busy/active UI on streamed frames', async (t) => {
+  const dom = new JSDOM(
+    '<main data-session-id="first"><button data-testid="chat-model-select-trigger"></button></main>',
+  )
+  const win = dom.window
+  Object.assign(globalThis, { window: win, document: win.document, HTMLButtonElement: win.HTMLButtonElement })
+  const attach = win.HTMLElement.prototype.attachShadow
+  let shadow: ShadowRoot | undefined
+  win.HTMLElement.prototype.attachShadow = function (options) {
+    shadow = attach.call(this, options)
+    return shadow
+  }
+  const bridge = { port: 34343, token: randomBytes(32).toString('hex') }
+  const calls: string[] = []
+  let busy = false
+  let frames!: ReadableStreamDefaultController<Uint8Array>
+  const stream = new ReadableStream<Uint8Array>({
+    start(c) {
+      frames = c
+    },
+  })
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    assert.equal(new Headers(init?.headers).get('Authorization') === `Bearer ${bridge.token}`, true)
+    if (String(url).endsWith('/events')) return new Response(stream)
+    const request = JSON.parse(String(init?.body))
+    calls.push(request.id)
+    return Response.json({
+      selection: { ...defaults, mode: 'hybrid', model: 'M4', effort: 'high' },
+      providers: [],
+      history: [],
+      steps: 0,
+      busy,
+    })
+  })
+  t.after(() => {
+    ;(win as any)[Symbol.for('zcode-advisor.installed')]?.dispose()
+    frames.close()
+    win.close()
+    for (const key of ['window', 'document', 'HTMLButtonElement']) Reflect.deleteProperty(globalThis, key)
+  })
+  install(bridge, 'v1')
+  install(bridge, 'v1')
+  await wait(25)
+  assert.ok(shadow)
+  const signal = shadow.querySelector<HTMLButtonElement>('#signal')!
+  assert.equal(signal.title, 'Advisor: M4 · high (Hybrid)')
+  assert.equal(win.document.querySelector('main')!.children.length, 2)
+  assert.equal(signal.getAttribute('popovertarget') || signal.getAttribute('commandfor'), 'popover')
+  assert.ok(calls.length > 0 && calls.every((v) => v === 'first'))
+  busy = true
+  frames.enqueue(new TextEncoder().encode('event: consultation_started\ndata: {"sessionId":"first"}\n\n'))
+  await wait(25)
+  assert.ok(signal.classList.contains('busy'))
+  busy = false
+  frames.enqueue(new TextEncoder().encode('event: consultation_finished\ndata: {"sessionId":"first"}\n\n'))
+  await wait(25)
+  assert.ok(!signal.classList.contains('busy'))
+  win.document.querySelector('main')!.dataset.sessionId = 'second'
+  await wait(25)
+  assert.equal(calls.at(-1), 'second')
+})

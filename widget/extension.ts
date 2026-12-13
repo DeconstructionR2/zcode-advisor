@@ -1,0 +1,141 @@
+import { observe, owner } from './anchors.ts'
+import { mount } from '../src/ui/controls.ts'
+import type { Call, View } from '../src/ui/contract.ts'
+
+const css = `
+:host{display:inline-flex;align-items:center;flex:none;position:relative;font:inherit}
+#signal{display:inline-flex;gap:4px;align-items:center;height:26px;border:0;background:transparent;border-radius:7px;padding:0 6px;font:inherit;color:var(--color-foreground-subtle,GrayText);cursor:pointer}
+#signal:hover,#signal:focus-visible{background:var(--color-hover,ButtonFace)}
+#signal.active{color:var(--color-primary,Highlight)}
+#signal span:not(:empty){font-size:10px;font-weight:550;max-width:6em;text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
+#signal.busy svg{animation:review 1.25s ease-in-out infinite}
+@keyframes review{50%{opacity:.38;transform:scale(.84)}}
+@media(prefers-reduced-motion:reduce){#signal.busy svg{animation:none}#signal.busy{border:1px solid currentColor}}
+#popover{position:fixed;inset:auto;margin:0;padding:0;box-sizing:border-box;width:min(350px,calc(100vw - 16px));max-height:min(660px,calc(100vh - 16px));overflow:auto;border:1px solid var(--color-border,ButtonBorder);background:var(--color-popover,Canvas);color:var(--color-foreground,CanvasText);border-radius:12px;box-shadow:0 8px 34px #0002;font:13px/1.5 system-ui}
+`
+type Descriptor = { port: number; token: string }
+type Installation = { dispose: () => void; version: string }
+const key = Symbol.for('zcode-advisor.installed')
+export function install({ port, token }: Descriptor, version: string) {
+  const scope = window as unknown as Record<symbol, Installation>
+  if (scope[key]?.version === version) return
+  scope[key]?.dispose()
+  const controller = new AbortController()
+  const { signal } = controller
+  const base = `http://127.0.0.1:${port}`
+  const headers = { Authorization: `Bearer ${token}` }
+  const listeners = new Set<(session: string, event: string) => void>()
+  const detach = observe(document, (trigger, id) => {
+    const host = document.createElement('span')
+    const shadow = host.attachShadow({ mode: 'closed' })
+    shadow.innerHTML = `<style>${css}</style><button type="button" id="signal" aria-label="Advisor" aria-haspopup="dialog">
+      <svg width="19" height="19" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+        <circle cx="12" cy="12" r="2.4"/><path d="M7.2 7.3a6.8 6.8 0 0 0 0 9.4m9.6 0a6.8 6.8 0 0 0 0-9.4M4.3 4.5a10.7 10.7 0 0 0 0 15m15.4 0a10.7 10.7 0 0 0 0-15"/>
+      </svg><span></span></button><div id="popover" popover="auto" role="dialog" aria-label="顾问设置"><div></div></div>`
+    const button = shadow.querySelector('button')!
+    const badge = button.querySelector('span')!
+    const pop = shadow.querySelector<HTMLElement>('#popover')!
+    if ('commandForElement' in HTMLButtonElement.prototype) {
+      button.setAttribute('commandfor', 'popover')
+      button.setAttribute('command', 'toggle-popover')
+    } else button.setAttribute('popovertarget', 'popover')
+    let disposed = false
+    function paint(view: View) {
+      const { mode, model, effort } = view.selection
+      const enabled = mode !== 'off'
+      button.classList.toggle('active', enabled)
+      button.classList.toggle('busy', view.busy)
+      badge.textContent = enabled ? (model ?? mode) : ''
+      button.title =
+        'Advisor: ' +
+        (enabled
+          ? `${[model, effort].filter(Boolean).join(' · ')} (${mode[0].toUpperCase() + mode.slice(1)})`
+          : 'Off') +
+        (view.busy ? ' · Reviewing…' : '')
+      button.setAttribute('aria-label', button.title)
+    }
+    let sequence = 0
+    const call: Call = async (action, args = {}) => {
+      if (disposed || owner(trigger) !== id) throw Error('Session changed')
+      const n = ++sequence
+      const response = await fetch(base + '/call', {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        redirect: 'error',
+        credentials: 'omit',
+        body: JSON.stringify({ id, action, args }),
+        signal,
+      })
+      if (!response.ok) throw Error('Advisor unavailable')
+      const view: View = await response.json()
+      if (!disposed && n === sequence) paint(view)
+      return view
+    }
+    function position() {
+      if (!pop.matches(':popover-open')) return
+      const box = button.getBoundingClientRect()
+      pop.style.left = Math.max(8, Math.min(box.left, innerWidth - pop.offsetWidth - 8)) + 'px'
+      const above = box.top > innerHeight - box.bottom
+      pop.style.maxHeight = `${Math.max(80, (above ? box.top : innerHeight - box.bottom) - 14)}px`
+      pop.style.top = above ? 'auto' : `${box.bottom + 6}px`
+      pop.style.bottom = above ? `${innerHeight - box.top + 6}px` : 'auto'
+    }
+    const controls = mount(pop.firstElementChild as HTMLElement, call, true)
+    function receive(session: string, event: string) {
+      if (session !== id && session !== '*' && event !== 'changed') return
+      if (session === id && event.startsWith('consultation_'))
+        button.classList.toggle('busy', event === 'consultation_started')
+      void controls.refresh().catch(() => {
+        button.title = 'Advisor: unavailable'
+      })
+    }
+    listeners.add(receive)
+    pop.addEventListener('toggle', () => {
+      position()
+      if (pop.matches(':popover-open')) receive(id, 'changed')
+    })
+    window.addEventListener('resize', position)
+    return {
+      host,
+      dispose: () => {
+        disposed = true
+        listeners.delete(receive)
+        controls.dispose()
+        window.removeEventListener('resize', position)
+      },
+    }
+  })
+  scope[key] = {
+    version,
+    dispose() {
+      controller.abort()
+      detach()
+      delete scope[key]
+    },
+  }
+  async function events() {
+    while (!signal.aborted) {
+      try {
+        const r = await fetch(base + '/events', { headers, signal, redirect: 'error', credentials: 'omit' })
+        if (!r.ok || !r.body) throw Error('Bridge unavailable')
+        for (const listener of listeners) listener('*', 'changed')
+        const reader = r.body.pipeThrough(new TextDecoderStream()).getReader()
+        let buffer = ''
+        while (!signal.aborted) {
+          const { value, done } = await reader.read()
+          if (done) break
+          const parts = (buffer + value).split('\n\n')
+          buffer = parts.pop()!
+          for (const frame of parts) {
+            const match = frame.match(/^event: (\w+)\ndata: (.+)$/)
+            if (match) for (const listener of listeners) listener(JSON.parse(match[2]).sessionId, match[1])
+          }
+        }
+      } catch {
+        if (signal.aborted) return
+      }
+      await new Promise((resolve) => setTimeout(resolve, 2000))
+    }
+  }
+  void events()
+}

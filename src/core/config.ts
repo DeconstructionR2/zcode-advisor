@@ -1,0 +1,144 @@
+import { z } from 'zod'
+import { sessionId, type State, type Store } from './state-ledger.ts'
+import type { Provider, Selection } from './types.ts'
+
+const name = z
+  .string()
+  .trim()
+  .min(1)
+  .max(256)
+  .regex(/^[^\x00-\x1f]+$/)
+  .refine((v) => !(v in Object.prototype))
+const effort = z.enum(['low', 'medium', 'high', 'xhigh', 'max'])
+export const providerSchema = z.strictObject({
+  id: name,
+  name,
+  protocol: z.enum(['chat', 'responses', 'anthropic', 'minimax', 'minimax-anthropic', 'kimi', 'gemini']),
+  baseURL: z
+    .string()
+    .url()
+    .refine((value) => {
+      const url = new URL(value)
+      return (
+        ['http:', 'https:'].includes(url.protocol) &&
+        !url.username &&
+        !url.password &&
+        !url.search &&
+        !url.hash
+      )
+    }),
+  models: z
+    .array(
+      z.strictObject({
+        id: name,
+        name: name.optional(),
+        contextWindow: z.int().min(1024).max(10000000),
+        supportsImages: z.boolean(),
+        efforts: z.array(effort),
+        mapping: z.enum(['effort', 'thinking', 'none']).optional(),
+      }),
+    )
+    .refine((list) => new Set(list.map((m) => m.id)).size === list.length),
+})
+const selection = z.strictObject({
+  mode: z.enum(['off', 'tool', 'hybrid', 'proactive']),
+  reviewEverySteps: z.int().min(1).max(30),
+  midTurn: z.boolean(),
+  provider: name.optional(),
+  model: name.optional(),
+  effort: effort.optional(),
+  timeoutMs: z.int().min(1).max(180000),
+})
+const schema = z.strictObject({
+  providers: z.array(providerSchema),
+  defaultAdvisor: selection,
+  sessionOverrides: z.record(name, selection),
+})
+export type Config = z.infer<typeof schema>
+export const defaults: Selection = { mode: 'off', reviewEverySteps: 5, midTurn: false, timeoutMs: 180000 }
+export function config(store: Store): Config {
+  return schema.parse(
+    store.read('config.json', { providers: [], defaultAdvisor: defaults, sessionOverrides: {} }),
+  )
+}
+export function current(c: Config, id: string): Selection {
+  return c.sessionOverrides[sessionId(id)] ?? c.defaultAdvisor
+}
+export function freeze(store: Store, id: string) {
+  return store.atomic(() => {
+    const c = config(store)
+    if (id !== 'draft' && !c.sessionOverrides[sessionId(id)]) {
+      c.sessionOverrides[id] = { ...c.defaultAdvisor }
+      store.write('config.json', c)
+    }
+    return current(c, id)
+  })
+}
+export function target(c: Config, s: Selection) {
+  const provider = c.providers.find((p) => p.id === s.provider)
+  const model = provider?.models.find((m) => m.id === s.model)
+  if (!provider || !model || (s.effort && (model.mapping === 'none' || !model.efforts.includes(s.effort))))
+    throw Error('unavailable')
+  return { provider, model }
+}
+export function select(store: Store, id: string, patch: Partial<Selection>) {
+  const apply = (state?: State) => {
+    const c = config(store)
+    const old = current(c, id)
+    const next = selection.parse({ ...old, ...patch })
+    if ((old.provider !== next.provider || old.model !== next.model) && !('effort' in patch))
+      delete next.effort
+    if (next.mode !== 'off' || patch.provider || patch.model || patch.effort) target(c, next)
+    if (state) {
+      c.sessionOverrides[id] = next
+      // The panel can disable and re-enable the tool between two hook events.
+      if (next.mode === 'off' || next.mode === 'proactive') state.guidanceInjected = false
+    }
+    c.defaultAdvisor = next
+    store.write('config.json', c)
+    return next
+  }
+  return id === 'draft' ? store.atomic(apply) : store.update(id, apply)
+}
+export function secrets(store: Store) {
+  return z.record(name, z.string()).parse(store.read('secrets.json', {}))
+}
+export function resolveKey(value?: string) {
+  const env = value?.match(/^\$\{([A-Za-z_]\w*)\}$/)
+  return env ? process.env[env[1]] : value
+}
+// Never rebind a saved credential to a newly edited origin.
+export function saveProvider(store: Store, input: Provider, credential?: string) {
+  const p = providerSchema.parse(input)
+  store.atomic(() => {
+    const c = config(store)
+    const keys = secrets(store)
+    const prev = c.providers.find((x) => x.id === p.id)
+    if (keys[p.id] && prev?.baseURL !== p.baseURL) throw Error('Use a new provider ID for another endpoint')
+    if (prev) Object.assign(prev, p)
+    else c.providers.push(p)
+    if (credential?.trim())
+      keys[p.id] = z
+        .string()
+        .max(8192)
+        .regex(/^[^\r\n]+$/)
+        .parse(credential.trim())
+    store.write('config.json', c)
+    if (credential?.trim()) store.write('secrets.json', keys)
+  })
+}
+export function redactor(store: Store) {
+  const keys = Object.values(secrets(store))
+    .map(resolveKey)
+    .filter((k): k is string => !!k)
+  return (text: string) => {
+    for (const key of keys) text = text.replaceAll(key, '[REDACTED]')
+    return text.replace(
+      /(\bBearer\s+|["']?(?:api[_-]?key|access[_-]?token|authorization)["']?\s*[:=]\s*["']?(?:Bearer\s+)?)([^\s,"'}]+)/gi,
+      '$1[REDACTED]',
+    )
+  }
+}
+export function redact(store: Store, text: string) {
+  return redactor(store)(text)
+}
