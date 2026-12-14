@@ -1,9 +1,9 @@
 import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createConnection } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -20,7 +20,7 @@ const skip =
     ? 'Requires a Windows production build'
     : false
 
-async function setup(t: TestContext, send?: Engine['send']) {
+async function setup(t: TestContext, send?: Engine['send'], before?: (home: string) => void) {
   const home = mkdtempSync(join(tmpdir(), 'advisor relay-'))
   const previous = process.env.ZCODE_PLUGIN_DATA
   process.env.ZCODE_PLUGIN_DATA = home
@@ -47,6 +47,7 @@ async function setup(t: TestContext, send?: Engine['send']) {
     )
     select(store, 'draft', { mode: 'proactive', provider: 'test', model: 'mock', reviewEverySteps: 1 })
   }
+  before?.(home)
   await startRelay({ store, send }, shutdown.signal)
   function post(event = 'PostToolUse', session = 'test') {
     const child = spawn(exe, [], {
@@ -135,5 +136,48 @@ test(
       assert.equal(store.history('test')[0].outcome, 'cancelled')
     }
     assert.equal(store.history('test').length, 2)
+  },
+)
+
+test(
+  'a relay directory that already exists is made private before the credentials file is created',
+  { skip, timeout: 10000 },
+  async (t) => {
+    // Created by an ordinary process, the directory inherits the ordinary ACL of
+    // its parent instead of the relay's protected current-user-only one.
+    const { dir } = await setup(t, undefined, (home) => mkdirSync(join(home, 'relay')))
+    assert.equal(readdirSync(dir).length, 1)
+    const acl = execFileSync('C:\\Windows\\System32\\icacls.exe', [dir], { encoding: 'utf8', windowsHide: true })
+    const entries = acl.split(/\r?\n/).filter((line) => /:\(/.test(line)).map((line) => line.trim())
+    // The current user with full control and network logons with none: nothing
+    // inherited from the parent survives, exactly as for a directory made fresh.
+    assert.equal(entries.length, 2)
+    assert.ok(entries.some((entry) => /:\(N\)$/.test(entry)), acl)
+    assert.ok(entries.some((entry) => /:\(F\)$/.test(entry)), acl)
+    assert.ok(entries.every((entry) => !entry.includes('(I)')), acl)
+  },
+)
+
+test(
+  'a plain file in the way of the relay directory is never opened or changed',
+  { skip, timeout: 10000 },
+  async (t) => {
+    const acl = (file: string) =>
+      execFileSync('C:\\Windows\\System32\\icacls.exe', [file], { encoding: 'utf8', windowsHide: true })
+    let blocker = ''
+    let before = ''
+    // Publishing fails, and the blocker comes out exactly as it went in: the
+    // relay must not have touched the permissions of something it did not create.
+    await assert.rejects(
+      setup(t, undefined, (home) => {
+        blocker = join(home, 'relay')
+        writeFileSync(blocker, 'not a directory')
+        before = acl(blocker)
+      }),
+      /Cannot secure or publish hook relay/,
+    )
+    assert.ok(before.includes('(I)'))
+    assert.equal(readFileSync(blocker, 'utf8'), 'not a directory')
+    assert.equal(acl(blocker), before)
   },
 )

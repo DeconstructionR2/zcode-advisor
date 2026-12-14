@@ -143,6 +143,9 @@ export function saveProvider(store: Store, input: Provider, credential?: string,
       delete keys[p.id]
       secretsChanged = true
     }
+    // The catalog goes first: an interrupted save can leave a provider without
+    // its credential, which the user re-enters, but never a credential without
+    // its provider. Deletion reverses this order for the same reason.
     store.write('config.json', c)
     if (secretsChanged) store.write('secrets.json', keys)
   })
@@ -180,14 +183,22 @@ export function deleteProvider(store: Store, providerId: string, activeSession?:
     const keys = secrets(store)
     const hadKey = Object.hasOwn(keys, id)
     if (hadKey) delete keys[id]
-    store.write('config.json', c)
+    // Remove the credential first. Should the next write fail, the provider
+    // merely stays without a key; the reverse order could strand a key with no
+    // provider, which the importer then refuses to bind forever.
     if (hadKey) store.write('secrets.json', keys)
+    store.write('config.json', c)
   })
 }
+// Local gateways take placeholder keys such as "local" or "test". Shorter than
+// this they are ordinary words and are not redacted as substrings; an explicit
+// credential context (Bearer, api_key=, authorization:) still redacts any length.
+export const MIN_REDACTED_SECRET_LENGTH = 8
 export function redactor(store: Store) {
-  const keys = Object.values(secrets(store))
-    .map(resolveKey)
-    .filter((k): k is string => !!k)
+  const keys = [...new Set(Object.values(secrets(store)).map(resolveKey).filter((k): k is string => !!k))]
+    .filter((key) => key.length >= MIN_REDACTED_SECRET_LENGTH)
+    // Longest first: a key extending another must not leave its suffix behind.
+    .sort((a, b) => b.length - a.length)
   return (text: string) => {
     for (const key of keys) text = text.replaceAll(key, '[REDACTED]')
     return text.replace(

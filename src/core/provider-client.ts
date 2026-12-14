@@ -1,3 +1,4 @@
+import { MIN_REDACTED_SECRET_LENGTH } from './config.ts'
 import { post } from './network.ts'
 import { reasoning } from './reasoning.ts'
 import type { Block, Effort, Model, Protocol, Provider } from './types.ts'
@@ -317,6 +318,10 @@ export async function request(
     throw new Error(record(err).message === 'failed' ? 'failed' : 'unavailable')
   }
   const result = parse(protocol, modelId, response.status, response.body)
-  if (result.text.includes(key)) throw new Error('failed')
+  // A placeholder key of a local gateway (local, test, none) is an ordinary
+  // word: only a reply that is exactly the key echoes it. A real key is a leak
+  // wherever it appears.
+  if ((key.length >= MIN_REDACTED_SECRET_LENGTH && result.text.includes(key)) || result.text.trim() === key)
+    throw new Error('failed')
   return result
 }

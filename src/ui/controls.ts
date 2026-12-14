@@ -626,6 +626,9 @@ function providerEditor(ui: UI, run: Run) {
       try {
         if (/^\$\{[A-Za-z_]\w*\}$/.test(value)) args.credential = value
         else if (value) {
+          // The MCP service may have restarted and rotated its key while this
+          // form was open. Seal with the key it publishes now, not at opening.
+          const key = publicKey
           if (!crypto || !key || value.startsWith('${'))
             return text(feedback, '请使用 ${ENV_VAR} 格式引用环境变量。')
           const rsa = await crypto.importKey('jwk', key, { name: 'RSA-OAEP', hash: 'SHA-256' }, false, [

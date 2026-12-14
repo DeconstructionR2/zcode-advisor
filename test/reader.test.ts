@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
 import {
   existsSync,
   mkdirSync,
@@ -13,8 +14,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test, type TestContext } from 'node:test'
+import { Worker } from 'node:worker_threads'
 import { artifactLoader } from '../src/core/artifact-loader.ts'
-import { probe, readTranscript } from '../src/core/transcript-reader.ts'
+import { CompactionReader, probe, readTranscript } from '../src/core/transcript-reader.ts'
 import type { Hook } from '../src/core/types.ts'
 
 const session = 'ses_Test'
@@ -442,3 +444,289 @@ test('schema drift falls back without mixing SQLite and JSONL history', (t) => {
     ['user', 'assistant', 'tool'],
   )
 })
+
+test('ordinary JSON with media-like keys or type=file is preserved while real media JSON still extracts images', (t) => {
+  const dataUrlJson = '{"app":"demo","dataUrl":"https://api.example.com/v1/data","criticalBug":true}'
+  const fileJson = '{"type":"file","path":"src/a.ts","summary":"keep"}'
+  const fileContentJson = '{"type":"file","path":"src/a.ts","content":"hello"}'
+  const base64FlagJson = '{"base64":false,"count":3}'
+  const mcpImageJson = JSON.stringify({ type: 'mcp-image-artifact', dataUrl: url })
+  const artifactJson = JSON.stringify({ type: 'file', mime: 'image/png', artifactUri: ref })
+
+  // SQLite path
+  const f = fixture(t)
+  writeFileSync(join(f.artifacts, filename), url)
+  f.message('u', 0, user)
+  f.part('u', 0, { type: 'text', text: 'inspect JSON outputs' })
+  f.message('a', 1, assistant)
+  const outputs: [string, string][] = [
+    ['call-dataurl', dataUrlJson],
+    ['call-file', fileJson],
+    ['call-file-content', fileContentJson],
+    ['call-flag', base64FlagJson],
+    ['call-mcp-image', mcpImageJson],
+    ['call-artifact-json', artifactJson],
+  ]
+  outputs.forEach(([callID, output], i) => {
+    f.part('a', i, {
+      type: 'tool',
+      tool: 'Read',
+      callID,
+      state: { status: 'completed', input: {}, output },
+    })
+  })
+  const sqlite = f.read()
+  assert.equal(sqlite.source, 'sqlite')
+  const sqliteBlocks = sqlite.messages.flatMap((m) => m.blocks)
+  const findResult = (blocks: typeof sqliteBlocks, callID: string) => {
+    const block = blocks.find((b) => b.type === 'result' && b.callID === callID)
+    assert.ok(block && block.type === 'result', `missing result block for ${callID}`)
+    return block.output
+  }
+  for (const [callID, expected] of [
+    ['call-dataurl', dataUrlJson],
+    ['call-file', fileJson],
+    ['call-file-content', fileContentJson],
+    ['call-flag', base64FlagJson],
+  ] as const) {
+    const out = findResult(sqliteBlocks, callID)
+    assert.doesNotMatch(out, /\[Attachment omitted\]|\[media omitted\]/)
+    assert.deepEqual(JSON.parse(out), JSON.parse(expected))
+  }
+  assert.equal(
+    sqliteBlocks.some((b) => b.type === 'text' && b.text.includes('[Attachment omitted]')),
+    false,
+  )
+  const sqliteImages = sqliteBlocks.filter((b) => b.type === 'image')
+  assert.equal(sqliteImages.length, 2)
+  assert.ok(sqliteImages.every((img) => img.type === 'image' && img.mime === 'image/png' && img.data === png))
+
+  // Sidecar / Hook path (both JSON string and structured object payloads)
+  const s = paths(t)
+  writeFileSync(join(s.artifacts, filename), url)
+  const events = [
+    hook('UserPromptSubmit', { prompt: 'inspect hook payloads' }),
+    hook('PostToolUse', { tool_use_id: 'h-dataurl-str', tool_name: 'Read', tool_input: {}, tool_response: dataUrlJson }),
+    hook('PostToolUse', {
+      tool_use_id: 'h-dataurl-obj',
+      tool_name: 'Read',
+      tool_input: {},
+      tool_response: JSON.parse(dataUrlJson),
+    }),
+    hook('PostToolUse', { tool_use_id: 'h-file-str', tool_name: 'Read', tool_input: {}, tool_response: fileJson }),
+    hook('PostToolUse', {
+      tool_use_id: 'h-file-obj',
+      tool_name: 'Read',
+      tool_input: {},
+      tool_response: JSON.parse(fileJson),
+    }),
+    hook('PostToolUse', { tool_use_id: 'h-flag-str', tool_name: 'Read', tool_input: {}, tool_response: base64FlagJson }),
+    hook('PostToolUse', {
+      tool_use_id: 'h-flag-obj',
+      tool_name: 'Read',
+      tool_input: {},
+      tool_response: JSON.parse(base64FlagJson),
+    }),
+    hook('PostToolUse', { tool_use_id: 'h-mcp-img', tool_name: 'MCP', tool_input: {}, tool_response: mcpImageJson }),
+  ]
+  writeFileSync(s.sidecar, events.map((e) => JSON.stringify(e)).join('\n') + '\n')
+  const sidecar = readTranscript(
+    s.home,
+    session,
+    s.sidecar,
+    hook('PostToolUse', { tool_use_id: 'h-artifact-live', tool_name: 'MCP', tool_input: {}, tool_response: artifactJson }),
+  )
+  assert.equal(sidecar.source, 'sidecar')
+  const sidecarBlocks = sidecar.messages.flatMap((m) => m.blocks)
+  for (const [callID, expected] of [
+    ['h-dataurl-str', dataUrlJson],
+    ['h-dataurl-obj', dataUrlJson],
+    ['h-file-str', fileJson],
+    ['h-file-obj', fileJson],
+    ['h-flag-str', base64FlagJson],
+    ['h-flag-obj', base64FlagJson],
+  ] as const) {
+    const out = findResult(sidecarBlocks, callID)
+    assert.doesNotMatch(out, /\[Attachment omitted\]|\[media omitted\]/)
+    assert.deepEqual(JSON.parse(out), JSON.parse(expected))
+  }
+  assert.equal(
+    sidecarBlocks.some((b) => b.type === 'text' && b.text.includes('[Attachment omitted]')),
+    false,
+  )
+  const sidecarImages = sidecarBlocks.filter((b) => b.type === 'image')
+  assert.equal(sidecarImages.length, 2)
+  assert.ok(sidecarImages.every((img) => img.type === 'image' && img.mime === 'image/png' && img.data === png))
+})
+
+test('host tool envelopes keep their content and images: Read/Write content, PDF pages, WebFetch raw-page artifact', (t) => {
+  const f = fixture(t)
+  f.message('u', 0, user)
+  f.part('u', 0, { type: 'text', text: 'review these results' })
+  f.message('a', 1, assistant)
+  const article = '# Page\n\nThe article body that the advisor must still see.'
+  const fetched = {
+    url: 'https://example.org/a',
+    finalUrl: 'https://example.org/a',
+    status: 200,
+    contentType: 'text/markdown',
+    result: article,
+    artifactUri: ref,
+    artifactPath: `C:\\data\\${filename}`,
+    truncated: true,
+  }
+  const outputs: [string, string, string][] = [
+    // ZCode Read of a PDF: { type: "parts", pages: [{ type: "image", base64, mimeType }] } yields page images.
+    [
+      'call-pdf',
+      'Read',
+      JSON.stringify({
+        type: 'parts',
+        filePath: 'C:\\repo\\c.pdf',
+        numParts: 2,
+        pages: [
+          { type: 'image', pageNumber: 1, base64: png, mimeType: 'image/png' },
+          { type: 'image', pageNumber: 2, base64: png, mimeType: 'image/png' },
+        ],
+      }),
+    ],
+    // ZCode WebFetch of a large page links the stored raw page next to its own text.
+    ['call-fetch', 'WebFetch', JSON.stringify(fetched)],
+    // A bare artifact reference is still an attachment slot.
+    ['call-slot', 'MCP', JSON.stringify({ type: 'file', mime: 'image/png', metadata: { artifactUri: ref } })],
+  ]
+  outputs.forEach(([callID, name, output], i) => {
+    f.part('a', i, { type: 'tool', tool: name, callID, state: { status: 'completed', input: {}, output } })
+  })
+  const result = (callID: string) => {
+    const block = f.read().messages.flatMap((m) => m.blocks).find((b) => b.type === 'result' && b.callID === callID)
+    assert.ok(block && block.type === 'result', `missing result for ${callID}`)
+    return block.output
+  }
+  assert.equal(result('call-fetch'), JSON.stringify(fetched))
+  // Hook stdin carries tool output as objects. ZCode Read is { type: "text",
+  // filePath, content, ... } and Write is { type: "create" | "update", ... }:
+  // both keep projecting their content, as does the WebFetch envelope.
+  const live = (callID: string, name: string, response: unknown) => {
+    const block = f.read(hook('PostToolUse', { tool_use_id: callID, tool_name: name, tool_input: {}, tool_response: response }))
+      .messages.flatMap((m) => m.blocks)
+      .find((b) => b.type === 'result' && b.callID === callID)
+    assert.ok(block && block.type === 'result', `missing live result for ${callID}`)
+    return block.output
+  }
+  assert.equal(live('live-read', 'Read', { type: 'text', filePath: 'C:\\repo\\a.ts', content: article, numLines: 3 }), article)
+  assert.equal(
+    live('live-write', 'Write', { type: 'create', filePath: 'C:\\repo\\b.ts', content: article, structuredPatch: [] }),
+    article,
+  )
+  assert.equal(live('live-fetch', 'WebFetch', fetched), article)
+
+  writeFileSync(join(f.artifacts, filename), url)
+  const blocks = f.read().messages.flatMap((m) => m.blocks)
+  const images = blocks.filter((b) => b.type === 'image')
+  assert.equal(images.length, 3)
+  assert.ok(images.every((img) => img.type === 'image' && img.mime === 'image/png' && img.data === png))
+  assert.equal(blocks.some((b) => b.type === 'text' && b.text === '[Attachment omitted]'), false)
+})
+
+test('a declared image type with an external link is ordinary JSON; only an inline or data: payload attaches', (t) => {
+  const f = fixture(t)
+  const linked =
+    '{"type":"image","mimeType":"image/png","url":"https://cdn.example.com/hero.png","alt":"Company Logo"}'
+  const outputs: [string, string][] = [
+    ['call-link', linked],
+    // A data: URL that is not an image is still an inline payload, not a link.
+    ['call-opaque', JSON.stringify({ type: 'image', mime: 'image/png', dataUrl: 'data:application/octet-stream;base64,AAAA' })],
+    ['call-inline', JSON.stringify({ type: 'image', base64: png, mimeType: 'image/png' })],
+  ]
+  f.message('u', 0, user)
+  f.part('u', 0, { type: 'text', text: 'review these' })
+  f.message('a', 1, assistant)
+  outputs.forEach(([callID, output], i) => {
+    f.part('a', i, { type: 'tool', tool: 'Read', callID, state: { status: 'completed', input: {}, output } })
+  })
+  const blocks = () => f.read().messages.flatMap((m) => m.blocks)
+  const result = (callID: string) => {
+    const block = blocks().find((b) => b.type === 'result' && b.callID === callID)
+    assert.ok(block && block.type === 'result', callID)
+    return block.output
+  }
+  // The external link is ordinary data: kept whole, as a JSON string and as an object.
+  assert.equal(result('call-link'), linked)
+  const live = f.read(hook('PostToolUse', { tool_use_id: 'live-link', tool_name: 'Read', tool_input: {}, tool_response: JSON.parse(linked) }))
+  const object = live.messages.flatMap((m) => m.blocks).find((b) => b.type === 'result' && b.callID === 'live-link')
+  assert.ok(object && object.type === 'result')
+  assert.match(object.output, /https:\/\/cdn\.example\.com\/hero\.png/)
+  assert.match(object.output, /Company Logo/)
+  // Only the two inline payloads are attachments: one decodes, one cannot.
+  const all = blocks()
+  assert.equal(all.filter((b) => b.type === 'image').length, 1)
+  assert.deepEqual(all.filter((b) => b.type === 'text' && b.text === '[Attachment omitted]').length, 1)
+})
+
+test('binary fields under transport keys stay omitted while short ordinary values are kept', (t) => {
+  const f = paths(t)
+  const garbage = '\u00ff\u0001'.repeat(3000)
+  const last = (live: Hook) =>
+    readTranscript(f.home, session, f.sidecar, live).messages.at(-1)?.blocks[0]
+  const output = (callID: string, response: unknown) => {
+    const block = last(hook('PostToolUse', { tool_use_id: callID, tool_name: 'Read', tool_input: {}, tool_response: response }))
+    assert.ok(block?.type === 'result')
+    return block.output
+  }
+  // Not base64, but this long under such a key: still a payload.
+  assert.equal(output('c1', `{"blob":"${garbage}"}`), '{"blob":"[media omitted]"}')
+  assert.equal(output('c2', { blob: garbage }), '{"blob":"[media omitted]"}')
+  assert.equal(output('c3', { base64: 'a'.repeat(100) }), '{"base64":"[media omitted]"}')
+  // Short ordinary values under the same keys are tool data.
+  assert.equal(output('c4', { base64: 'aGVsbG8=', blob: 'rev-1', dataUrl: '/v1/data' }), '{"base64":"aGVsbG8=","blob":"rev-1","dataUrl":"/v1/data"}')
+  assert.equal(output('c5', 'see data:image/png;base64,YQ== here'), 'see [media omitted] here')
+  const call = last(hook('PreToolUse', { ...tool, tool_input: { dataUrl: 'data:image/png;base64,YQ==' } }))
+  assert.ok(call?.type === 'call')
+  assert.deepEqual(call.input, { dataUrl: '[media omitted]' })
+})
+
+test(
+  'read-only host reads wait out a short lock instead of dropping to the sidecar',
+  { timeout: 30_000 },
+  async (t) => {
+    const reader = new CompactionReader()
+    t.after(() => reader.close())
+    const f = fixture(t)
+    // WAL readers never block on a writer. A rollback-journal writer holding
+    // EXCLUSIVE does, which is what a brief host lock looks like from here.
+    f.db.exec('PRAGMA journal_mode=DELETE')
+    f.message('u', 0, user)
+    f.part('u', 0, { type: 'text', text: 'prompt' })
+    // Hold the lock in another thread: this thread blocks inside the read.
+    const worker = new Worker(
+      `const { DatabaseSync } = require('node:sqlite')
+       const { parentPort, workerData } = require('node:worker_threads')
+       const db = new DatabaseSync(workerData)
+       const lock = () => { db.exec('BEGIN EXCLUSIVE'); parentPort.postMessage('locked') }
+       lock()
+       parentPort.on('message', (message) => {
+         if (message === 'go')
+           setTimeout(() => { db.exec('ROLLBACK'); parentPort.postMessage('released') }, 25)
+         if (message === 'lock') lock()
+       })`,
+      { eval: true, execArgv: [], workerData: f.path },
+    )
+    const next = async (type: string) => assert.equal((await once(worker, 'message'))[0], type)
+    const expected = { first: 'u', count: 1, marker: '' }
+    try {
+      await next('locked')
+      worker.postMessage('go')
+      assert.deepEqual(probe(f.home, session), expected)
+      await next('released')
+      worker.postMessage('lock')
+      await next('locked')
+      worker.postMessage('go')
+      assert.deepEqual(reader.sample(f.home, session), expected)
+      await next('released')
+    } finally {
+      await worker.terminate()
+    }
+  },
+)
+

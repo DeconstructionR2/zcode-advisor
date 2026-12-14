@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
 import { spawnSync } from 'node:child_process'
-import { closeSync, openSync, statSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { closeSync, openSync, statSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { randomUUID, createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
@@ -20,6 +20,18 @@ export function sessionId(id: unknown): string {
 }
 export function digest(value: string) {
   return createHash('sha256').update(value).digest('hex')
+}
+// The current user cannot change while the process runs, so whoami.exe is
+// consulted once. Only a well-formed SID is remembered, never a failure.
+let owner: string | undefined
+function ownerSid(): string {
+  if (owner) return owner
+  const opts = { windowsHide: true, shell: false, encoding: 'utf8' as const, timeout: 3000 }
+  const user = spawnSync('C:\\Windows\\System32\\whoami.exe', ['/user', '/fo', 'csv', '/nh'], opts)
+  const sid = user.stdout?.match(/S-1-\d+(?:-\d+)+/)?.[0]
+  if (!sid) throw Error('Cannot identify file owner')
+  owner = sid
+  return sid
 }
 export type State = {
   turn: number
@@ -74,6 +86,8 @@ export class Store {
       CREATE INDEX IF NOT EXISTS audit_session ON audit(id, seq);
       CREATE TABLE IF NOT EXISTS audit_original(seq INTEGER PRIMARY KEY REFERENCES audit(seq) ON DELETE CASCADE, text TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS seen(id TEXT, call TEXT, PRIMARY KEY(id,call));`)
+    // Enforce audit_original -> audit on every connection; a pragma is per connection.
+    this.db.exec('PRAGMA foreign_keys=ON')
   }
   file(name: string) {
     return join(this.dir, name)
@@ -112,21 +126,27 @@ export class Store {
   }
   write(name: string, value: unknown) {
     const temp = this.file(`${randomUUID()}.tmp`)
-    writeFileSync(temp, '', { mode: 0o600, flag: 'wx' })
-    if (process.platform === 'win32' && name !== 'config.json') {
-      const opts = { windowsHide: true, shell: false, encoding: 'utf8' as const, timeout: 3000 }
-      const user = spawnSync('C:\\Windows\\System32\\whoami.exe', ['/user', '/fo', 'csv', '/nh'], opts)
-      const sid = user.stdout?.match(/S-1-\d+(?:-\d+)+/)?.[0]
-      if (!sid) throw Error('Cannot identify file owner')
-      const acl = spawnSync(
-        'C:\\Windows\\System32\\icacls.exe',
-        [temp, '/inheritance:r', '/grant:r', `*${sid}:(F)`],
-        opts,
-      )
-      if (acl.status !== 0) throw Error('Cannot secure private file')
+    try {
+      writeFileSync(temp, '', { mode: 0o600, flag: 'wx' })
+      if (process.platform === 'win32' && name !== 'config.json') {
+        const opts = { windowsHide: true, shell: false, encoding: 'utf8' as const, timeout: 3000 }
+        const acl = spawnSync('C:\\Windows\\System32\\icacls.exe', [temp, '/inheritance:r', '/grant:r', `*${ownerSid()}:(F)`], opts)
+        if (acl.status !== 0) throw Error('Cannot secure private file')
+      }
+      writeFileSync(temp, JSON.stringify(value, null, 2))
+      renameSync(temp, this.file(name))
+    } catch (err) {
+      // Never leave a new private file, even an empty one, in the data directory.
+      try {
+        unlinkSync(temp)
+      } catch {
+        /* It was never created. */
+      }
+      throw err
+    } finally {
+      // The next read sees the file as it is now, never a cached revision.
+      this.files.delete(name)
     }
-    writeFileSync(temp, JSON.stringify(value, null, 2))
-    renameSync(temp, this.file(name))
   }
   atomic<T>(fn: () => T): T {
     this.db.exec('BEGIN IMMEDIATE')

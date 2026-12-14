@@ -35,6 +35,13 @@ const failures: Record<string, string> = {
   withheld: 'withheld',
   steered: 'steered',
 }
+// SQLITE_BUSY (5) and SQLITE_LOCKED (6) are a momentary lock on the private
+// database. They say nothing about a lease, unlike a database that cannot be
+// read at all.
+function locked(err: unknown): boolean {
+  const errcode = typeof err === 'object' && err !== null && 'errcode' in err ? err.errcode : undefined
+  return errcode === 5 || errcode === 6 || (err instanceof Error && /busy|locked/i.test(err.message))
+}
 export type Eligibility = 'ready' | 'off' | 'missing_model' | 'missing_key' | 'same_model' | 'unsupported_effort'
 export function eligibilityOf(
   store: Store,
@@ -102,12 +109,15 @@ export async function consult(
   }
   const timeout = AbortSignal.timeout(Math.min(s.timeoutMs, options.live ? 177000 : 180000))
   const steering = new AbortController()
-  const signal = AbortSignal.any([timeout, steering.signal, ...(options.signal ? [options.signal] : [])])
+  // Ends a consultation whose lease can no longer be read at all. That is a
+  // failure of this process, not a newer message: it is never "steered".
+  const fatal = new AbortController()
+  const signal = AbortSignal.any([timeout, steering.signal, fatal.signal, ...(options.signal ? [options.signal] : [])])
   const watch = setInterval(() => {
     try {
       if (store.state(id)[slot]?.owner !== owner) steering.abort()
-    } catch {
-      steering.abort()
+    } catch (err) {
+      if (!locked(err)) fatal.abort()
     }
   }, 250)
   let boundary: string | undefined
@@ -173,13 +183,15 @@ export async function consult(
     const reason = err instanceof Error ? err.message : ''
     audit.outcome = steering.signal.aborted
       ? 'steered'
-      : timeout.aborted
-        ? 'timed_out'
-        : signal.aborted
-          ? 'cancelled'
-          : Object.hasOwn(failures, reason)
-            ? failures[reason]
-            : 'provider_error'
+      : fatal.signal.aborted
+        ? 'cancelled'
+        : timeout.aborted
+          ? 'timed_out'
+          : signal.aborted
+            ? 'cancelled'
+            : Object.hasOwn(failures, reason)
+              ? failures[reason]
+              : 'provider_error'
     audit.text = fallback(audit.outcome)
   } finally {
     clearInterval(watch)

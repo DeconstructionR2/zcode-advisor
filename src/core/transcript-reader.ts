@@ -21,10 +21,19 @@ function str(value: unknown): string {
   return typeof value === 'string' ? value : ''
 }
 const secretField = /^(?:api[_-]?key|authorization|access[_-]?token|password|image_ref|frame_id)$/i
+// A binary field is an encoded payload, not any value under a transport key:
+// a URL or a flag named dataUrl/base64/blob is ordinary tool data. Anything
+// this long under such a key is a payload whatever its characters.
+const MAX_OPAQUE = 4096
+const encoded = /^[\s]*[A-Za-z0-9+/]{64,}={0,2}[\s]*$/
+const jsonBinary = /("(?:base64|blob|dataUrl)"\s*:\s*")(?:[A-Za-z0-9+/]{64,}={0,2}|[^"]{4096,})"/gi
+function binaryValue(value: string): boolean {
+  return /^data:/i.test(value) || value.length >= MAX_OPAQUE || encoded.test(value)
+}
 function cleanText(text: string): string {
   return text
     .replace(/data:[\w.+/-]+;base64,[^\s"'<>)]*/gi, '[media omitted]')
-    .replace(/("(?:base64|blob|dataUrl)"\s*:\s*")[^"]*"/gi, '$1[media omitted]"')
+    .replace(jsonBinary, '$1[media omitted]"')
     .replace(/(\bBearer\s+|"?(?:api[_-]?key|access[_-]?token|authorization|password|frame_id)"?\s*[:=]\s*"?(?:Bearer\s+)?)[^\s,"'}]+/gi, '$1[REDACTED]')
 }
 
@@ -36,8 +45,11 @@ function serialized(value: unknown): string {
     return JSON.stringify(value ?? '', function (key, v) {
       if (secretField.test(key)) return '[REDACTED]'
       if (key === '_meta') return undefined
-      if (key === 'base64' || key === 'blob' || key === 'dataUrl' ||
-          (key === 'data' && (this.type === 'image' || this.mimeType || this.mediaType)))
+      if (
+        (key === 'base64' || key === 'blob' || key === 'dataUrl' ||
+          (key === 'data' && (this.type === 'image' || this.mimeType || this.mediaType))) &&
+        typeof v === 'string' && binaryValue(v)
+      )
         return '[media omitted]'
       return typeof v === 'string' ? cleanText(v) : v
     }) ?? ''
@@ -55,7 +67,8 @@ function snapshot<T>(home: string, read: (db: DatabaseSync) => T): T | undefined
   const url = pathToFileURL(join(home, 'cli', 'db', 'db.sqlite'))
   url.searchParams.set('mode', 'ro')
   try {
-    const db = new DatabaseSync(url.href, { readOnly: true })
+    // Wait out a short host lock instead of dropping to an incomplete sidecar.
+    const db = new DatabaseSync(url.href, { readOnly: true, timeout: 500 })
     try {
       // Deferred read transaction: all SELECTs see the same committed WAL snapshot.
       db.exec('BEGIN')
@@ -115,7 +128,7 @@ export class CompactionReader {
       if (!this.db) {
         const url = pathToFileURL(file)
         url.searchParams.set('mode', 'ro')
-        this.db = new DatabaseSync(url.href, { readOnly: true })
+        this.db = new DatabaseSync(url.href, { readOnly: true, timeout: 500 })
         this.ino = stat.ino
       }
       return probeSession(this.db, id)
@@ -210,6 +223,85 @@ function imageQueue() {
 
 type Images = ReturnType<typeof imageQueue>
 
+// A state.attachments entry routed through modelContentLayout is an explicit
+// file slot. JSON parsed from tool output can never forge this marker.
+class AttachmentSlot {
+  part: ObjectData
+  constructor(part: ObjectData) {
+    this.part = part
+  }
+}
+
+const mcpArtifactText =
+  /^MCP image content saved instead of being inlined: (image\/[\w.+-]+),[^\n]*\nArtifact: [^\n]*\nArtifact URI: (zcode-artifact:\/\/\S+)$/
+
+function imageStdout(part: ObjectData): string {
+  if (part.isImage !== true || typeof part.stdout !== 'string') return ''
+  const compact = part.stdout.replace(/\s/g, '')
+  return /^data:image\//i.test(compact) || compact.startsWith('zcode-artifact://') ? compact : ''
+}
+
+// Only a recognizable media payload turns tool JSON into an attachment. A field
+// name such as `base64` or `dataUrl`, or `type: "file"`, is ordinary tool data.
+function isMedia(part: ObjectData): boolean {
+  if (part.type === 'mcp-image-artifact') return typeof part.dataUrl === 'string'
+  const source = object(part.source)
+  const metadata = object(part.metadata)
+  const strings = (values: unknown[]) => values.filter((v): v is string => typeof v === 'string')
+  if (strings([part.dataUrl, part.url, part.uri, part.content]).some((v) => /^data:image\//i.test(v)))
+    return true
+  // A stored artifact marks an attachment only when the object has no readable
+  // content of its own: a WebFetch result merely links its raw page.
+  const content = Array.isArray(part.content) && !part.content.length ? part.structuredContent : part.content
+  const reference = strings([part.artifactUri, metadata.artifactUri, source.uri, part.uri, part.url])
+    .some((v) => v.startsWith('zcode-artifact://'))
+  if (reference && (content ?? part.output ?? part.result ?? part.text ?? part.pages) === undefined) return true
+  const declared =
+    str(part.mime) || str(part.mimeType) || str(part.mediaType) || str(source.mimeType) || str(source.media_type)
+  // A declared image type still needs an inline payload. A link to an external
+  // image is ordinary data: it is never fetched, so it is never an attachment.
+  if (
+    /^image\//i.test(declared) &&
+    (strings([part.base64, part.data, source.data, part.blob]).some(Boolean) ||
+      strings([part.dataUrl, part.url, part.uri, part.content]).some((v) => /^data:/i.test(v)))
+  )
+    return true
+  return (
+    part.type === 'file' &&
+    (metadata.storageKind === 'local_ref' ||
+      (declared.startsWith('text/') && Boolean(str(object(metadata.preview).text))))
+  )
+}
+
+// Tool output arrives as text that may embed media blocks as JSON. It is only
+// parsed when a payload is really inside, mirroring the walk below; otherwise
+// the original text is kept instead of being projected or omitted.
+function hasMedia(value: unknown): boolean {
+  let remaining = 4096
+  function walk(node: unknown, depth: number): boolean {
+    if (--remaining < 0 || depth > 16 || node == null) return false
+    if (typeof node === 'string') {
+      const trimmed = node.trim()
+      return /^data:image\//i.test(trimmed) || trimmed.startsWith('zcode-artifact://') || mcpArtifactText.test(trimmed)
+    }
+    if (Array.isArray(node)) return node.some((item) => walk(item, depth + 1))
+    if (typeof node !== 'object') return false
+    const part = object(node)
+    if (imageStdout(part) || isMedia(part)) return true
+    if (part.type === 'text' && typeof part.text === 'string') return walk(part.text, depth + 1)
+    if (part.type === 'resource') return walk(part.resource, depth + 1)
+    if (Array.isArray(part.images)) return walk(part.images, depth + 1)
+    const content = Array.isArray(part.content) && !part.content.length ? part.structuredContent : part.content
+    const primary = content ?? part.output ?? part.result ?? part.text ?? part.pages
+    return (
+      (primary !== undefined && walk(primary, depth + 1)) ||
+      (part.attachments !== undefined && walk(part.attachments, depth + 1)) ||
+      (part.artifacts !== undefined && walk(part.artifacts, depth + 1))
+    )
+  }
+  return walk(value, 0)
+}
+
 // Hook stdin contains raw handler output, not the formatted model content.
 // Reconstruct the same text/media order as state.metadata.modelContentLayout.
 function toolResult(name: string, callID: string, output: unknown, error: boolean, images: Images): Blocks {
@@ -235,13 +327,15 @@ function toolResult(name: string, callID: string, output: unknown, error: boolea
       if (/^[\[{]/.test(trimmed) && /"(?:base64|dataUrl|image|artifactUri)"|data:image\//i.test(trimmed)) {
         try {
           const parsed = JSON.parse(trimmed)
-          visit(parsed, depth + 1)
-          return
+          if (hasMedia(parsed)) {
+            visit(parsed, depth + 1)
+            return
+          }
         } catch { /* Not structured media. */ }
       }
       text(cleanText(value))
       // ZCode replaces oversized MCP images with this specific text block.
-      const artifact = /^MCP image content saved instead of being inlined: (image\/[\w.+-]+),[^\n]*\nArtifact: [^\n]*\nArtifact URI: (zcode-artifact:\/\/\S+)$/.exec(trimmed)
+      const artifact = trimmed.match(mcpArtifactText)
       if (artifact) images.file(blocks, { mime: artifact[1], url: artifact[2] })
       return
     }
@@ -252,25 +346,17 @@ function toolResult(name: string, callID: string, output: unknown, error: boolea
       }
       return
     }
-    const part = object(value)
-    if (part.isImage === true && typeof part.stdout === 'string') {
-      images.file(blocks, { dataUrl: part.stdout.replace(/\s/g, '') })
+    if (value instanceof AttachmentSlot) {
+      images.file(blocks, value.part)
       return
     }
-    const mediaMime = str(part.mime) || str(part.mimeType) || str(part.mediaType)
-    const mediaUrl = str(part.url) || str(part.uri)
-    if (
-      part.type === 'image' ||
-      part.type === 'file' ||
-      part.type === 'mcp-image-artifact' ||
-      part.base64 != null ||
-      part.dataUrl != null ||
-      part.artifactUri != null ||
-      object(part.metadata).artifactUri != null ||
-      (/^image\//i.test(mediaMime) && (part.data != null || part.blob != null || mediaUrl)) ||
-      /^data:image\//i.test(mediaUrl) ||
-      mediaUrl.startsWith('zcode-artifact://')
-    ) {
+    const part = object(value)
+    const stdout = imageStdout(part)
+    if (stdout) {
+      images.file(blocks, { dataUrl: stdout })
+      return
+    }
+    if (isMedia(part)) {
       images.file(blocks, part)
       return
     }
@@ -316,7 +402,8 @@ function completedResult(name: string, callID: string, state: ObjectData, images
     })
     if (valid && next === attachments.length)
       return toolResult(name, callID, layout.map((entry) =>
-        entry.type === 'text' ? entry : attachments[entry.attachmentIndex]), false, images)
+        entry.type === 'text' ? entry
+          : new AttachmentSlot(object(attachments[entry.attachmentIndex]))), false, images)
   }
   const blocks = toolResult(name, callID, state.output, false, images)
   for (const attachment of attachments) images.file(blocks, object(attachment))

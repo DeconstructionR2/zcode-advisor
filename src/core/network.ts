@@ -10,6 +10,9 @@ const localName =
   /(?:^|\.)(?:localhost|local|localdomain|lan|internal|home|arpa|invalid|test|example|onion)$/i
 const gateway = /^(?:127\.0\.0\.1|localhost|::1)$/
 const fakeRange = ipaddr.IPv4.parseCIDR('198.18.0.0/15')
+// The only IPv6 fake-IP pools trusted beside an IPv4 fake-IP answer. Never
+// widen this to fc00::/7: the AWS IMDSv2 endpoint fd00:ec2::254 is inside it.
+const fakeRanges6 = [ipaddr.IPv6.parseCIDR('fc00::/18'), ipaddr.IPv6.parseCIDR('fdfe:dcba:9876::/48')]
 
 function hostname(url: URL) {
   return url.hostname.replace(/^\[|\]$|\.$/g, '')
@@ -30,6 +33,13 @@ function publicIP(address: string, dnsAnswer = false): boolean {
     !ip.match(ipaddr.IPv6.parseCIDR('3ffe::/16')) &&
     !ip.match(ipaddr.IPv6.parseCIDR('3fff::/20'))
   )
+}
+// Only a plain address of the same family as a range can be in it. Anything
+// else is not a fake-IP answer; the public-address guard decides the rest.
+function fakeIP(address: string, ranges: [ipaddr.IPv4 | ipaddr.IPv6, number][]): boolean {
+  if (!isIP(address) || address.includes('%')) return false
+  const ip = ipaddr.parse(address)
+  return ranges.some((range) => range[0].kind() === ip.kind() && ip.match(range))
 }
 
 function validate(url: URL, local: boolean) {
@@ -59,11 +69,20 @@ async function resolveAddress(host: string, signal: AbortSignal): Promise<string
   try {
     const results = await Promise.allSettled([resolver.resolve4(host), resolver.resolve6(host)])
     signal.throwIfAborted()
-    const addresses = results.flatMap((r) => (r.status === 'fulfilled' ? r.value : []))
-    if (!addresses.length && results.some((r) => r.status === 'rejected' && r.reason?.code === 'ETIMEOUT'))
+    const [v4, v6] = results.map((r) => (r.status === 'fulfilled' ? r.value : [])) as [string[], string[]]
+    if (!v4.length && !v6.length && results.some((r) => r.status === 'rejected' && r.reason?.code === 'ETIMEOUT'))
       throw Error('timeout')
-    if (!addresses[0] || !addresses.every((ip) => publicIP(ip, true))) throw Error('unavailable')
-    return addresses[0]
+    // An IPv6 fake-IP answer is accepted only beside an all-fake IPv4 answer,
+    // which proves this resolver itself sits behind a TUN fake-IP DNS.
+    const tun = v4.length > 0 && v4.every((ip) => fakeIP(ip, [fakeRange]))
+    const first = v4[0] ?? v6[0]
+    if (
+      !first ||
+      !v4.every((ip) => publicIP(ip, true)) ||
+      !v6.every((ip) => publicIP(ip, true) || (tun && fakeIP(ip, fakeRanges6)))
+    )
+      throw Error('unavailable')
+    return first
   } finally {
     signal.removeEventListener('abort', cancel)
   }
@@ -120,6 +139,12 @@ async function connection(url: URL, signal: AbortSignal): Promise<https.RequestO
   }
 }
 
+// Only a refused TCP handshake carries this code. It is raised before a byte
+// of the request exists, so nothing of the request has reached anyone.
+function refused(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && 'code' in err && err.code === 'ECONNREFUSED'
+}
+
 // Do not pass origin headers, body or credentials until the proxy accepts
 // CONNECT and the inner TLS connection has authenticated the target hostname.
 function tunnel(proxy: URL, options: https.RequestOptions, target: URL): Promise<Socket> {
@@ -166,41 +191,53 @@ export async function post(
   // Direct routes (including NO_PROXY) pin the checked address, preserving Host and SNI.
   const route = await connection(proxy ?? url, signal)
   signal.throwIfAborted()
-  let transport = (proxy ?? url).protocol === 'https:' ? https : http
-  let socket: Socket | undefined
-  let options = route
-  if (proxy && secure) {
-    socket = await tunnel(proxy, route, url)
-    const host = hostname(url)
-    const servername = isIP(host) ? undefined : host
-    transport = https
-    options = {
-      hostname: host,
-      port: port(url),
-      signal,
-      createConnection: () => tls.connect({ socket, host, servername, rejectUnauthorized: true }),
+  const deliver = async (options: https.RequestOptions) => {
+    let transport = (proxy ?? url).protocol === 'https:' ? https : http
+    let socket: Socket | undefined
+    if (proxy && secure) {
+      socket = await tunnel(proxy, options, url)
+      const host = hostname(url)
+      const servername = isIP(host) ? undefined : host
+      transport = https
+      options = {
+        hostname: host,
+        port: port(url),
+        signal,
+        createConnection: () => tls.connect({ socket, host, servername, rejectUnauthorized: true }),
+      }
+    }
+    try {
+      signal.throwIfAborted()
+      return await send(
+        transport,
+        {
+          ...options,
+          method: 'POST',
+          path: proxy && !secure ? url.href : url.pathname,
+          headers: {
+            ...headers,
+            ...(proxy && !secure && proxyAuth(proxy)),
+            host: url.host,
+            'content-type': 'application/json',
+            'content-length': Buffer.byteLength(body),
+          },
+        },
+        body,
+      )
+    } finally {
+      socket?.destroy()
     }
   }
   try {
-    signal.throwIfAborted()
-    return await send(
-      transport,
-      {
-        ...options,
-        method: 'POST',
-        path: proxy && !secure ? url.href : url.pathname,
-        headers: {
-          ...headers,
-          ...(proxy && !secure && proxyAuth(proxy)),
-          host: url.host,
-          'content-type': 'application/json',
-          'content-length': Buffer.byteLength(body),
-        },
-      },
-      body,
-    )
-  } finally {
-    socket?.destroy()
+    return await deliver(route)
+  } catch (err) {
+    // `localhost` is pinned to 127.0.0.1, but a local gateway or proxy may
+    // listen on [::1] only. A refused handshake retries once on ::1, for the
+    // target or the proxy alike: nothing was sent, so nothing is replayed and
+    // a proxy is never bypassed. No other host or error retries, nor an
+    // aborted caller.
+    if (hostname(proxy ?? url) !== 'localhost' || signal.aborted || !refused(err)) throw err
+    return deliver({ ...route, hostname: '::1' })
   }
 }
 

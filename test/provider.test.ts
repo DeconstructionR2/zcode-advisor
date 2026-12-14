@@ -33,6 +33,7 @@ function call(
     effort?: Effort
     blocks?: Block[]
     signal?: AbortSignal
+    key?: string
   } = {},
 ) {
   const target = { ...model, ...options.model }
@@ -47,7 +48,7 @@ function call(
     provider,
     target,
     options.effort,
-    marker,
+    options.key ?? marker,
     { system: 'rules', blocks: options.blocks ?? blocks },
     options.signal ?? new AbortController().signal,
   )
@@ -62,6 +63,7 @@ function transport(t: TestContext) {
   const wire = {
     v4: ['8.8.8.8'],
     v6: ['2606:4700:4700::1111'],
+    key: String(marker),
     status: 200,
     reply: ok as unknown,
     requests: 0,
@@ -98,18 +100,18 @@ function transport(t: TestContext) {
       assert.equal(options.method, 'POST')
       if (secure) assert.equal(options.rejectUnauthorized, true)
       assert.equal(headers['content-type'], 'application/json')
-      assert.ok(!wire.path.includes(marker))
+      assert.ok(!wire.path.includes(wire.key))
       const auth = [
-        headers.authorization === `Bearer ${marker}` && 'bearer',
-        headers['x-api-key'] === marker && headers['anthropic-version'] === '2023-06-01' && 'messages',
-        headers['x-goog-api-key'] === marker && 'google',
+        headers.authorization === `Bearer ${wire.key}` && 'bearer',
+        headers['x-api-key'] === wire.key && headers['anthropic-version'] === '2023-06-01' && 'messages',
+        headers['x-goog-api-key'] === wire.key && 'google',
       ].filter(Boolean)
       assert.equal(auth.length, 1)
       wire.auth = String(auth[0])
       const req = new EventEmitter()
       return Object.assign(req, {
         end(body: string) {
-          assert.ok(!body.includes(marker))
+          assert.ok(!body.includes(wire.key))
           assert.equal(headers['content-length'], Buffer.byteLength(body))
           wire.body = JSON.parse(body)
           wire.started()
@@ -356,6 +358,48 @@ test('explicit loopback gateways use the exact local address; TUN answers retain
   assert.equal(w.requests, 5)
 })
 
+test('IPv6 fake-IP answers pass only beside an all-fake IPv4 answer; every other non-public AAAA answer refuses', async (t) => {
+  const w = transport(t)
+  // A TUN fake-IP DNS that also answers AAAA from its IPv6 pools, or with a
+  // public address, keeps the origin identity and connects over the IPv4 fake.
+  for (const ip of ['fc00::5', 'fdfe:dcba:9876::5', '2606:4700:4700::1111']) {
+    w.v4 = ['198.18.0.5']
+    w.v6 = [ip]
+    await call('chat')
+    assert.equal(w.address, '198.18.0.5')
+    assert.equal(w.sni, 'api.example.com')
+    assert.equal(w.host, 'api.example.com:8443')
+  }
+  const before = w.requests
+  for (const [v4, v6] of [
+    // The cloud metadata endpoint is inside fc00::/7 but outside both pools.
+    [['198.18.0.5'], ['fd00:ec2::254']],
+    [['198.18.0.5'], ['::1']],
+    [['198.18.0.5'], ['fe80::1']],
+    [['198.18.0.5'], ['::ffff:169.254.169.254']],
+    // fc00::/7 outside fc00::/18, and the edge of fc00::/18.
+    [['198.18.0.5'], ['fdff::1']],
+    [['198.18.0.5'], ['fc40::1']],
+    // The two pools themselves are not enough without an all-fake IPv4 answer.
+    [[], ['fc00::5']],
+    [['93.184.216.34'], ['fc00::5']],
+    [['93.184.216.34'], ['fdfe:dcba:9876::5']],
+    [['198.18.0.5', '93.184.216.34'], ['fc00::5']],
+  ] as const) {
+    w.v4 = [...v4]
+    w.v6 = [...v6]
+    await assert.rejects(call('chat'), { message: 'unavailable' }, `${v4} + ${v6}`)
+  }
+  assert.equal(w.requests, before)
+  // Literals never reach DNS, whatever family or pool they name.
+  const lookups = w.lookups
+  for (const host of ['[fc00::1]', '[fc00::5]', '[fdfe:dcba:9876::5]', '[fd00:ec2::254]', '[198.18.0.5]']) {
+    await assert.rejects(call('chat', { baseURL: `http://${host}/v1` }), { message: 'unavailable' }, host)
+  }
+  assert.equal(w.lookups, lookups)
+  assert.equal(w.requests, before)
+})
+
 test('unsafe base URLs and unconfigured non-public IPs fail before DNS or transport', async (t) => {
   const w = transport(t)
   for (const baseURL of [
@@ -458,6 +502,24 @@ test('redirects, API errors, partial and malformed replies return only normalize
   await assert.rejects(call('chat'), { message: 'unavailable' })
 })
 
+test('placeholder keys are ordinary words in advice; real keys and exact echoes still fail closed', async (t) => {
+  const w = transport(t)
+  w.key = 'test'
+  w.reply = { choices: [{ message: { content: 'Run the test suite before pushing.' } }] }
+  assert.equal((await call('chat', { key: 'test' })).text, 'Run the test suite before pushing.')
+  w.reply = { choices: [{ message: { content: '  test\n' } }] }
+  await assert.rejects(call('chat', { key: 'test' }), { message: 'failed' })
+  // A key at the threshold is a leak wherever it appears, even inside a word.
+  for (const key of ['abcdefgh', 'sk-live-1234567890']) {
+    w.key = key
+    w.reply = { choices: [{ message: { content: `Looks fine: x${key}x` } }] }
+    await assert.rejects(call('chat', { key }), { message: 'failed' })
+  }
+  w.key = 'sk-live-1234567890'
+  w.reply = { choices: [{ message: { content: 'Looks fine.' } }] }
+  assert.equal((await call('chat', { key: w.key })).text, 'Looks fine.')
+})
+
 test('length limits flag valid partial advice without returning reasoning', async (t) => {
   const w = transport(t)
   const cases: [Protocol, unknown][] = [
@@ -548,4 +610,20 @@ test('transport propagates cancellation and distinguishes whole-call deadlines',
     clearTimeout(keepAlive)
   }
   assert.equal(w.requests, 2)
+})
+
+test('an address of the other family in a DNS answer is judged on its own terms', async (t) => {
+  const w = transport(t)
+  // An IPv4 fake address reported among the AAAA answers is a public fake-IP
+  // route of the IPv4 family: the request proceeds over the IPv4 route.
+  w.v4 = ['198.18.0.5']
+  w.v6 = ['198.18.0.5']
+  await call('chat')
+  assert.equal(w.address, '198.18.0.5')
+  assert.equal(w.requests, 1)
+  // The reverse, an IPv6 pool address among the A answers, proves nothing and is refused.
+  w.v4 = ['fc00::5']
+  w.v6 = []
+  await assert.rejects(call('chat'), { message: 'unavailable' })
+  assert.equal(w.requests, 1)
 })

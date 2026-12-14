@@ -397,6 +397,42 @@ test('reasoning capabilities distinguish default, switch, Gemini tiers, same-mod
   assert.match(root.textContent!, /未声明推理能力.*供应商与凭据/)
 })
 
+test('an open editor seals with the key published at submit time, after the service rotated it', async (t) => {
+  const subtle = globalThis.crypto.subtle
+  const make = () =>
+    subtle.generateKey(
+      { name: 'RSA-OAEP', hash: 'SHA-256', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]) },
+      true,
+      ['encrypt', 'decrypt'],
+    )
+  const before = await make()
+  const after = await make()
+  const view: View = { ...sample(), providers: [], publicKey: await subtle.exportKey('jwk', before.publicKey) }
+  const { window, get, button, calls, refresh, root } = fixture(t, false, view)
+  Object.defineProperty(window.crypto, 'subtle', { value: subtle })
+  await refresh()
+  button('新增供应商').click()
+  // The form opened under the old key. The MCP service then restarts and the
+  // next background poll delivers its new key.
+  view.publicKey = await subtle.exportKey('jwk', after.publicKey)
+  await refresh()
+  assert.ok(root.querySelector('form'))
+  get('[name=id]').value = 'demo'
+  get('[name=name]').value = 'Demo'
+  get('[name=baseURL]').value = 'https://example.org'
+  get('[name=modelId]').value = 'model'
+  const key = get('[name=credential]')
+  const secret = globalThis.crypto.randomUUID()
+  key.value = secret
+  button('保存供应商').click()
+  await t.waitFor(() => assert.equal(calls.at(-1)?.[0], 'save'))
+  const args = calls.at(-1)![1]!
+  assert.ok(!('credential' in args))
+  const sealed = Buffer.from(String(args.sealed), 'base64')
+  assert.equal(new TextDecoder().decode(await subtle.decrypt({ name: 'RSA-OAEP' }, after.privateKey, sealed)), secret)
+  await assert.rejects(subtle.decrypt({ name: 'RSA-OAEP' }, before.privateKey, sealed))
+})
+
 test('provider editor supports two-step delete and clearing a saved credential', async (t) => {
   const { get, button, calls, refresh } = fixture(t, false)
   await refresh()

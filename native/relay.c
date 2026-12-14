@@ -33,6 +33,17 @@ static BOOL readAll(HANDLE file, BYTE *dst, DWORD size) {
     return TRUE;
 }
 
+// A pipe may accept less than asked for. A short write would truncate the reply.
+static BOOL writeAll(HANDLE file, const BYTE *src, DWORD size) {
+    while (size) {
+        DWORD n;
+        if (!WriteFile(file, src, size, &n, NULL) || !n) return FALSE;
+        src += n;
+        size -= n;
+    }
+    return TRUE;
+}
+
 static BOOL setNames(const WCHAR *id) {
     for (int i = 0; i < ID_LEN; ++i) {
         WCHAR c = id[i];
@@ -91,7 +102,22 @@ static BOOL publish(void) {
         !pSetKernelObjectSecurity(pipe, DACL_SECURITY_INFORMATION, sa.lpSecurityDescriptor)) return FALSE;
     CloseHandle(pipe);
     path[base-1] = 0;
-    if (!CreateDirectoryW(path, &sa) && GetLastError() != ERROR_ALREADY_EXISTS) return FALSE;
+    if (!CreateDirectoryW(path, &sa)) {
+        if (GetLastError() != ERROR_ALREADY_EXISTS) return FALSE;
+        // A directory made earlier keeps whatever ACL it was given. Protect it
+        // too before the credentials file is created inside. Only a plain
+        // directory qualifies: a reparse point or an ordinary file in its place
+        // is never opened, let alone changed.
+        DWORD attrs = GetFileAttributesW(path);
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) ||
+            !(attrs & FILE_ATTRIBUTE_DIRECTORY)) return FALSE;
+        HANDLE dir = CreateFileW(path, WRITE_DAC, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                                 OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        if (dir == INVALID_HANDLE_VALUE) return FALSE;
+        BOOL applied = pSetKernelObjectSecurity(dir, DACL_SECURITY_INFORMATION, sa.lpSecurityDescriptor);
+        CloseHandle(dir);
+        if (!applied) return FALSE;
+    }
     if (GetFileAttributesW(path) & FILE_ATTRIBUTE_REPARSE_POINT) return FALSE;
     path[base-1] = L'\\';
     HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, &sa, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -189,8 +215,7 @@ static BOOL submit(HANDLE pipe) {
     if (!transfer(pipe, TRUE, frame, len+4, deadline) ||
         !transfer(pipe, FALSE, (BYTE *)&len, 4, deadline) || !len || len > MAX_FRAME ||
         !transfer(pipe, FALSE, frame, len, deadline)) return FALSE;
-    DWORD n;
-    return WriteFile(output, frame, len, &n, NULL) && n == len;
+    return writeAll(output, frame, len);
 }
 
 // No server accepted the handshake. Pass the original, untouched stdin to
@@ -231,9 +256,14 @@ void start(void) {
     const WCHAR *cmd = GetCommandLineW();
     if (*cmd == L'"') { ++cmd; while (*cmd && *cmd != L'"') ++cmd; if (*cmd) ++cmd; }
     else while (*cmd && *cmd != L' ') ++cmd;
-    while (*cmd == L' ') ++cmd;
-    BOOL setup = *cmd && !lstrcmpW(cmd, L"--publish");
-    if (*cmd && !setup) ExitProcess(1);
+    while (*cmd == L' ' || *cmd == L'\t') ++cmd;
+    // A host may pad a fixed command line. Only the mode itself is compared.
+    static const WCHAR mode[] = L"--publish";
+    size_t len = lstrlenW(cmd);
+    while (len && (cmd[len-1] == L' ' || cmd[len-1] == L'\t')) --len;
+    BOOL setup = len == ARRAYSIZE(mode)-1;
+    for (size_t i = 0; setup && i < len; ++i) setup = cmd[i] == mode[i];
+    if (len && !setup) ExitProcess(1);
     base = GetEnvironmentVariableW(L"ZCODE_PLUGIN_DATA", path, CAP);
     if (base && base < CAP-64 && path[1] == L':' && (path[2] == L'\\' || path[2] == L'/')) {
         lstrcpyW(path + base, DIR);

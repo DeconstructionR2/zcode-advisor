@@ -10,6 +10,58 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { toolName } from '../src/hooks/dispatch.ts'
 import { fallback } from '../src/core/prompts.ts'
+import { act, tools } from '../src/mcp/actions.ts'
+import { actions } from '../src/ui/contract.ts'
+import { secrets } from '../src/core/config.ts'
+import { Store } from '../src/core/state-ledger.ts'
+
+test('app tools mark only delete as destructive; the sealing key is made on demand, published and stable', async (t) => {
+  assert.deepEqual(
+    tools.map((tool) => [tool.name, tool.annotations.destructiveHint, tool.annotations.readOnlyHint]),
+    actions.map((action) => [
+      `advisor_${action}`,
+      action === 'delete',
+      ['history', 'state', 'original'].includes(action),
+    ]),
+  )
+  const dir = mkdtempSync(join(tmpdir(), 'advisor-actions-'))
+  const store = new Store(dir, join(dir, 'isolated'))
+  t.after(() => {
+    store.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const engine = { store }
+  const signal = () => new AbortController().signal
+  const first = await act(engine, 'session', 'state', {}, signal())
+  // One pair per process: every later view republishes the same public key.
+  assert.deepEqual((await act(engine, 'session', 'state', {}, signal())).publicKey, first.publicKey)
+  assert.equal(first.publicKey?.kty, 'RSA')
+  // What the panel seals with the published key is what this process decrypts.
+  const subtle = globalThis.crypto.subtle
+  const rsa = await subtle.importKey('jwk', first.publicKey!, { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['encrypt'])
+  const secret = globalThis.crypto.randomUUID()
+  const sealed = Buffer.from(
+    await subtle.encrypt({ name: 'RSA-OAEP' }, rsa, new TextEncoder().encode(secret)),
+  ).toString('base64')
+  await act(
+    engine,
+    'session',
+    'save',
+    {
+      provider: {
+        id: 'local',
+        name: 'Local gateway',
+        protocol: 'chat',
+        baseURL: 'http://localhost:11434/v1',
+        models: [{ id: 'm', contextWindow: 8192, supportsImages: false, efforts: [] }],
+      },
+      sealed,
+    },
+    signal(),
+  )
+  assert.equal(secrets(store).local, secret)
+  assert.equal(JSON.stringify(first).includes(secret), false)
+})
 
 test(
   'production stdio + CLI: ZCode resource, app-only tools, scoped session, progress, fallback and one-shot binding',

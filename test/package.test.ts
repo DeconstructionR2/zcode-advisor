@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { JSDOM } from 'jsdom'
 import { randomBytes } from 'node:crypto'
@@ -216,4 +216,15 @@ test('composer button collapses to icon-only or clamps label when toolbar space 
   win.dispatchEvent(new win.Event('resize'))
   assert.equal(signal.classList.contains('icon-only'), false)
   assert.equal(signal.style.getPropertyValue('--label-max'), '')
+})
+
+test('staging starts from an empty tree, so a file dropped from the package never ships again', async (t) => {
+  // Left behind by an earlier build of a previous version.
+  const stale = join(root, 'dist', 'stale-from-an-earlier-build.mjs')
+  writeFileSync(stale, 'stale')
+  t.after(() => rmSync(stale, { force: true }))
+  // The build script resolves its paths from the working directory, as `npm run build` does.
+  await import('../scripts/build.mjs')
+  assert.equal(existsSync(stale), false)
+  assert.ok(existsSync(join(root, 'dist', 'hook.mjs')))
 })

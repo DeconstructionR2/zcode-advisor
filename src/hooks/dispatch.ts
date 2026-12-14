@@ -84,6 +84,7 @@ export async function dispatch(engine: Engine, h: Hook, signal?: AbortSignal) {
       return h.tool_name === toolName ? bind(store, h) : {}
     case 'UserPromptSubmit': {
       const result = command(engine, id, h.prompt)
+      let recorded = false
       const instruction = store.update(id, (state) => {
         if (result && !result.ask) state.controlTurn = true
         else {
@@ -93,10 +94,12 @@ export async function dispatch(engine: Engine, h: Hook, signal?: AbortSignal) {
           delete state.busy
           store.db.prepare('DELETE FROM seen WHERE id=?').run(id)
           store.db.prepare('DELETE FROM pending WHERE id=?').run(id)
-          record(store, h)
+          recorded = true
         }
         return takeGuidance(store, h, state)
       })
+      // The sidecar is a plain append. Keep it out of the write transaction.
+      if (recorded) record(store, h)
       return context(h, [result?.feedback, instruction].filter(Boolean).join('\n'))
     }
     case 'PostToolUse':
@@ -116,22 +119,24 @@ export async function dispatch(engine: Engine, h: Hook, signal?: AbortSignal) {
   if (!stop && h.tool_name?.startsWith(`${toolName}_`)) return {}
   const s = current(config(store), id)
   const sample = !stop && midTurn(s) ? store.reader.sample(store.home, id) : undefined
-  const due = store.update(id, (state) => {
+  const { shouldRecord, due } = store.update(id, (state) => {
     if (
       !stop &&
       h.tool_use_id &&
       !store.db.prepare('INSERT OR IGNORE INTO seen VALUES (?,?)').run(id, h.tool_use_id).changes
     )
-      return false
-    if (stop && state.controlTurn) return false
+      return { shouldRecord: false, due: false }
+    if (stop && state.controlTurn) return { shouldRecord: false, due: false }
     if (!stop) delete state.controlTurn
-    record(store, h)
-    if (!reviewing(s)) return false
-    if (stop) return state.steps > 0
+    if (!reviewing(s)) return { shouldRecord: true, due: false }
+    if (stop) return { shouldRecord: true, due: state.steps > 0 }
     updateProbe(state, sample)
     state.steps++
-    return midTurn(s) && (state.compacted || state.steps >= s.reviewEverySteps)
+    return { shouldRecord: true, due: midTurn(s) && (state.compacted || state.steps >= s.reviewEverySteps) }
   })
+  // The sidecar can be megabytes. Append it once the write lock is released and
+  // before any consultation reads the transcript back.
+  if (shouldRecord) record(store, h)
   if (!due || h.is_interrupt) return {}
   const kind = stop ? 'final' : 'proactive'
   const result = await consult(engine, id, kind, { live: h, signal })

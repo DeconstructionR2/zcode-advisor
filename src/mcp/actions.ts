@@ -1,19 +1,28 @@
 import { z } from 'zod'
 import { generateKeyPairSync, privateDecrypt } from 'node:crypto'
-
-// App tool arguments may be recorded by host hooks. Only ciphertext crosses that boundary.
-const keysForRun = generateKeyPairSync('rsa', { modulusLength: 3072 })
-const publicKey = keysForRun.publicKey.export({ format: 'jwk' })
 import { config, current, deleteProvider, saveProvider, secrets, resolveKey, select, providerSchema } from '../core/config.ts'
 import { consult, eligibilityOf, type Engine } from '../core/consultation.ts'
 import { importProviders } from '../core/importer.ts'
 import { sessionId } from '../core/state-ledger.ts'
 import { actions, type View } from '../ui/contract.ts'
 
+// App tool arguments may be recorded by host hooks. Only ciphertext crosses that
+// boundary. The pair is made the first time it is needed, never while this
+// module is being imported, so starting the service is not held up by RSA.
+const makePair = () => generateKeyPairSync('rsa', { modulusLength: 3072 })
+let made: { keys: ReturnType<typeof makePair>; jwk: JsonWebKey } | undefined
+function keyPair() {
+  if (!made) {
+    const keys = makePair()
+    made = { keys, jwk: keys.publicKey.export({ format: 'jwk' }) }
+  }
+  return made
+}
+
 export const tools = actions.map((action) => ({
   name: `advisor_${action}`,
   description: `Advisor panel: ${action}`,
-  annotations: { readOnlyHint: ['history', 'state', 'original'].includes(action), destructiveHint: false },
+  annotations: { readOnlyHint: ['history', 'state', 'original'].includes(action), destructiveHint: action === 'delete' },
   inputSchema: { type: 'object' as const, properties: {}, additionalProperties: true },
   _meta: { ui: { visibility: ['app'] }, timeoutMs: 190000 },
 }))
@@ -52,7 +61,7 @@ export async function act(
       const sealed = z.string().max(1024).optional().parse(args.sealed)
       const credential = sealed
         ? privateDecrypt(
-            { key: keysForRun.privateKey, oaepHash: 'sha256' },
+            { key: keyPair().keys.privateKey, oaepHash: 'sha256' },
             Buffer.from(sealed, 'base64'),
           ).toString('utf8')
         : ref
@@ -87,7 +96,7 @@ export async function act(
     message = '连接成功，但顾问与当前主模型没有独立的推理档位，实际咨询不可用。'
   }
   return {
-    publicKey,
+    publicKey: keyPair().jwk,
     selection,
     eligibility,
     ...store.summary(id),

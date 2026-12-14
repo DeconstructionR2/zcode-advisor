@@ -1,5 +1,5 @@
 import { build } from 'esbuild'
-import { copyFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import './build-relay.mjs'
 
@@ -57,6 +57,9 @@ copyFileSync('widget/start-advisor.cmd', 'dist/start-advisor.cmd')
 
 // Marketplace installs copy the whole tree. Stage a positive list, never the checkout.
 const stage = 'dist/marketplace'
+// Start from an empty tree so a file removed or renamed since the last build
+// cannot ship inside the package.
+rmSync(stage, { recursive: true, force: true })
 for (const path of [
   'marketplace.json',
   '.zcode-plugin/plugin.json',

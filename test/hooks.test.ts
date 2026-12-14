@@ -1,12 +1,22 @@
 import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Store } from '../src/core/state-ledger.ts'
-import { config, current, deleteProvider, select, saveProvider, secrets } from '../src/core/config.ts'
+import {
+  config,
+  current,
+  deleteProvider,
+  select,
+  saveProvider,
+  secrets,
+  MIN_REDACTED_SECRET_LENGTH,
+  redact,
+  redactor,
+} from '../src/core/config.ts'
 import { consult, eligibilityOf, type Engine } from '../src/core/consultation.ts'
 import { guidance } from '../src/core/prompts.ts'
 import { dispatch, toolName } from '../src/hooks/dispatch.ts'
@@ -537,6 +547,204 @@ test('ledger stores redacted full original, rejects non-English advice, and trac
   assert.equal(summary.totals.input, 100)
   assert.equal(summary.totals.cached, 40)
   assert.equal(summary.latestAdvice, advised.text)
+})
+
+test('a momentary lock on the ledger never kills a paid review; a ledger that cannot be read is cancelled, not steered', { timeout: 30_000 }, async (t) => {
+  const { engine, user, post, store } = setup(t, 'proactive')
+  select(store, 'a', { reviewEverySteps: 1 })
+  await user()
+  // One lease poll fails with `err`; every later poll reads normally again.
+  const state = store.state.bind(store)
+  let failure: Error | undefined
+  // Created per review and resolved by the poll that consumed that failure.
+  let hit: ReturnType<typeof Promise.withResolvers<void>> | undefined
+  t.mock.method(store, 'state', (id: string) => {
+    if (failure) {
+      const err = failure
+      failure = undefined
+      hit?.resolve()
+      throw err
+    }
+    return state(id)
+  })
+  const review = async (err: Error) => {
+    const running = Promise.withResolvers<void>()
+    const gate = Promise.withResolvers<void>()
+    let aborted = false
+    engine.send = async (_p, _m, _e, _k, _prompt, signal) => {
+      running.resolve()
+      await gate.promise
+      aborted = signal.aborted
+      signal.throwIfAborted()
+      return { text: 'Missing verification.', usage: { input: 1, output: 1, cached: 0 } }
+    }
+    const pending = post()
+    await running.promise
+    const current = Promise.withResolvers<void>()
+    hit = current
+    failure = err
+    // The lease poll itself has consumed this failure before anything moves on.
+    await current.promise
+    // Let it poll once more after the failed one.
+    await delay(300)
+    gate.resolve()
+    const result = await pending
+    return { result, aborted, outcome: store.history('a')[0].outcome, steps: store.state('a').steps }
+  }
+  for (const err of [
+    Object.assign(new Error('database is locked'), { errcode: 5 }),
+    Object.assign(new Error('database table is locked'), { errcode: 6 }),
+    Object.assign(new Error('database is locked'), { errcode: 261 }),
+    new Error('database is locked'),
+  ]) {
+    const { result, aborted, outcome, steps } = await review(err)
+    assert.match(result.hookSpecificOutput.additionalContext, /Missing verification/)
+    assert.equal(aborted, false)
+    assert.equal(outcome, 'advice')
+    assert.equal(steps, 0)
+  }
+  // A closed ledger is this process failing, not a newer message: the advice
+  // request ends as cancelled and the reserved steps are given back.
+  const dead = await review(new Error('database is not open'))
+  assert.deepEqual(dead.result, {})
+  assert.equal(dead.aborted, true)
+  assert.equal(dead.outcome, 'cancelled')
+  assert.equal(dead.steps, 1)
+})
+
+test('the sidecar is appended outside the write transaction and keeps its recording rules', async (t) => {
+  const { run, user, post, stop, store, calls } = setup(t, 'proactive')
+  select(store, 'a', { reviewEverySteps: 1 })
+  const append = store.append.bind(store)
+  const inTransaction: boolean[] = []
+  t.mock.method(store, 'append', (id: string, line: string) => {
+    inTransaction.push(store.db.isTransaction)
+    return append(id, line)
+  })
+  const events = () =>
+    readFileSync(store.log('a'), 'utf8')
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line))
+  await run('SessionStart')
+  await user()
+  // The first result is reviewed at once; a retried tool_use_id is never recorded twice.
+  await post('dup')
+  await post('dup')
+  assert.equal(events().filter((e) => e.tool_use_id === 'dup').length, 1)
+  assert.equal(events().length, 3)
+  assert.equal(calls.length, 1)
+  // A control command and the Stop of its turn are not recorded, nor reviewed.
+  await user('/advisor status')
+  await stop()
+  assert.equal(events().length, 3)
+  assert.equal(calls.length, 1)
+  // An interrupted tool result is recorded but never reviewed.
+  await run('PostToolUse', { tool_name: 'Read', tool_use_id: 'cut', tool_input: {}, tool_response: 'OK', is_interrupt: true })
+  assert.equal(events().length, 4)
+  assert.equal(events()[3].tool_use_id, 'cut')
+  assert.equal(calls.length, 1)
+  assert.deepEqual(await post(), {})
+  assert.equal(calls.length, 2)
+  assert.equal(events().length, 5)
+  // SessionStart, the prompt and three tool results: never inside a transaction.
+  assert.deepEqual(inTransaction, [false, false, false, false, false])
+})
+
+test('a failed private write leaves no temporary file behind and drops the read cache; foreign keys cascade', (t) => {
+  const { store, key } = setup(t)
+  const before = readFileSync(store.file('secrets.json'), 'utf8')
+  const circular: Record<string, unknown> = {}
+  circular.self = circular
+  assert.throws(() => store.write('secrets.json', circular), TypeError)
+  assert.deepEqual(readdirSync(store.dir).filter((name) => name.endsWith('.tmp')), [])
+  // The previous file is untouched and still readable.
+  assert.equal(readFileSync(store.file('secrets.json'), 'utf8'), before)
+  assert.equal(secrets(store).review, key)
+  // A successful write replaces the cached value as well.
+  store.write('secrets.json', { review: 'rotated-secret-0001' })
+  assert.equal(secrets(store).review, 'rotated-secret-0001')
+
+  assert.equal(store.db.prepare('PRAGMA foreign_keys').get()?.foreign_keys, 1)
+  store.appendAudit('a', {
+    at: Date.now(),
+    kind: 'tool',
+    duration: 1,
+    outcome: 'advice',
+    text: 'the advice',
+    original: 'the longer original advice text',
+  })
+  const originals = () => store.db.prepare('SELECT count(*) AS n FROM audit_original').get()?.n
+  assert.equal(originals(), 1)
+  store.db.prepare('DELETE FROM audit').run()
+  assert.equal(originals(), 0)
+})
+
+test('deleting a provider removes its credential first: a failed write never strands a key or loses the catalog', (t) => {
+  const { store, key } = setup(t)
+  const p = config(store).providers[0]
+  const write = store.write.bind(store)
+  // The credential cannot be written: the catalog must stay exactly as it was.
+  t.mock.method(store, 'write', (name: string, value: unknown) => {
+    if (name === 'secrets.json') throw Error('disk full')
+    return write(name, value)
+  })
+  assert.throws(() => deleteProvider(store, p.id), /disk full/)
+  assert.equal(config(store).providers.some((x) => x.id === p.id), true)
+  assert.equal(secrets(store)[p.id], key)
+  t.mock.restoreAll()
+  // The catalog cannot be written: the provider merely ends up without a key.
+  t.mock.method(store, 'write', (name: string, value: unknown) => {
+    if (name === 'config.json') throw Error('disk full')
+    return write(name, value)
+  })
+  assert.throws(() => deleteProvider(store, p.id), /disk full/)
+  assert.equal(config(store).providers.some((x) => x.id === p.id), true)
+  assert.equal(secrets(store)[p.id], undefined)
+  assert.equal(eligibilityOf(store, 'a'), 'missing_key')
+  t.mock.restoreAll()
+  // A normal delete leaves both files consistent: no provider, no key.
+  deleteProvider(store, p.id)
+  assert.equal(config(store).providers.length, 0)
+  assert.deepEqual(secrets(store), {})
+})
+
+test('short placeholder keys are not redacted as words; explicit credential contexts and real keys still are', (t) => {
+  const { store, key } = setup(t)
+  const gateway = {
+    id: 'gateway',
+    name: 'Local gateway',
+    baseURL: 'http://localhost:11434/v1',
+    protocol: 'chat' as const,
+    models: [{ id: 'm', efforts: [], supportsImages: false, contextWindow: 8192 }],
+  }
+  saveProvider(store, gateway, 'local')
+  saveProvider(store, { ...gateway, id: 'ci' }, 'test')
+  const clean = redactor(store)
+  assert.equal(clean('Check the local variable and localhost config.'), 'Check the local variable and localhost config.')
+  assert.equal(clean('Run the test suite.'), 'Run the test suite.')
+  assert.equal(clean('Authorization: Bearer local'), 'Authorization: Bearer [REDACTED]')
+  assert.equal(clean('api_key=local'), 'api_key=[REDACTED]')
+  assert.equal(clean('access_token: test'), 'access_token: [REDACTED]')
+  // The threshold itself: one below is a word, the threshold is a secret.
+  assert.equal(MIN_REDACTED_SECRET_LENGTH, 8)
+  saveProvider(store, { ...gateway, id: 'seven' }, 'abcdefg')
+  saveProvider(store, { ...gateway, id: 'eight' }, 'abcdefgh')
+  assert.equal(redact(store, 'abcdefg abcdefgh'), 'abcdefg [REDACTED]')
+  // A key extending another is redacted first, whatever the save order.
+  const base = 'sk-secret-12345678'
+  for (const order of [
+    [base, `${base}-extra`],
+    [`${base}-extra`, base],
+  ]) {
+    for (const [i, value] of order.entries()) saveProvider(store, { ...gateway, id: `k${i}` }, value)
+    const both = redact(store, `${base}-extra then ${base}`)
+    assert.equal(both, '[REDACTED] then [REDACTED]')
+    assert.doesNotMatch(both, /-extra/)
+  }
+  // A real key stays a secret everywhere, including next to short ones.
+  assert.equal(clean(`see ${key} and local`), 'see [REDACTED] and local')
 })
 
 test('unsupported protocol switch reports unsupported_effort; deleteProvider & clearCredential clean state; status shows steps', async (t) => {
