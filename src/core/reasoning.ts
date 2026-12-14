@@ -78,6 +78,8 @@ export function reasoning(protocol: Protocol, model: Model, effort?: Effort) {
     return { thinking: { type: 'enabled', budget_tokens: budget }, max_tokens: budget + 4096 }
   }
   if (mode === 'switch') {
+    if (protocol === 'anthropic' && /^claude-/i.test(model.id))
+      return { thinking: { type: 'enabled', budget_tokens: budget }, max_tokens: budget + 4096 }
     return { thinking: { type: protocol.startsWith('minimax') ? 'adaptive' : 'enabled' } }
   }
   if (protocol === 'anthropic' || protocol === 'minimax-anthropic') {

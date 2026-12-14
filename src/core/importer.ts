@@ -463,94 +463,99 @@ export function importProviders(store: Store): string {
         throw Error('overlapping storage')
     }
     let { candidates, skipped } = collect(root)
-    return store.atomic(() => {
-      const c = config(store),
-        keys = secrets(store)
-      const privateValues = new Set<string>()
-      for (const key of [...Object.values(keys), ...candidates.map((entry) => entry.credential)]) {
-        if (!key) continue
-        privateValues.add(key)
-        const resolved = resolveKey(key)
-        if (resolved) privateValues.add(resolved)
-      }
-      let added = 0,
-        models = 0,
-        newLevels = 0,
-        newSwitches = 0,
-        missing = 0,
-        filled = 0
-      for (const entry of candidates) {
-        const result = providerSchema.safeParse(entry.provider)
-        if (!result.success || !result.data.models.length || includesCredential(result.data, privateValues)) {
-          skipped++
-          continue
+    const secretsWrite = store.prepareWrite('secrets.json')
+    try {
+      return store.atomic(() => {
+        const c = config(store),
+          keys = secrets(store)
+        const privateValues = new Set<string>()
+        for (const key of [...Object.values(keys), ...candidates.map((entry) => entry.credential)]) {
+          if (!key) continue
+          privateValues.add(key)
+          const resolved = resolveKey(key)
+          if (resolved) privateValues.add(resolved)
         }
-        const p = result.data,
-          existing = c.providers.filter((v) => v.id === p.id),
-          prev = existing[0]
-        // An orphaned credential has no provable origin. Do not bind it to a new catalog entry.
-        if (
-          existing.length > 1 ||
-          (!prev && keys[p.id]) ||
-          (prev && (endpoint(prev.baseURL) !== p.baseURL || prev.protocol !== p.protocol))
-        ) {
-          skipped++
-          continue
-        }
-        if (!prev) {
-          c.providers.push(p)
-          added++
-          models += p.models.length
-        } else {
-          const saved = new Map(prev.models.map((m) => [m.id, m]))
-          for (const model of p.models) {
-            const current = saved.get(model.id)
-            if (!current) {
-              prev.models.push(model)
-              models++
-              continue
-            }
-            if (!current.mapping && !current.efforts.length && model.mapping && model.efforts.length)
-              current.mapping = model.mapping
-            // Never leak the switch's internal selection key into a tiered
-            // model or reinterpret saved choices under a different mapping.
-            if (model.mapping === 'switch' || current.mapping === 'switch') {
-              if (model.mapping === 'switch' && current.mapping === 'switch' && !current.efforts.length && model.efforts.length) {
-                current.efforts.push(model.efforts[0])
-                newSwitches++
+        let added = 0,
+          models = 0,
+          newLevels = 0,
+          newSwitches = 0,
+          missing = 0,
+          filled = 0
+        for (const entry of candidates) {
+          const result = providerSchema.safeParse(entry.provider)
+          if (!result.success || !result.data.models.length || includesCredential(result.data, privateValues)) {
+            skipped++
+            continue
+          }
+          const p = result.data,
+            existing = c.providers.filter((v) => v.id === p.id),
+            prev = existing[0]
+          // An orphaned credential has no provable origin. Do not bind it to a new catalog entry.
+          if (
+            existing.length > 1 ||
+            (!prev && keys[p.id]) ||
+            (prev && (endpoint(prev.baseURL) !== p.baseURL || prev.protocol !== p.protocol))
+          ) {
+            skipped++
+            continue
+          }
+          if (!prev) {
+            c.providers.push(p)
+            added++
+            models += p.models.length
+          } else {
+            const saved = new Map(prev.models.map((m) => [m.id, m]))
+            for (const model of p.models) {
+              const current = saved.get(model.id)
+              if (!current) {
+                prev.models.push(model)
+                models++
+                continue
               }
-              continue
-            }
-            const fresh = model.efforts.filter((level) => !current.efforts.includes(level))
-            if (fresh.length) {
-              current.efforts.push(...fresh)
-              current.efforts.sort((a, b) => levels.indexOf(a) - levels.indexOf(b))
-              newLevels += fresh.length
+              if (!current.mapping && !current.efforts.length && model.mapping && model.efforts.length)
+                current.mapping = model.mapping
+              // Never leak the switch's internal selection key into a tiered
+              // model or reinterpret saved choices under a different mapping.
+              if (model.mapping === 'switch' || current.mapping === 'switch') {
+                if (model.mapping === 'switch' && current.mapping === 'switch' && !current.efforts.length && model.efforts.length) {
+                  current.efforts.push(model.efforts[0])
+                  newSwitches++
+                }
+                continue
+              }
+              const fresh = model.efforts.filter((level) => !current.efforts.includes(level))
+              if (fresh.length) {
+                current.efforts.push(...fresh)
+                current.efforts.sort((a, b) => levels.indexOf(a) - levels.indexOf(b))
+                newLevels += fresh.length
+              }
             }
           }
-        }
-        if (!keys[p.id] && entry.credential) {
-          const value = resolveKey(entry.credential)
-          const origin = new URL(p.baseURL).origin
-          const reused = Object.entries(keys).some(([id, key]) => {
-            if (key !== entry.credential && (!value || resolveKey(key) !== value)) return false
-            const bound = c.providers.filter((v) => v.id === id)
-            return bound.length !== 1 || new URL(bound[0].baseURL).origin !== origin
-          })
-          if (!reused) {
-            keys[p.id] = entry.credential
-            filled++
+          if (!keys[p.id] && entry.credential) {
+            const value = resolveKey(entry.credential)
+            const origin = new URL(p.baseURL).origin
+            const reused = Object.entries(keys).some(([id, key]) => {
+              if (key !== entry.credential && (!value || resolveKey(key) !== value)) return false
+              const bound = c.providers.filter((v) => v.id === id)
+              return bound.length !== 1 || new URL(bound[0].baseURL).origin !== origin
+            })
+            if (!reused) {
+              keys[p.id] = entry.credential
+              filled++
+            }
           }
+          if (!resolveKey(keys[p.id])?.trim()) missing++
         }
-        if (!resolveKey(keys[p.id])?.trim()) missing++
-      }
-      // Publish the catalog first: an interrupted import can leave a missing credential, never an unbound one.
-      if (models || newLevels || newSwitches) store.write('config.json', c)
-      if (filled) store.write('secrets.json', keys)
-      const extra =
-        (newLevels ? `、${newLevels} 个推理档位` : '') + (newSwitches ? `、${newSwitches} 个思考开关` : '')
-      return `新增 ${added} 个供应商、${models} 个模型${extra}；跳过 ${skipped} 项；${missing} 个供应商缺少凭据${missing ? '，请手动填写或配置环境变量' : ''}。`
-    })
+        // Publish the catalog first: an interrupted import can leave a missing credential, never an unbound one.
+        if (models || newLevels || newSwitches) store.write('config.json', c)
+        if (filled) store.write('secrets.json', keys, secretsWrite)
+        const extra =
+          (newLevels ? `、${newLevels} 个推理档位` : '') + (newSwitches ? `、${newSwitches} 个思考开关` : '')
+        return `新增 ${added} 个供应商、${models} 个模型${extra}；跳过 ${skipped} 项；${missing} 个供应商缺少凭据${missing ? '，请手动填写或配置环境变量' : ''}。`
+      })
+    } finally {
+      secretsWrite.discard()
+    }
   } catch (err) {
     // JSON, filesystem and schema errors may include private data.
     debug('importer', 'import_failed', err)

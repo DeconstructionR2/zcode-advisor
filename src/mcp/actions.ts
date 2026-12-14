@@ -5,6 +5,7 @@ import { consult, eligibilityOf, type Engine } from '../core/consultation.ts'
 import { importProviders } from '../core/importer.ts'
 import { sessionId } from '../core/state-ledger.ts'
 import { actions, type View } from '../ui/contract.ts'
+import { MAX_MCP_TIMEOUT_MS } from '../core/types.ts'
 
 // App tool arguments may be recorded by host hooks. Only ciphertext crosses that
 // boundary. The pair is made the first time it is needed, never while this
@@ -24,7 +25,7 @@ export const tools = actions.map((action) => ({
   description: `Advisor panel: ${action}`,
   annotations: { readOnlyHint: ['history', 'state', 'original'].includes(action), destructiveHint: action === 'delete' },
   inputSchema: { type: 'object' as const, properties: {}, additionalProperties: true },
-  _meta: { ui: { visibility: ['app'] }, timeoutMs: 190000 },
+  _meta: { ui: { visibility: ['app'] }, timeoutMs: MAX_MCP_TIMEOUT_MS },
 }))
 
 export async function act(

@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Engine } from '../core/consultation.ts'
 import { sessionId } from '../core/state-ledger.ts'
-import type { Hook } from '../core/types.ts'
+import { MAX_RELAY_TIMEOUT_MS, type Hook } from '../core/types.ts'
 import { dispatch } from './dispatch.ts'
 
 const maxFrame = 16 * 1024 * 1024
@@ -91,7 +91,7 @@ function serve(socket: Socket, engine: Engine, client: Buffer, proof: Buffer) {
           clearTimeout(timer)
           timer = setTimeout(
             cancel,
-            ['SessionStart', 'UserPromptSubmit', 'PreToolUse'].includes(hook.hook_event_name) ? 4900 : 179000,
+            ['SessionStart', 'UserPromptSubmit', 'PreToolUse'].includes(hook.hook_event_name) ? 4900 : MAX_RELAY_TIMEOUT_MS,
           )
           void dispatch(engine, hook, controller.signal)
             .then((result) => {

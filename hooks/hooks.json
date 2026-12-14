@@ -19,21 +19,21 @@
     "PostToolUse": [
       {
         "hooks": [
-          { "type": "process", "command": "${ZCODE_PLUGIN_ROOT}/dist/relay.exe", "timeoutMs": 180000 }
+          { "type": "process", "command": "${ZCODE_PLUGIN_ROOT}/dist/relay.exe", "timeoutMs": 600000 }
         ]
       }
     ],
     "PostToolUseFailure": [
       {
         "hooks": [
-          { "type": "process", "command": "${ZCODE_PLUGIN_ROOT}/dist/relay.exe", "timeoutMs": 180000 }
+          { "type": "process", "command": "${ZCODE_PLUGIN_ROOT}/dist/relay.exe", "timeoutMs": 600000 }
         ]
       }
     ],
     "Stop": [
       {
         "hooks": [
-          { "type": "process", "command": "${ZCODE_PLUGIN_ROOT}/dist/relay.exe", "timeoutMs": 180000 }
+          { "type": "process", "command": "${ZCODE_PLUGIN_ROOT}/dist/relay.exe", "timeoutMs": 600000 }
         ]
       }
     ]

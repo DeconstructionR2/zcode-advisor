@@ -8,6 +8,7 @@ import { Readable } from 'node:stream'
 import { test, type TestContext } from 'node:test'
 import { distinctEffort, request } from '../src/core/provider-client.ts'
 import { canAdvise, capabilities } from '../src/core/reasoning.ts'
+import { wireOption } from '../src/ui/reasoning-ui.ts'
 import type { Block, Effort, Model, Protocol, Provider } from '../src/core/types.ts'
 
 const marker = randomUUID()
@@ -626,4 +627,36 @@ test('an address of the other family in a DNS answer is judged on its own terms'
   w.v6 = []
   await assert.rejects(call('chat'), { message: 'unavailable' })
   assert.equal(w.requests, 1)
+})
+
+test('Anthropic switch mapping keeps compatible gateways but claude-* sends budget_tokens', async (t) => {
+  const w = transport(t)
+  w.reply = { content: [{ type: 'text', text: 'answer' }] }
+  await call('anthropic', {
+    model: { id: 'claude-sonnet-4-5', mapping: 'switch' },
+    effort: 'high',
+  })
+  assert.deepEqual(w.body.thinking, { type: 'enabled', budget_tokens: 8192 })
+  assert.equal(w.body.max_tokens, 8192 + 4096)
+  assert.ok(w.body.max_tokens > w.body.thinking.budget_tokens)
+  assert.ok(!('output_config' in w.body))
+
+  await call('anthropic', {
+    model: { id: 'glm-5', mapping: 'switch' },
+    effort: 'high',
+  })
+  assert.deepEqual(w.body.thinking, { type: 'enabled' })
+  assert.ok(!('budget_tokens' in w.body.thinking))
+  assert.equal(w.body.max_tokens, 8192)
+
+  await call('minimax-anthropic', {
+    model: { id: 'claude-sonnet-4-5', mapping: 'switch' },
+    effort: 'high',
+  })
+  assert.deepEqual(w.body.thinking, { type: 'adaptive' })
+
+  const claude: Model = { ...model, id: 'claude-sonnet-4-5', mapping: 'switch' }
+  const compatible: Model = { ...model, id: 'glm-5', mapping: 'switch' }
+  assert.equal(wireOption('anthropic', claude, 'high').field, 'thinking.budget_tokens')
+  assert.equal(wireOption('anthropic', compatible, 'high').field, 'thinking.type = enabled')
 })

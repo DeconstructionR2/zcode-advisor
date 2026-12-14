@@ -22,13 +22,25 @@ const CANNOT_ASK =
 // terminate a wrapper, even with whitespace, attributes or a nested '<'.
 const closingTag =
   /<\s*\/\s*(?:transcript|system_prompt|user|runtime_context|assistant|tool_call|tool_result|prev_model_think)\b(?:[^<>]*>)?/giu
-function quote(text: string): string {
+const runtimeTag = /<\s*\/?\s*(?:advisor-review|advice|system-reminder)\b(?:[^<>]*>)?/giu
+const reminders = /<system-reminder\b[^>]*>[\s\S]*?<\/system-reminder>\s*/giuy
+const escapeTag = (tag: string) => '&lt;' + tag.slice(1).replace('>', '&gt;')
+function quote(text: string, preserveRuntime = false): string {
+  const escaped = text.replace(closingTag, escapeTag)
   return (
-    text
-      .replace(closingTag, (tag) => '&lt;' + tag.slice(1).replace('>', '&gt;'))
+    (preserveRuntime ? escaped : escaped.replace(runtimeTag, escapeTag))
       // The next text block follows a line break, which is legal tag whitespace.
       .replace(/<(\s*(?:\/\s*)?)$/u, '&lt;$1')
   )
+}
+function stripLeadingReminders(text: string): string {
+  reminders.lastIndex = 0
+  return text.trimStart().replace(reminders, '')
+}
+function preservesRuntime(message: Message, block: Message['blocks'][number]): boolean {
+  if (message.role !== 'user') return false
+  if (message.synthetic === true) return true
+  return block.type === 'text' && stripLeadingReminders(block.text).startsWith('<advisor-review>')
 }
 
 function attribute(text: string): string {
@@ -61,7 +73,7 @@ function messageLines(message: Message, supportsImages: boolean): Line[] {
     }
     switch (block.type) {
       case 'text':
-        lines.push(quote(block.text))
+        lines.push(quote(block.text, preservesRuntime(message, block)))
         break
       case 'reasoning': {
         const text = block.text.trim()
@@ -111,8 +123,7 @@ function isTask(message: Message): boolean {
     if (block.type !== 'text') return true
     // Sticky matching only strips a leading run. Repeated unclosed tags must
     // not trigger another scan of the entire suffix at every opening tag.
-    const reminders = /<system-reminder\b[^>]*>[\s\S]*?<\/system-reminder>\s*/giuy
-    const rest = block.text.trimStart().replace(reminders, '')
+    const rest = stripLeadingReminders(block.text)
     return rest !== '' && !rest.startsWith('<advisor-review>')
   })
 }

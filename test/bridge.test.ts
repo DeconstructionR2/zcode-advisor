@@ -1,6 +1,9 @@
 import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
-import { randomUUID, publicEncrypt, createPublicKey } from 'node:crypto'
+import { createHash, randomUUID, publicEncrypt, createPublicKey } from 'node:crypto'
+import { once } from 'node:events'
+import { createServer } from 'node:http'
+import type { Duplex } from 'node:stream'
 import {
   existsSync,
   linkSync,
@@ -18,7 +21,7 @@ import { Store } from '../src/core/state-ledger.ts'
 import { bridge } from '../src/mcp/bridge.ts'
 import { secrets } from '../src/core/config.ts'
 import { observe, owner, selector } from '../widget/anchors.ts'
-import { attach, descriptor, pageSocket, renderer } from '../widget/loader.ts'
+import { attach, composerLoader, connector, descriptor, pageSocket, renderer } from '../widget/loader.ts'
 import type { Engine } from '../src/core/consultation.ts'
 
 test('actual loopback: bearer required for SSE and API, encrypted app credential never returned, event delivered, teardown', async (t) => {
@@ -343,4 +346,166 @@ test('a symlinked bridge.json is never a candidate', (t) => {
   }
   assert.throws(() => descriptor(home), /valid live/)
   assert.throws(() => descriptor(home, dir), /ZCODE_PLUGIN_DATA/)
+})
+
+type FakeSocketState = { buffer: Buffer; messages: string[] }
+
+function readClientFrames(state: FakeSocketState, chunk: Buffer) {
+  state.buffer = Buffer.concat([state.buffer, chunk])
+  const messages: string[] = []
+  let closed = false
+  for (;;) {
+    const buffer = state.buffer
+    if (buffer.length < 2) break
+    const opcode = buffer[0]! & 0x0f
+    const masked = (buffer[1]! & 0x80) !== 0
+    let length = buffer[1]! & 0x7f
+    let offset = 2
+    if (length === 126) {
+      if (buffer.length < 4) break
+      length = buffer.readUInt16BE(2)
+      offset = 4
+    } else if (length === 127) {
+      if (buffer.length < 10) break
+      length = Number(buffer.readBigUInt64BE(2))
+      offset = 10
+    }
+    const maskOffset = offset
+    if (masked) offset += 4
+    if (buffer.length < offset + length) break
+    const payload = Buffer.from(buffer.subarray(offset, offset + length))
+    if (masked) {
+      const mask = buffer.subarray(maskOffset, maskOffset + 4)
+      for (let i = 0; i < payload.length; i++) payload[i] = payload[i]! ^ mask[i % 4]!
+    }
+    state.buffer = buffer.subarray(offset + length)
+    if (opcode === 1) messages.push(payload.toString('utf8'))
+    if (opcode === 8) closed = true
+  }
+  return { messages, closed }
+}
+
+function serverFrame(text: string) {
+  const payload = Buffer.from(text)
+  if (payload.length < 126) return Buffer.concat([Buffer.from([0x81, payload.length]), payload])
+  const header = Buffer.alloc(4)
+  header[0] = 0x81
+  header[1] = 126
+  header.writeUInt16BE(payload.length, 2)
+  return Buffer.concat([header, payload])
+}
+
+async function fakeCdp(t: TestContext) {
+  const sockets = new Set<Duplex>()
+  const connections: FakeSocketState[] = []
+  let port = 0
+  const server = createServer((req, res) => {
+    if (req.url === '/json/list') {
+      res.setHeader('content-type', 'application/json')
+      res.end(
+        JSON.stringify([
+          {
+            type: 'page',
+            url: 'file:///C:/ZCode/resources/app.asar/out/renderer/index.html',
+            webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/fake`,
+          },
+        ]),
+      )
+      return
+    }
+    res.statusCode = 404
+    res.end()
+  })
+  server.on('upgrade', (req, socket) => {
+    sockets.add(socket)
+    socket.on('close', () => sockets.delete(socket))
+    const state: FakeSocketState = { buffer: Buffer.alloc(0), messages: [] }
+    connections.push(state)
+    const key = req.headers['sec-websocket-key']
+    const accept = createHash('sha1')
+      .update(String(key) + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11')
+      .digest('base64')
+    socket.on('data', (chunk: Buffer) => {
+      const parsed = readClientFrames(state, Buffer.from(chunk))
+      for (const message of parsed.messages) {
+        state.messages.push(message)
+        let response: string
+        try {
+          const request = JSON.parse(message) as { id?: number; method?: string }
+          if (request.method === 'Runtime.evaluate')
+            response = JSON.stringify({ id: request.id, result: { result: { type: 'object', objectId: 'preload-1' } } })
+          else if (request.method === 'Runtime.callFunctionOn')
+            response = JSON.stringify({ id: request.id, result: { result: { type: 'boolean', value: true } } })
+          else response = JSON.stringify({ id: request.id, error: { message: 'Unsupported' } })
+        } catch {
+          response = JSON.stringify({ id: 0, error: { message: 'Invalid' } })
+        }
+        socket.write(serverFrame(response))
+      }
+      if (parsed.closed) {
+        socket.write(Buffer.from([0x88, 0x00]))
+        socket.end()
+      }
+    })
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    )
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const address = server.address()
+  assert.ok(address && typeof address !== 'string')
+  port = address.port
+  t.after(async () => {
+    for (const socket of sockets) socket.destroy()
+    server.closeAllConnections()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  })
+  return { port, connections }
+}
+
+test('CDP attachment verifies listener ownership before sending bridge credentials and caches it', async (t) => {
+  const server = await fakeCdp(t)
+  const bridge = { port: 49876, token: 'b'.repeat(64) }
+  const shutdown = new AbortController()
+  const blocked = connector(server.port, async () => false)
+  assert.equal(await blocked(bridge, shutdown.signal), 0)
+  assert.equal(server.connections.length, 0)
+  const defaultBlocked = connector(server.port)
+  assert.equal(await defaultBlocked(bridge, shutdown.signal), 0)
+  assert.equal(server.connections.length, 0)
+
+  const previous = process.env.ZCODEPRO_CDP_PORT
+  process.env.ZCODEPRO_CDP_PORT = String(server.port)
+  try {
+    let loaderChecks = 0
+    const load = composerLoader(shutdown.signal, async () => {
+      loaderChecks++
+      return false
+    })
+    await load(bridge)
+    assert.equal(loaderChecks, 1)
+    assert.equal(server.connections.length, 0)
+  } finally {
+    if (previous === undefined) delete process.env.ZCODEPRO_CDP_PORT
+    else process.env.ZCODEPRO_CDP_PORT = previous
+  }
+
+  let verifiedCalls = 0
+  const verified = connector(server.port, async () => {
+    verifiedCalls++
+    return true
+  })
+  assert.equal(await verified(bridge, shutdown.signal), 1)
+  assert.equal(await verified(bridge, shutdown.signal), 1)
+  assert.equal(verifiedCalls, 1)
+  assert.equal(server.connections.length, 2)
+  for (const connection of server.connections) {
+    assert.ok(connection.messages.some((message) => message.includes('Runtime.evaluate')))
+    assert.ok(
+      connection.messages.some(
+        (message) => message.includes('Runtime.callFunctionOn') && message.includes(bridge.token),
+      ),
+    )
+  }
 })

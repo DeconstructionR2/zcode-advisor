@@ -19,7 +19,7 @@
       "type": "stdio",
       "command": "node",
       "args": ["--disable-warning=ExperimentalWarning", "${ZCODE_PLUGIN_ROOT}/dist/server.mjs", "--composer"],
-      "timeoutMs": 190000,
+      "timeoutMs": 610000,
       "alwaysLoad": true
     }
   }

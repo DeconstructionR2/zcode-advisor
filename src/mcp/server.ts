@@ -17,11 +17,12 @@ import { consult, unavailable, type Engine } from '../core/consultation.ts'
 import { description } from '../core/prompts.ts'
 import { debug } from '../core/debug.ts'
 import { Store, sessionId } from '../core/state-ledger.ts'
+import { MAX_MCP_TIMEOUT_MS } from '../core/types.ts'
 
 const advisor = {
   name: 'advisor',
   description,
-  _meta: { timeoutMs: 190000, 'anthropic/alwaysLoad': true },
+  _meta: { timeoutMs: MAX_MCP_TIMEOUT_MS, 'anthropic/alwaysLoad': true },
   inputSchema: {
     type: 'object' as const,
     properties: {

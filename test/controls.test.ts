@@ -127,10 +127,25 @@ test('shared shadow controls select exact provider/model, filter effort levels a
   ])
   assert.equal(get('[name=midTurn]').parentElement!.hidden, true)
   const timeout = get('[name=timeoutMs]')
+  assert.equal(timeout.min, '1')
+  assert.equal(timeout.max, '600000')
   timeout.value = '11000'
   change(timeout)
   await settle()
   assert.deepEqual(calls.at(-1), ['select', { timeoutMs: 11000 }])
+  timeout.value = '300000'
+  change(timeout)
+  await settle()
+  assert.deepEqual(calls.at(-1), ['select', { timeoutMs: 300000 }])
+  timeout.value = '600000'
+  change(timeout)
+  await settle()
+  assert.deepEqual(calls.at(-1), ['select', { timeoutMs: 600000 }])
+  timeout.value = '600001'
+  change(timeout)
+  await settle()
+  assert.equal(timeout.value, '600000')
+  assert.equal(calls.at(-1)?.[1]?.timeoutMs, 600000)
   button('测试连通性').click()
   await settle()
   assert.match(root.textContent!, /连接成功/)

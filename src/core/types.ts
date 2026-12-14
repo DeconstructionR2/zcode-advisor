@@ -33,6 +33,10 @@ export type Protocol =
   | 'kimi'
   | 'gemini'
 export type Provider = { id: string; name: string; baseURL: string; protocol: Protocol; models: Model[] }
+export const MAX_TIMEOUT_MS = 600_000
+export const MAX_HOOK_TIMEOUT_MS = MAX_TIMEOUT_MS - 3_000
+export const MAX_RELAY_TIMEOUT_MS = MAX_TIMEOUT_MS - 1_000
+export const MAX_MCP_TIMEOUT_MS = MAX_TIMEOUT_MS + 10_000
 export type Selection = {
   mode: 'off' | 'tool' | 'hybrid' | 'proactive'
   reviewEverySteps: number

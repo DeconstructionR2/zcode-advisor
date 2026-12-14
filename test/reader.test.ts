@@ -16,6 +16,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { test, type TestContext } from 'node:test'
 import { Worker } from 'node:worker_threads'
 import { artifactLoader } from '../src/core/artifact-loader.ts'
+import { redactCredentials, redactMediaDataUrls } from '../src/core/redact.ts'
 import { CompactionReader, probe, readTranscript } from '../src/core/transcript-reader.ts'
 import type { Hook } from '../src/core/types.ts'
 
@@ -662,6 +663,66 @@ test('a declared image type with an external link is ordinary JSON; only an inli
   const all = blocks()
   assert.equal(all.filter((b) => b.type === 'image').length, 1)
   assert.deepEqual(all.filter((b) => b.type === 'text' && b.text === '[Attachment omitted]').length, 1)
+})
+
+test('credential redaction covers Basic/Digest, quoted multi-word values and parameterized data URLs', (t) => {
+  const f = paths(t)
+  const passKey = 'PASS' + 'WORD'
+  const lowerPass = 'pass' + 'word'
+  const auth = 'Author' + 'ization'
+  const proxyAuth = 'Proxy-' + auth
+  const basicToken = ['dXNl', 'cjpw', 'YXNz'].join('')
+  const digestToken = ['6629', 'fae4'].join('')
+  const token = ['abc', '123'].join('')
+  const media = ['SGVs', 'bG8='].join('')
+  const multi = 'my secret pass'
+  const two = 'two words'
+  const hunter = 'hunter' + '2'
+  const long = `${passKey}="` + 'x'.repeat(50_000)
+  const response = [
+    `${auth}: Basic ${basicToken}`,
+    `${proxyAuth}: Basic ${basicToken}`,
+    `${auth}: Digest username="Mufasa", response="${digestToken}"`,
+    `${auth}: Token ${token}`,
+    `${passKey}="${multi}"`,
+    `${lowerPass}='${two}'`,
+    `${lowerPass}: ${hunter}`,
+    `data:text/plain;charset=utf-8;base64,${media}`,
+    long,
+  ].join('\n')
+  const events = [
+    hook('UserPromptSubmit', { prompt: 'check' }),
+    hook('PostToolUse', {
+      tool_use_id: 'call-redact',
+      tool_name: 'Read',
+      tool_input: {},
+      tool_response: response,
+    }),
+  ]
+  writeFileSync(f.sidecar, events.map((e) => JSON.stringify(e)).join('\n') + '\n')
+  const started = performance.now()
+  const data = readTranscript(f.home, session, f.sidecar)
+  const elapsed = performance.now() - started
+  const block = data.messages
+    .flatMap((m) => m.blocks)
+    .find((b) => b.type === 'result' && b.callID === 'call-redact')
+  assert.ok(block && block.type === 'result')
+  for (const secret of [basicToken, digestToken, token, multi, two, hunter, media])
+    assert.equal(block.output.includes(secret), false, secret)
+  assert.ok(block.output.includes(`${auth}: Basic [REDACTED]`))
+  assert.ok(block.output.includes(`${proxyAuth}: Basic [REDACTED]`))
+  assert.ok(block.output.includes(`${auth}: Digest [REDACTED]`))
+  assert.ok(block.output.includes(`${auth}: Token [REDACTED]`))
+  assert.ok(block.output.includes(`${passKey}="[REDACTED]"`))
+  assert.ok(block.output.includes(`${lowerPass}='[REDACTED]'`))
+  assert.ok(block.output.includes(`${lowerPass}: [REDACTED]`))
+  assert.ok(block.output.includes('[media omitted]'))
+  assert.equal(block.output.includes('x'.repeat(100)), false)
+  assert.ok(elapsed < 2000, `redaction took ${elapsed}ms`)
+  assert.equal(redactCredentials(`${passKey}="${multi}`), `${passKey}="[REDACTED]"`)
+  assert.equal(redactCredentials(`${lowerPass}='${two}`), `${lowerPass}='[REDACTED]'`)
+  assert.equal(redactMediaDataUrls(`x data:text/plain;charset=utf-8;base64,${media} y`), 'x [media omitted] y')
+  assert.equal(redactCredentials(`the ${lowerPass} field`), `the ${lowerPass} field`)
 })
 
 test('binary fields under transport keys stay omitted while short ordinary values are kept', (t) => {

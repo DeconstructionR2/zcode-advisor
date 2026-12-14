@@ -190,7 +190,7 @@ static HANDLE connectRelay(void) {
 // From this point on never retry, even on a broken pipe: dispatch may have
 // committed a step or launched a paid request before its reply was lost.
 static BOOL submit(HANDLE pipe) {
-    ULONGLONG deadline = GetTickCount64() + 179000;
+    ULONGLONG deadline = GetTickCount64() + 599000;
     WCHAR session[257];
     DWORD count = GetEnvironmentVariableW(L"ZCODE_SESSION_ID", session, ARRAYSIZE(session));
     if (count >= ARRAYSIZE(session)) return FALSE;
@@ -245,7 +245,7 @@ static DWORD fallback(void) {
     PROCESS_INFORMATION child;
     if (!CreateProcessW(node, command, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &child)) return 1;
     DWORD code;
-    if (WaitForSingleObject(child.hProcess, 179000) != WAIT_OBJECT_0 ||
+    if (WaitForSingleObject(child.hProcess, 599000) != WAIT_OBJECT_0 ||
         !GetExitCodeProcess(child.hProcess, &code)) return 1;
     return code;
 }

@@ -1,11 +1,12 @@
 import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
-import { Store } from '../src/core/state-ledger.ts'
+import { Store, type State } from '../src/core/state-ledger.ts'
 import {
   config,
   current,
@@ -774,4 +775,180 @@ test('unsupported protocol switch reports unsupported_effort; deleteProvider & c
   assert.equal(current(config(store), 'a').provider, undefined)
   assert.equal(store.state('a').busy, undefined)
   assert.equal(store.state('a').rev, 1)
+})
+
+test('credential redaction protects SQLite user messages, sidecar logs, prompts and audit originals', async (t) => {
+  const { engine, store, run } = setup(t, 'tool')
+  const passKey = 'PASS' + 'WORD'
+  const lowerPass = 'pass' + 'word'
+  const auth = 'Author' + 'ization'
+  const proxyAuth = 'Proxy-' + auth
+  const basicToken = ['dXNl', 'cjpw', 'YXNz'].join('')
+  const media = ['SGVs', 'bG8='].join('')
+  const multi = 'my secret pass'
+  const two = 'two words'
+  const hunter = 'hunter' + '2'
+  const secrets = [basicToken, multi, two, hunter, media]
+  const messageText = [
+    `${auth}: Basic ${basicToken}`,
+    `${passKey}="${multi}"`,
+    `${lowerPass}='${two}'`,
+    `${lowerPass}: ${hunter}`,
+  ].join('\n')
+
+  // SQLite user-message path (session a).
+  const dbFile = join(store.home, 'cli', 'db', 'db.sqlite')
+  mkdirSync(dirname(dbFile), { recursive: true })
+  const db = new DatabaseSync(dbFile)
+  try {
+    db.exec(`CREATE TABLE session_entry(id TEXT, session_id TEXT, type TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+      CREATE TABLE message(id TEXT, session_id TEXT, sequence INTEGER, time_created INTEGER, data TEXT);
+      CREATE TABLE part(id TEXT, message_id TEXT, session_id TEXT, sequence INTEGER, time_created INTEGER, data TEXT);`)
+    db.prepare('INSERT INTO message VALUES (?,?,?,?,?)').run(
+      'm1',
+      'a',
+      0,
+      1,
+      JSON.stringify({
+        role: 'user',
+        semantics: {
+          providerVisibility: 'visible',
+          transcriptVisibility: 'visible',
+          origin: 'real_user',
+          kind: 'user_prompt',
+        },
+      }),
+    )
+    db.prepare('INSERT INTO part VALUES (?,?,?,?,?,?)').run(
+      'p1',
+      'm1',
+      'a',
+      0,
+      1,
+      JSON.stringify({ type: 'text', text: messageText }),
+    )
+  } finally {
+    db.close()
+  }
+  const longAdvice =
+    Array.from({ length: 320 }, (_, i) => `word${i}`).join(' ') +
+    ` ${passKey}="${multi}" ${lowerPass}='${two}' ${lowerPass}: ${hunter} ${auth}: Basic ${basicToken}`
+  let captured = ''
+  engine.send = async (_p, _m, _e, _k, prompt) => {
+    captured = prompt.blocks
+      .map((block) => (block.type === 'text' ? block.text : ''))
+      .join('\n')
+    return { text: longAdvice, usage: { input: 1, output: 1, cached: 0 }, usageReported: true }
+  }
+  const first = await consult(engine, 'a', 'tool')
+  assert.equal(first.outcome, 'advice')
+  for (const secret of secrets) {
+    assert.equal(captured.includes(secret), false, `prompt leaked ${secret}`)
+    assert.equal(first.text.includes(secret), false, `advice leaked ${secret}`)
+  }
+  assert.ok(captured.includes(`${auth}: Basic [REDACTED]`))
+  assert.ok(captured.includes(`${passKey}="[REDACTED]"`))
+  assert.ok(captured.includes(`${lowerPass}='[REDACTED]'`))
+  assert.ok(captured.includes(`${lowerPass}: [REDACTED]`))
+  const entryA = store.history('a')[0]!
+  assert.equal(entryA.hasOriginal, true)
+  const originalA = store.original('a', entryA.seq)
+  for (const secret of secrets) assert.equal(originalA.includes(secret), false, `original leaked ${secret}`)
+  assert.ok(originalA.includes('[REDACTED]'))
+
+  // Sidecar PostToolUse path (session b has no host database rows).
+  await run('UserPromptSubmit', { prompt: 'review' }, 'b')
+  await run(
+    'PostToolUse',
+    {
+      tool_name: 'Read',
+      tool_use_id: 'call-side',
+      tool_input: {},
+      tool_response: `${messageText}\n${proxyAuth}: Basic ${basicToken}\ndata:text/plain;charset=utf-8;base64,${media}`,
+    },
+    'b',
+  )
+  const sideLog = readFileSync(store.log('b'), 'utf8')
+  for (const secret of [basicToken, multi, two, hunter])
+    assert.equal(sideLog.includes(secret), false, `sidecar leaked ${secret}`)
+  captured = ''
+  const second = await consult(engine, 'b', 'tool')
+  assert.equal(second.outcome, 'advice')
+  for (const secret of secrets)
+    assert.equal(captured.includes(secret), false, `sidecar prompt leaked ${secret}`)
+  assert.ok(captured.includes('[media omitted]'))
+  assert.ok(captured.includes(`${proxyAuth}: Basic [REDACTED]`))
+  const entryB = store.history('b')[0]!
+  assert.equal(entryB.hasOriginal, true)
+  const originalB = store.original('b', entryB.seq)
+  for (const secret of secrets)
+    assert.equal(originalB.includes(secret), false, `sidecar original leaked ${secret}`)
+})
+
+test('consult retries a locked final ledger write and still records the paid advice', async (t) => {
+  const { engine, store, user } = setup(t, 'tool')
+  await user()
+  const update = store.update.bind(store)
+  let finalizing = false
+  let failures = 2
+  t.mock.method(store, 'update', (id: string, fn: (state: State) => unknown) => {
+    if (finalizing && failures > 0) {
+      failures--
+      throw Object.assign(new Error('database is locked'), { errcode: 5 })
+    }
+    return update(id, fn)
+  })
+  engine.send = async () => {
+    finalizing = true
+    return { text: 'Advice after retry.', usage: { input: 1, output: 1, cached: 0 }, usageReported: true }
+  }
+  const result = await consult(engine, 'a', 'tool')
+  assert.equal(result.outcome, 'advice')
+  assert.match(result.text, /Advice after retry/)
+  assert.equal(failures, 0)
+  assert.equal(store.state('a').busy, undefined)
+  assert.equal(store.history('a')[0]?.outcome, 'advice')
+})
+
+test('prepared private writes discard temp files when a transaction fails', (t) => {
+  const { store } = setup(t)
+  const p = config(store).providers[0]
+  const temps = () => readdirSync(store.dir).filter((name) => name.endsWith('.tmp'))
+  assert.deepEqual(temps(), [])
+  assert.throws(() => saveProvider(store, { ...p, baseURL: 'https://another.example/v1' }))
+  assert.deepEqual(temps(), [])
+  assert.throws(() => deleteProvider(store, 'missing-provider'))
+  assert.deepEqual(temps(), [])
+  const write = store.write.bind(store)
+  t.mock.method(store, 'write', (name: string, value: unknown, prepared?: Parameters<typeof write>[2]) => {
+    if (name === 'config.json') throw Error('disk full')
+    return write(name, value, prepared)
+  })
+  assert.throws(() => deleteProvider(store, p.id), /disk full/)
+  t.mock.restoreAll()
+  assert.deepEqual(temps(), [])
+})
+
+test('saving provider metadata without credential changes does not prepare secrets.json', (t) => {
+  const { store } = setup(t)
+  const p = config(store).providers[0]
+  const prepare = store.prepareWrite.bind(store)
+  const calls: string[] = []
+  t.mock.method(store, 'prepareWrite', (name: string) => {
+    calls.push(name)
+    return prepare(name)
+  })
+  saveProvider(store, { ...p, name: 'Renamed' })
+  assert.deepEqual(calls, ['config.json'])
+  calls.length = 0
+  saveProvider(store, { ...p, name: 'Renamed' }, randomUUID())
+  assert.deepEqual(calls, ['secrets.json', 'config.json'])
+})
+
+test('timeoutMs accepts up to 600000 and rejects larger values', (t) => {
+  const { store } = setup(t)
+  assert.equal(select(store, 'a', { timeoutMs: 300000 }).timeoutMs, 300000)
+  assert.equal(select(store, 'a', { timeoutMs: 600000 }).timeoutMs, 600000)
+  assert.throws(() => select(store, 'a', { timeoutMs: 600001 }))
+  assert.throws(() => select(store, 'a', { timeoutMs: 0 }))
 })

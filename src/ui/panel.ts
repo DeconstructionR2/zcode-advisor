@@ -1,6 +1,7 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from '@modelcontextprotocol/ext-apps'
 import type { Call, View } from './contract.ts'
 import { mount } from './controls.ts'
+import { MAX_MCP_TIMEOUT_MS } from '../core/types.ts'
 
 const root = document.getElementById('app')!
 const app = new App(
@@ -57,7 +58,7 @@ const call: Call = async (action, args) => {
     }
     const result = await app.callServerTool(
       { name: `advisor_${action}`, arguments: args ?? {} },
-      { signal: request.signal, timeout: action === 'test' ? 190000 : 60000 },
+      { signal: request.signal, timeout: action === 'test' ? MAX_MCP_TIMEOUT_MS : 60000 },
     )
     const data = result.structuredContent
     if (

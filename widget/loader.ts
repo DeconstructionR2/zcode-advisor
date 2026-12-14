@@ -1,8 +1,10 @@
+import { execFile } from 'node:child_process'
 import { readFileSync, readdirSync, lstatSync, realpathSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
-import { isAbsolute, join, relative, sep } from 'node:path'
+import { dirname, isAbsolute, join, relative, sep, win32 } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { promisify } from 'node:util'
 
 // A Windows install folder can have any name. This selects candidates, not trusted hosts.
 export function renderer(value: string) {
@@ -39,6 +41,135 @@ export function pageSocket(
 }
 
 type Bridge = { port: number; token: string }
+export type VerifyPort = (port: number, signal?: AbortSignal) => Promise<boolean>
+
+const VERIFY_TTL_MS = 60_000
+
+function program(root: string | undefined, ...parts: string[]) {
+  if (!root || !/^[a-z]:\\/i.test(root) || /[/:"<>|?*\x00-\x1f]/.test(root.slice(2))) return
+  if (root.split('\\').some((part) => /[. ]$/.test(part))) return
+  return win32.join(root, ...parts)
+}
+
+function trustedFile(path: string) {
+  try {
+    return lstatSync(path).isFile() && realpathSync.native(path).toLowerCase() === path.toLowerCase()
+  } catch {
+    return false
+  }
+}
+
+function validInstall(executable: string) {
+  try {
+    if (!lstatSync(executable).isFile()) return false
+    const resolved = realpathSync.native(executable)
+    const asar = join(dirname(resolved), 'resources', 'app.asar')
+    const stat = lstatSync(asar)
+    return stat.isFile() || stat.isDirectory()
+  } catch {
+    return false
+  }
+}
+
+const verifyScript = `
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$port = [int]$env:ZCODE_VERIFY_CDP_PORT
+$listeners = @(Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetTCPConnection -Filter 'State = 2' |
+  Where-Object { $_.LocalPort -eq $port } |
+  ForEach-Object { @{ pid = [int]$_.OwningProcess; address = [string]$_.LocalAddress; port = [int]$_.LocalPort } })
+$current = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$proc = $null
+$sid = $null
+if ($listeners.Count -eq 1) {
+  $p = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $($listeners[0].pid)" -ErrorAction SilentlyContinue
+  if ($p) {
+    $proc = @{ pid = [int]$p.ProcessId; name = [string]$p.Name; path = [string]$p.ExecutablePath }
+    try { $sid = [string](Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid -ErrorAction Stop).Sid } catch {}
+  }
+}
+@{ listeners = $listeners; user = $current; process = $proc; sid = $sid } | ConvertTo-Json -Compress -Depth 5
+`
+
+function record(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {}
+}
+
+async function inspectWindowsPort(
+  port: number,
+  signal?: AbortSignal,
+): Promise<{ pid: number } | undefined> {
+  try {
+    if (process.platform !== 'win32' || !Number.isInteger(port) || port < 1024 || port > 65535) return
+    const shell = [
+      program(process.env.ProgramFiles, 'PowerShell', '7', 'pwsh.exe'),
+      program(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    ].find((file) => file && trustedFile(file))
+    if (!shell) return
+    const options = {
+      cwd: dirname(shell),
+      shell: false,
+      windowsHide: true,
+      timeout: 8000,
+      env: { ...process.env, ZCODE_VERIFY_CDP_PORT: String(port) },
+      ...(signal ? { signal } : {}),
+    }
+    const { stdout } = await promisify(execFile)(
+      shell,
+      ['-NoProfile', '-NonInteractive', '-Command', verifyScript],
+      options,
+    )
+    const data = record(JSON.parse(String(stdout)))
+    const user = typeof data.user === 'string' ? data.user : ''
+    const sid = typeof data.sid === 'string' ? data.sid : ''
+    if (!user || !sid || user.toLowerCase() !== sid.toLowerCase()) return
+    const listeners = Array.isArray(data.listeners) ? data.listeners.map(record) : []
+    if (listeners.length !== 1) return
+    const listener = listeners[0]!
+    if (listener.port !== port || listener.address !== '127.0.0.1') return
+    const pid = listener.pid
+    if (!Number.isInteger(pid) || (pid as number) <= 0 || (pid as number) > 0x7fffffff) return
+    const proc = record(data.process)
+    if (proc.pid !== pid) return
+    if (typeof proc.name !== 'string' || proc.name.toLowerCase() !== 'zcode.exe') return
+    if (typeof proc.path !== 'string' || !proc.path || !validInstall(proc.path)) return
+    return { pid: pid as number }
+  } catch {
+    return
+  }
+}
+
+function cachedPortVerifier(port: number, verifyPort?: VerifyPort) {
+  const cache = new Map<number, { pid: number; verifiedAt: number }>()
+  return async (signal?: AbortSignal): Promise<boolean> => {
+    const cached = cache.get(port)
+    if (cached && Date.now() - cached.verifiedAt < VERIFY_TTL_MS) {
+      try {
+        process.kill(cached.pid, 0)
+        return true
+      } catch {
+        cache.delete(port)
+      }
+    } else if (cached) {
+      cache.delete(port)
+    }
+    try {
+      if (verifyPort) {
+        if (!(await verifyPort(port, signal))) return false
+        cache.set(port, { pid: process.pid, verifiedAt: Date.now() })
+        return true
+      }
+      const inspected = await inspectWindowsPort(port, signal)
+      if (!inspected) return false
+      cache.set(port, { pid: inspected.pid, verifiedAt: Date.now() })
+      return true
+    } catch {
+      return false
+    }
+  }
+}
 
 export function attach(
   ws: WebSocket,
@@ -168,24 +299,38 @@ export function descriptor(home: string, explicit?: string): Bridge {
   if (!selected) throw new BridgeError('Waiting for a valid live Advisor bridge.')
   return selected
 }
-function connector(port: number) {
+export function connector(port: number, verifyPort?: VerifyPort) {
   if (!Number.isInteger(port) || port < 1024 || port > 65535) throw Error('Specify a valid loopback CDP port')
-  const script = readFileSync(new URL('./extension.js', import.meta.url), 'utf8')
+  // Production bundles live in dist; TS tests read the built extension instead.
+  const scriptUrl = new URL(
+    import.meta.url.endsWith('.ts') ? '../dist/extension.js' : './extension.js',
+    import.meta.url,
+  )
+  const script = readFileSync(scriptUrl, 'utf8')
   const endpoint = `http://127.0.0.1:${port}/json/list`
+  const verify = cachedPortVerifier(port, verifyPort)
   return async (bridge: Bridge, shutdown?: AbortSignal) => {
     const deadline = AbortSignal.timeout(2500)
     const signal = shutdown ? AbortSignal.any([shutdown, deadline]) : deadline
     const res = await fetch(endpoint, { redirect: 'error', signal })
     if (!res.ok) throw Error('No CDP listener')
-    const targets = (await res.json()) as Parameters<typeof pageSocket>[0][]
+    const raw = (await res.json()) as unknown
+    if (!Array.isArray(raw)) throw Error('Invalid CDP target list')
+    const candidates: { url: string; ws: string }[] = []
+    for (const target of raw) {
+      const ws = pageSocket(target as Parameters<typeof pageSocket>[0], port)
+      if (ws) candidates.push({ url: (target as Parameters<typeof pageSocket>[0]).url, ws })
+    }
+    if (!candidates.length) return 0
+    shutdown?.throwIfAborted()
+    if (!(await verify(shutdown))) return 0
     const version = createHash('sha256')
       .update(bridge.token + script)
       .digest('hex')
     let count = 0
-    for (const target of targets) {
+    for (const target of candidates) {
       shutdown?.throwIfAborted()
-      const ws = pageSocket(target, port)
-      if (ws && (await attach(new WebSocket(ws), target.url, script, bridge, version, shutdown))) count++
+      if (await attach(new WebSocket(target.ws), target.url, script, bridge, version, shutdown)) count++
     }
     return count
   }
@@ -193,7 +338,7 @@ function connector(port: number) {
 
 // Driven by the bridge's owner heartbeat, never by a detached subprocess. A
 // missing debugger must not block stdio startup or print anything on MCP stdout.
-export function composerLoader(shutdown: AbortSignal) {
+export function composerLoader(shutdown: AbortSignal, verifyPort?: VerifyPort) {
   let connectors: ReturnType<typeof connector>[] | undefined
   let busy = false
   let next = 0
@@ -203,7 +348,7 @@ export function composerLoader(shutdown: AbortSignal) {
     try {
       connectors ??= (
         process.env.ZCODEPRO_CDP_PORT ? [Number(process.env.ZCODEPRO_CDP_PORT)] : [9333, 9335]
-      ).map(connector)
+      ).map((candidate) => connector(candidate, verifyPort))
       let count = 0
       let reached = false
       for (const connect of connectors) {

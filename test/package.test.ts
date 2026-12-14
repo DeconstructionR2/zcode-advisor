@@ -23,6 +23,7 @@ test('distribution: metadata, discoverable commands/hooks, exact official matche
     assert.equal(market.plugins[0][field], manifest[field])
   assert.equal(market.plugins[0].source, './')
   assert.equal(manifest.ui.surfaces[0].availability, 'session')
+  assert.equal(manifest.mcpServers.advisor.timeoutMs, 610000)
   assert.ok(manifest.mcpServers[manifest.ui.surfaces[0].server])
   assert.ok(existsSync(join(root, 'commands/advisor.md')))
   const { hooks } = json('hooks/hooks.json')
@@ -38,7 +39,7 @@ test('distribution: metadata, discoverable commands/hooks, exact official matche
   for (const name of Object.keys(hooks)) {
     const h = hooks[name][0].hooks[0]
     assert.equal(h.type, 'process')
-    assert.equal(h.timeoutMs, ['PostToolUse', 'PostToolUseFailure', 'Stop'].includes(name) ? 180000 : 5000)
+    assert.equal(h.timeoutMs, ['PostToolUse', 'PostToolUseFailure', 'Stop'].includes(name) ? 600000 : 5000)
     const target = (h.command === 'node' ? h.args.at(-1) : h.command).replace('${ZCODE_PLUGIN_ROOT}', root)
     assert.ok(existsSync(target))
   }

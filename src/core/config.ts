@@ -1,7 +1,8 @@
 import { z } from 'zod'
 import { supportsEffort } from './reasoning.ts'
+import { redactCredentials } from './redact.ts'
 import { releaseReview, sessionId, type State, type Store } from './state-ledger.ts'
-import type { Provider, Selection } from './types.ts'
+import { MAX_TIMEOUT_MS, type Provider, type Selection } from './types.ts'
 
 const name = z
   .string()
@@ -48,7 +49,7 @@ const selection = z.strictObject({
   provider: name.optional(),
   model: name.optional(),
   effort: effort.optional(),
-  timeoutMs: z.int().min(1).max(180000),
+  timeoutMs: z.int().min(1).max(MAX_TIMEOUT_MS),
 })
 const schema = z.strictObject({
   providers: z.array(providerSchema),
@@ -124,71 +125,84 @@ export function resolveKey(value?: string) {
 // Never rebind a saved credential to a newly edited origin.
 export function saveProvider(store: Store, input: Provider, credential?: string, clearCredential = false) {
   const p = providerSchema.parse(input)
-  store.atomic(() => {
-    const c = config(store)
-    const keys = secrets(store)
-    const prev = c.providers.find((x) => x.id === p.id)
-    if (keys[p.id] && prev?.baseURL !== p.baseURL) throw Error('Use a new provider ID for another endpoint')
-    if (prev) Object.assign(prev, p)
-    else c.providers.push(p)
-    let secretsChanged = false
-    if (credential?.trim()) {
-      keys[p.id] = z
-        .string()
-        .max(8192)
-        .regex(/^[^\r\n]+$/)
-        .parse(credential.trim())
-      secretsChanged = true
-    } else if (clearCredential && Object.hasOwn(keys, p.id)) {
-      delete keys[p.id]
-      secretsChanged = true
-    }
-    // The catalog goes first: an interrupted save can leave a provider without
-    // its credential, which the user re-enters, but never a credential without
-    // its provider. Deletion reverses this order for the same reason.
-    store.write('config.json', c)
-    if (secretsChanged) store.write('secrets.json', keys)
-  })
+  const secretsWrite = credential?.trim() || clearCredential ? store.prepareWrite('secrets.json') : undefined
+  try {
+    store.atomic(() => {
+      const c = config(store)
+      const keys = secrets(store)
+      const prev = c.providers.find((x) => x.id === p.id)
+      if (keys[p.id] && prev?.baseURL !== p.baseURL) throw Error('Use a new provider ID for another endpoint')
+      if (prev) Object.assign(prev, p)
+      else c.providers.push(p)
+      let secretsChanged = false
+      if (credential?.trim()) {
+        keys[p.id] = z
+          .string()
+          .max(8192)
+          .regex(/^[^\r\n]+$/)
+          .parse(credential.trim())
+        secretsChanged = true
+      } else if (clearCredential && Object.hasOwn(keys, p.id)) {
+        delete keys[p.id]
+        secretsChanged = true
+      }
+      // The catalog goes first: an interrupted save can leave a provider without
+      // its credential, which the user re-enters, but never a credential without
+      // its provider. Deletion reverses this order for the same reason.
+      store.write('config.json', c)
+      if (secretsChanged) {
+        if (!secretsWrite) throw Error('Cannot prepare credential writer')
+        store.write('secrets.json', keys, secretsWrite)
+      }
+    })
+  } finally {
+    secretsWrite?.discard()
+  }
 }
 export function deleteProvider(store: Store, providerId: string, activeSession?: string) {
   const id = name.parse(providerId)
-  store.atomic(() => {
-    const c = config(store)
-    const index = c.providers.findIndex((x) => x.id === id)
-    if (index < 0) throw Error('Unknown provider')
-    c.providers.splice(index, 1)
-    const reset = (s: Selection) => {
-      if (s.provider !== id) return false
-      s.mode = 'off'
-      delete s.provider
-      delete s.model
-      delete s.effort
-      return true
-    }
-    const defaultReset = reset(c.defaultAdvisor)
-    const affected = new Set<string>()
-    for (const [sid, override] of Object.entries(c.sessionOverrides)) {
-      if (reset(override)) affected.add(sid)
-    }
-    if (activeSession && activeSession !== 'draft' && defaultReset && !c.sessionOverrides[activeSession])
-      affected.add(activeSession)
-    for (const sid of affected) {
-      const state = store.state(sid)
-      if (state.busy || state.testing) state.rev = (state.rev ?? 0) + 1
-      releaseReview(state)
-      delete state.testing
-      state.guidanceInjected = false
-      store.db.prepare('INSERT OR REPLACE INTO sessions VALUES (?,?)').run(sid, JSON.stringify(state))
-    }
-    const keys = secrets(store)
-    const hadKey = Object.hasOwn(keys, id)
-    if (hadKey) delete keys[id]
-    // Remove the credential first. Should the next write fail, the provider
-    // merely stays without a key; the reverse order could strand a key with no
-    // provider, which the importer then refuses to bind forever.
-    if (hadKey) store.write('secrets.json', keys)
-    store.write('config.json', c)
-  })
+  const secretsWrite = store.prepareWrite('secrets.json')
+  try {
+    store.atomic(() => {
+      const c = config(store)
+      const index = c.providers.findIndex((x) => x.id === id)
+      if (index < 0) throw Error('Unknown provider')
+      c.providers.splice(index, 1)
+      const reset = (s: Selection) => {
+        if (s.provider !== id) return false
+        s.mode = 'off'
+        delete s.provider
+        delete s.model
+        delete s.effort
+        return true
+      }
+      const defaultReset = reset(c.defaultAdvisor)
+      const affected = new Set<string>()
+      for (const [sid, override] of Object.entries(c.sessionOverrides)) {
+        if (reset(override)) affected.add(sid)
+      }
+      if (activeSession && activeSession !== 'draft' && defaultReset && !c.sessionOverrides[activeSession])
+        affected.add(activeSession)
+      for (const sid of affected) {
+        const state = store.state(sid)
+        if (state.busy || state.testing) state.rev = (state.rev ?? 0) + 1
+        releaseReview(state)
+        delete state.testing
+        state.guidanceInjected = false
+        store.db.prepare('INSERT OR REPLACE INTO sessions VALUES (?,?)').run(sid, JSON.stringify(state))
+      }
+      const keys = secrets(store)
+      const hadKey = Object.hasOwn(keys, id)
+      if (hadKey) delete keys[id]
+      // Remove the credential first. Should the next write fail, the provider
+      // merely stays without a key; the reverse order could strand a key with no
+      // provider, which the importer then refuses to bind forever.
+      if (hadKey) store.write('secrets.json', keys, secretsWrite)
+      store.write('config.json', c)
+    })
+  } finally {
+    secretsWrite.discard()
+  }
 }
 // Local gateways take placeholder keys such as "local" or "test". Shorter than
 // this they are ordinary words and are not redacted as substrings; an explicit
@@ -201,10 +215,7 @@ export function redactor(store: Store) {
     .sort((a, b) => b.length - a.length)
   return (text: string) => {
     for (const key of keys) text = text.replaceAll(key, '[REDACTED]')
-    return text.replace(
-      /(\bBearer\s+|["']?(?:api[_-]?key|access[_-]?token|authorization)["']?\s*[:=]\s*["']?(?:Bearer\s+)?)([^\s,"'}]+)/gi,
-      '$1[REDACTED]',
-    )
+    return redactCredentials(text)
   }
 }
 export function redact(store: Store, text: string) {

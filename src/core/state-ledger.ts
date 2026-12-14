@@ -54,6 +54,12 @@ export function releaseReview(state: State) {
   }
   delete state.busy
 }
+export type PreparedWrite = {
+  readonly name: string
+  readonly temp: string
+  commit(value: unknown): void
+  discard(): void
+}
 export type Audit = {
   at: number
   kind: Kind | 'test'
@@ -124,7 +130,7 @@ export class Store {
     this.files.set(name, { revision, value })
     return value
   }
-  write(name: string, value: unknown) {
+  prepareWrite(name: string): PreparedWrite {
     const temp = this.file(`${randomUUID()}.tmp`)
     try {
       writeFileSync(temp, '', { mode: 0o600, flag: 'wx' })
@@ -133,8 +139,6 @@ export class Store {
         const acl = spawnSync('C:\\Windows\\System32\\icacls.exe', [temp, '/inheritance:r', '/grant:r', `*${ownerSid()}:(F)`], opts)
         if (acl.status !== 0) throw Error('Cannot secure private file')
       }
-      writeFileSync(temp, JSON.stringify(value, null, 2))
-      renameSync(temp, this.file(name))
     } catch (err) {
       // Never leave a new private file, even an empty one, in the data directory.
       try {
@@ -143,10 +147,49 @@ export class Store {
         /* It was never created. */
       }
       throw err
-    } finally {
-      // The next read sees the file as it is now, never a cached revision.
-      this.files.delete(name)
     }
+    let state: 'ready' | 'committed' | 'discarded' = 'ready'
+    return {
+      name,
+      temp,
+      commit: (value: unknown) => {
+        if (state !== 'ready') throw Error('Prepared write is no longer usable')
+        try {
+          writeFileSync(temp, JSON.stringify(value, null, 2))
+          renameSync(temp, this.file(name))
+          state = 'committed'
+        } finally {
+          // The next read sees the file as it is now, never a cached revision.
+          this.files.delete(name)
+          if (state !== 'committed') {
+            try {
+              unlinkSync(temp)
+            } catch {
+              /* Already removed or never written. */
+            }
+            state = 'discarded'
+          }
+        }
+      },
+      discard: () => {
+        if (state !== 'ready') return
+        state = 'discarded'
+        try {
+          unlinkSync(temp)
+        } catch {
+          /* Already removed. */
+        }
+      },
+    }
+  }
+  write(name: string, value: unknown, prepared?: PreparedWrite) {
+    if (prepared) {
+      if (prepared.name !== name) throw Error('Prepared write mismatch')
+      prepared.commit(value)
+      return
+    }
+    const write = this.prepareWrite(name)
+    write.commit(value)
   }
   atomic<T>(fn: () => T): T {
     this.db.exec('BEGIN IMMEDIATE')

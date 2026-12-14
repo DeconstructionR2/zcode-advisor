@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
 import { artifactLoader, MAX_ENCODED } from './artifact-loader.ts'
 import { debug } from './debug.ts'
+import { redactCredentials, redactMediaDataUrls } from './redact.ts'
 import type { Hook, Message, Transcript } from './types.ts'
 
 type Main = { provider: string; model: string; effort?: string }
@@ -32,10 +33,7 @@ function binaryValue(value: string): boolean {
   return /^data:/i.test(value) || value.length >= MAX_OPAQUE || encoded.test(value)
 }
 function cleanText(text: string): string {
-  return text
-    .replace(/data:[\w.+/-]+;base64,[^\s"'<>)]*/gi, '[media omitted]')
-    .replace(jsonBinary, '$1[media omitted]"')
-    .replace(/(\bBearer\s+|"?(?:api[_-]?key|access[_-]?token|authorization|password|frame_id)"?\s*[:=]\s*"?(?:Bearer\s+)?)[^\s,"'}]+/gi, '$1[REDACTED]')
+  return redactCredentials(redactMediaDataUrls(text).replace(jsonBinary, '$1[media omitted]"'))
 }
 
 // Preserve arbitrary JSON tool results, but not private transport metadata,

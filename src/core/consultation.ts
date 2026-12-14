@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto'
 import { config, current, target, resolveKey, secrets, redact, redactor } from './config.ts'
+import { debug } from './debug.ts'
 import { readMain, readTranscript } from './transcript-reader.ts'
 import { serialize } from './transcript-serializer.ts'
 import { request } from './provider-client.ts'
 import { canAdvise, supportsEffort } from './reasoning.ts'
 import { fallback, foreignProse, reviewText, adviseText } from './prompts.ts'
 import type { Audit, State, Store } from './state-ledger.ts'
-import type { Hook, Kind, Selection } from './types.ts'
+import { MAX_HOOK_TIMEOUT_MS, MAX_TIMEOUT_MS, type Hook, type Kind, type Selection } from './types.ts'
 
 export type Event = 'consultation_started' | 'consultation_finished' | 'changed'
 export type Notify = (id: string, event: Event) => void
@@ -107,7 +108,7 @@ export async function consult(
     outcome: 'provider_error',
     text: '',
   }
-  const timeout = AbortSignal.timeout(Math.min(s.timeoutMs, options.live ? 177000 : 180000))
+  const timeout = AbortSignal.timeout(Math.min(s.timeoutMs, options.live ? MAX_HOOK_TIMEOUT_MS : MAX_TIMEOUT_MS))
   const steering = new AbortController()
   // Ends a consultation whose lease can no longer be read at all. That is a
   // failure of this process, not a newer message: it is never "steered".
@@ -196,31 +197,45 @@ export async function consult(
   } finally {
     clearInterval(watch)
     audit.duration = Date.now() - at
-    store.update(id, (state) => {
-      if (state[slot]?.owner !== owner) {
-        const outcome = (state.rev ?? 0) !== rev ? 'superseded' : 'steered'
-        audit.outcome = outcome
-        audit.text = fallback(outcome)
-        delete audit.original
-      } else {
-        delete state[slot]
-        if (kind !== 'test') {
-          if (audit.outcome === 'cancelled') {
-            state.steps += reserved.steps
-            state.compacted ||= reserved.compacted
+    const finalize = () =>
+      store.update(id, (state) => {
+        if (state[slot]?.owner !== owner) {
+          const outcome = (state.rev ?? 0) !== rev ? 'superseded' : 'steered'
+          audit.outcome = outcome
+          audit.text = fallback(outcome)
+          delete audit.original
+        } else {
+          delete state[slot]
+          if (kind !== 'test') {
+            if (audit.outcome === 'cancelled') {
+              state.steps += reserved.steps
+              state.compacted ||= reserved.compacted
+            }
+            if (audit.source) state.source = audit.source as State['source']
+            state.main = main
+            if (
+              boundary &&
+              ['advice', 'no_concerns', 'truncated'].includes(audit.outcome) &&
+              !state.boundaries.includes(boundary)
+            )
+              state.boundaries.push(boundary)
           }
-          if (audit.source) state.source = audit.source as State['source']
-          state.main = main
-          if (
-            boundary &&
-            ['advice', 'no_concerns', 'truncated'].includes(audit.outcome) &&
-            !state.boundaries.includes(boundary)
-          )
-            state.boundaries.push(boundary)
         }
+        store.appendAudit(id, audit)
+      })
+    const retryDelays = [50, 100, 200, 400, 600, 800]
+    for (let attempt = 0; ; attempt++) {
+      try {
+        finalize()
+        break
+      } catch (err) {
+        if (!locked(err) || attempt >= retryDelays.length) {
+          debug('consultation', 'finalize_failed', err)
+          throw err
+        }
+        await new Promise((resolve) => setTimeout(resolve, retryDelays[attempt]))
       }
-      store.appendAudit(id, audit)
-    })
+    }
     notify?.(id, 'consultation_finished')
   }
   return { outcome: audit.outcome, text: audit.text }

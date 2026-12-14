@@ -1,4 +1,4 @@
-import type { Effort, Selection } from '../core/types.ts'
+import { MAX_TIMEOUT_MS, type Effort, type Selection } from '../core/types.ts'
 import type { Action, Call, View } from './contract.ts'
 import { count, dom, source, text } from './dom.ts'
 import { ledger } from './ledger.ts'
@@ -73,8 +73,8 @@ export function mount(
   }
   const steps = numeric('reviewEverySteps', 30, 5)
   const interval = box('row', label('巡检间隔', steps), steps, el('span', 'hint', '步（1–30）'))
-  const timeout = numeric('timeoutMs', 180000, 180000)
-  const timeoutRow = box('row split', label('超时（毫秒）', timeout), timeout)
+  const timeout = numeric('timeoutMs', MAX_TIMEOUT_MS, 180000)
+  const timeoutRow = box('row split', label(`超时（毫秒，1–${MAX_TIMEOUT_MS}）`, timeout), timeout)
   const picker = select('model')
   const detail = el('p', 'hint')
   const warning = el('p', 'warning')
