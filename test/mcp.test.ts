@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createServer } from 'node:http'
@@ -92,7 +92,14 @@ test(
       ZCODE_PLUGIN_DATA: join(root, 'data'),
       ZCODE_PLUGIN_ROOT: resolve('dist/marketplace'),
       ZCODEPRO_CDP_PORT: String(address.port),
+      // Diagnostics stay on for the whole production test: both protocol
+      // channels below must remain parseable while they are being written.
+      ZCODE_ADVISOR_DEBUG: '1',
     }
+    assert.ok(
+      existsSync('dist/marketplace/.zcode-plugin/plugin.json'),
+      'Run `npm run build` before `npm test` (missing dist/marketplace)',
+    )
     const manifest = JSON.parse(readFileSync('dist/marketplace/.zcode-plugin/plugin.json', 'utf8'))
     assert.deepEqual(manifest.mcpServers.advisor.args, [
       '--disable-warning=ExperimentalWarning',
@@ -115,6 +122,10 @@ test(
       rmSync(root, { recursive: true, force: true, maxRetries: 6 })
     })
     await client.connect(transport)
+    let diagnostics = ''
+    transport.stderr?.on('data', (chunk: Buffer) => {
+      diagnostics += chunk.toString('utf8')
+    })
     const { tools } = await client.listTools()
     assert.deepEqual(
       tools.filter((t) => (t._meta?.ui as any)?.visibility?.[0] !== 'app').map((t) => t.name),
@@ -203,5 +214,11 @@ test(
     await probe
     // A missing renderer must not interrupt the MCP channel.
     assert.ok(!(await app('state')).isError)
+    // The diagnostics written along the way reached stderr only: every call
+    // above still crossed a stdout that carries nothing but protocol messages.
+    assert.match(diagnostics, /\[zcode-advisor\] \S+ transcript snapshot_failed Error ERR_SQLITE_ERROR/)
+    for (const line of diagnostics.split('\n').filter((line) => line && !line.startsWith('(')))
+      assert.ok(line.startsWith('[zcode-advisor] ') || /^Advisor (relay|widget bridge) unavailable; /.test(line), line)
+    assert.ok(!diagnostics.includes(root))
   },
 )

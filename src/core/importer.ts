@@ -1,6 +1,7 @@
 import { lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { basename, isAbsolute, join, relative, sep } from 'node:path'
 import { config, providerSchema, resolveKey, secrets } from './config.ts'
+import { debug } from './debug.ts'
 import type { Store } from './state-ledger.ts'
 import type { Effort, Model, Protocol, Provider } from './types.ts'
 
@@ -16,7 +17,14 @@ function read(file: string): Row {
   const stat = lstatSync(file, { throwIfNoEntry: false })
   if (!stat) return {}
   if (!stat.isFile() || stat.size > 16 * 1024 * 1024) throw Error('invalid input')
-  const value: unknown = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
+  let value: unknown
+  try {
+    value = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
+  } catch (err) {
+    // The path and the JSON text can include private data: only the code is logged.
+    debug('importer', 'config_read_failed', err)
+    throw err
+  }
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('invalid input')
   return row(value)
 }
@@ -543,8 +551,9 @@ export function importProviders(store: Store): string {
         (newLevels ? `、${newLevels} 个推理档位` : '') + (newSwitches ? `、${newSwitches} 个思考开关` : '')
       return `新增 ${added} 个供应商、${models} 个模型${extra}；跳过 ${skipped} 项；${missing} 个供应商缺少凭据${missing ? '，请手动填写或配置环境变量' : ''}。`
     })
-  } catch {
+  } catch (err) {
     // JSON, filesystem and schema errors may include private data.
+    debug('importer', 'import_failed', err)
     return '导入失败，请检查配置文件和读写权限。'
   }
 }

@@ -2,6 +2,7 @@ import { createServer, type ServerResponse } from 'node:http'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { unlinkSync } from 'node:fs'
 import { act } from './actions.ts'
+import { debug } from '../core/debug.ts'
 import type { Engine, Notify } from '../core/consultation.ts'
 import { sessionId } from '../core/state-ledger.ts'
 
@@ -113,8 +114,9 @@ export async function bridge(
       // Only the published bridge may refresh the widget. Other workspace
       // servers must not keep replacing it with different bearer tokens.
       onOwner?.(descriptor)
-    } catch {
+    } catch (err) {
       /* A failed descriptor refresh cannot disable the MCP server. */
+      debug('bridge', 'renew_failed', err)
     }
   }, 2000)
   shutdown.addEventListener(

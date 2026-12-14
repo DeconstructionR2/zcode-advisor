@@ -15,6 +15,7 @@ import { startRelay } from '../hooks/relay.ts'
 import { consume } from '../hooks/binding.ts'
 import { consult, unavailable, type Engine } from '../core/consultation.ts'
 import { description } from '../core/prompts.ts'
+import { debug } from '../core/debug.ts'
 import { Store, sessionId } from '../core/state-ledger.ts'
 
 const advisor = {
@@ -121,13 +122,15 @@ for (const name of ['SIGINT', 'SIGTERM'])
   })
 try {
   await startRelay(engine, shutdown.signal)
-} catch {
+} catch (err) {
+  debug('relay', 'start_failed', err)
   process.stderr.write('Advisor relay unavailable; hooks will use the standalone dispatcher.\n')
 }
 try {
   const auto = process.argv.includes('--composer') && process.env.ZCODE_ADVISOR_COMPOSER !== '0'
   await bridge(engine, shutdown.signal, auto ? composerLoader(shutdown.signal) : undefined)
-} catch {
+} catch (err) {
+  debug('bridge', 'start_failed', err)
   process.stderr.write('Advisor widget bridge unavailable; use the Advisor panel.\n')
 }
 await server.connect(new StdioServerTransport())

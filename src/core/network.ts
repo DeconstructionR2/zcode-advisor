@@ -3,6 +3,7 @@ import http from 'node:http'
 import https from 'node:https'
 import { isIP, type Socket } from 'node:net'
 import tls from 'node:tls'
+import { debug } from './debug.ts'
 import ipaddr from 'ipaddr.js'
 
 const maxResponseBytes = 4 * 1024 * 1024
@@ -66,10 +67,15 @@ async function resolveAddress(host: string, signal: AbortSignal): Promise<string
   const resolver = new Resolver()
   const cancel = () => resolver.cancel()
   signal.addEventListener('abort', cancel, { once: true })
+  // A rejected lookup explains a failed resolution. An empty answer is normal
+  // for one address family, so it is never the cause.
+  let cause: unknown
   try {
     const results = await Promise.allSettled([resolver.resolve4(host), resolver.resolve6(host)])
     signal.throwIfAborted()
     const [v4, v6] = results.map((r) => (r.status === 'fulfilled' ? r.value : [])) as [string[], string[]]
+    const rejected = results.find((r) => r.status === 'rejected' && r.reason?.code !== 'ENODATA')
+    if (rejected?.status === 'rejected') cause = rejected.reason
     if (!v4.length && !v6.length && results.some((r) => r.status === 'rejected' && r.reason?.code === 'ETIMEOUT'))
       throw Error('timeout')
     // An IPv6 fake-IP answer is accepted only beside an all-fake IPv4 answer,
@@ -83,6 +89,10 @@ async function resolveAddress(host: string, signal: AbortSignal): Promise<string
     )
       throw Error('unavailable')
     return first
+  } catch (err) {
+    // Never the name that was looked up: only the resolver's code.
+    if (!signal.aborted) debug('network', 'dns_failed', cause ?? err)
+    throw err
   } finally {
     signal.removeEventListener('abort', cancel)
   }
@@ -157,10 +167,14 @@ function tunnel(proxy: URL, options: https.RequestOptions, target: URL): Promise
       path: authority,
       headers: { host: authority, ...proxyAuth(proxy) },
     })
-    req.once('error', reject)
+    req.once('error', (err) => {
+      debug('network', 'proxy_connect_failed', err)
+      reject(err)
+    })
     req.once('connect', (response, socket, head) => {
       if (response.statusCode !== 200 || head.length || options.signal?.aborted) {
         socket.destroy()
+        debug('network', 'proxy_connect_failed', { code: response.statusCode })
         reject(Error('unavailable'))
       } else resolve(socket)
     })
@@ -243,13 +257,19 @@ export async function post(
 
 function send(transport: typeof http | typeof https, options: https.RequestOptions, body: string) {
   return new Promise<{ status: number; body: string }>((resolve, reject) => {
+    // A transport failure carries only its system code, never the peer or the URL.
+    const failed = (err: Error) => {
+      debug('network', 'transport_failed', err)
+      reject(err)
+    }
     const req = transport.request(options, (res) => {
       const status = res.statusCode ?? 0
       const chunks: Buffer[] = []
       let size = 0
-      res.on('error', reject)
+      res.on('error', failed)
       res.on('aborted', () => reject(new Error('failed')))
       if (status >= 300 && status < 400) {
+        debug('network', 'redirect_refused', { code: status })
         reject(new Error('unavailable'))
         res.destroy()
         return
@@ -265,7 +285,7 @@ function send(transport: typeof http | typeof https, options: https.RequestOptio
       })
       res.on('end', () => resolve({ status, body: Buffer.concat(chunks).toString('utf8') }))
     })
-    req.on('error', reject)
+    req.on('error', failed)
     req.end(body)
   })
 }

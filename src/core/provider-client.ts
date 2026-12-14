@@ -1,4 +1,5 @@
 import { MIN_REDACTED_SECRET_LENGTH } from './config.ts'
+import { debug } from './debug.ts'
 import { post } from './network.ts'
 import { reasoning } from './reasoning.ts'
 import type { Block, Effort, Model, Protocol, Provider } from './types.ts'
@@ -193,9 +194,16 @@ function parse(protocol: Protocol, model: string, status: number, body: string):
     /* Non-JSON HTTP failures still carry a status. */
   }
   const error = failure(status, data, body)
-  if (error) throw new Error(error)
-  if (!matchesModel(model, data.model) || !matchesModel(model, data.modelVersion))
+  // Diagnostics name the protocol, the normalized failure and the status only:
+  // never the body, the model, the key or a provider message.
+  if (error) {
+    debug(`provider.${protocol}`, error, { code: status })
+    throw new Error(error)
+  }
+  if (!matchesModel(model, data.model) || !matchesModel(model, data.modelVersion)) {
+    debug(`provider.${protocol}`, 'model_mismatch')
     throw new Error('unavailable')
+  }
   const usage = record(data.usage)
   let usageReported = false
   function count(value: unknown): number {
@@ -220,7 +228,10 @@ function parse(protocol: Protocol, model: string, status: number, body: string):
       throw new Error('withheld')
     }
     truncated = finish === 'MAX_TOKENS'
-    if (finish && finish !== 'STOP' && !truncated) throw new Error('failed')
+    if (finish && finish !== 'STOP' && !truncated) {
+      debug(`provider.${protocol}`, 'parse_failed')
+      throw new Error('failed')
+    }
     text = list(record(candidate?.content).parts)
       .filter((p) => !p.thought)
       .map((p) => string(p.text))
@@ -248,7 +259,10 @@ function parse(protocol: Protocol, model: string, status: number, body: string):
       .flatMap((p) => list(p.content))
     if (reason === 'content_filter' || parts.some((p) => p.type === 'refusal')) throw new Error('withheld')
     truncated = data.status === 'incomplete' && reason === 'max_output_tokens'
-    if (data.status && data.status !== 'completed' && !truncated) throw new Error('failed')
+    if (data.status && data.status !== 'completed' && !truncated) {
+      debug(`provider.${protocol}`, 'parse_failed')
+      throw new Error('failed')
+    }
     text =
       string(data.output_text) ||
       parts
@@ -280,7 +294,10 @@ function parse(protocol: Protocol, model: string, status: number, body: string):
         usage.prompt_cache_hit_tokens,
     )
   }
-  if (!text.trim()) throw new Error('failed')
+  if (!text.trim()) {
+    debug(`provider.${protocol}`, 'parse_failed')
+    throw new Error('failed')
+  }
   return { text: text.trim(), usage: { input, output, cached }, usageReported, ...(truncated && { truncated: true }) }
 }
 

@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
 import { artifactLoader, MAX_ENCODED } from './artifact-loader.ts'
+import { debug } from './debug.ts'
 import type { Hook, Message, Transcript } from './types.ts'
 
 type Main = { provider: string; model: string; effort?: string }
@@ -76,8 +77,10 @@ function snapshot<T>(home: string, read: (db: DatabaseSync) => T): T | undefined
     } finally {
       db.close()
     }
-  } catch {
-    // Never log SQLite errors, row contents, or paths from the host.
+  } catch (err) {
+    // Only the error class and its SQLite codes are logged: never a message,
+    // row contents or a path from the host.
+    debug('transcript', 'snapshot_failed', err)
     return undefined
   }
 }

@@ -12,6 +12,10 @@ import { install } from '../widget/extension.ts'
 const root = 'dist/marketplace'
 const json = (path: string) => JSON.parse(readFileSync(join(root, path), 'utf8'))
 test('distribution: metadata, discoverable commands/hooks, exact official matcher, host timeouts, UI resource', () => {
+  assert.ok(
+    existsSync(join(root, '.zcode-plugin/plugin.json')),
+    'Run `npm run build` before `npm test` (missing dist/marketplace)',
+  )
   const manifest = json('.zcode-plugin/plugin.json')
   const market = json('marketplace.json')
   assert.equal(market.name, 'dev-zcode-advisor')
@@ -219,6 +223,7 @@ test('composer button collapses to icon-only or clamps label when toolbar space 
 })
 
 test('staging starts from an empty tree, so a file dropped from the package never ships again', async (t) => {
+  assert.ok(existsSync(root), 'Run `npm run build` before `npm test` (missing dist/marketplace)')
   // Left behind by an earlier build of a previous version.
   const stale = join(root, 'dist', 'stale-from-an-earlier-build.mjs')
   writeFileSync(stale, 'stale')
