@@ -139,6 +139,14 @@ test(
   },
 )
 
+const icacls = (target: string) =>
+  execFileSync('C:\\Windows\\System32\\icacls.exe', [target], { encoding: 'utf8', windowsHide: true })
+const aclEntries = (output: string) =>
+  output
+    .split(/\r?\n/)
+    .filter((line) => /:\(/.test(line))
+    .map((line) => line.trim())
+
 test(
   'a relay directory that already exists is made private before the credentials file is created',
   { skip, timeout: 10000 },
@@ -147,8 +155,8 @@ test(
     // its parent instead of the relay's protected current-user-only one.
     const { dir } = await setup(t, undefined, (home) => mkdirSync(join(home, 'relay')))
     assert.equal(readdirSync(dir).length, 1)
-    const acl = execFileSync('C:\\Windows\\System32\\icacls.exe', [dir], { encoding: 'utf8', windowsHide: true })
-    const entries = acl.split(/\r?\n/).filter((line) => /:\(/.test(line)).map((line) => line.trim())
+    const acl = icacls(dir)
+    const entries = aclEntries(acl)
     // The current user with full control and network logons with none: nothing
     // inherited from the parent survives, exactly as for a directory made fresh.
     assert.equal(entries.length, 2)
@@ -162,8 +170,6 @@ test(
   'a plain file in the way of the relay directory is never opened or changed',
   { skip, timeout: 10000 },
   async (t) => {
-    const acl = (file: string) =>
-      execFileSync('C:\\Windows\\System32\\icacls.exe', [file], { encoding: 'utf8', windowsHide: true })
     let blocker = ''
     let before = ''
     // Publishing fails, and the blocker comes out exactly as it went in: the
@@ -172,12 +178,17 @@ test(
       setup(t, undefined, (home) => {
         blocker = join(home, 'relay')
         writeFileSync(blocker, 'not a directory')
-        before = acl(blocker)
+        before = icacls(blocker)
       }),
       /Cannot secure or publish hook relay/,
     )
-    assert.ok(before.includes('(I)'))
+    // A temp directory may carry explicit rather than inherited ACEs (such as
+    // on CI runners), so verify the file starts without the relay's deny-network
+    // ACE rather than assuming `(I)` is present.
+    const initial = aclEntries(before)
+    assert.ok(initial.length > 0, before)
+    assert.ok(initial.every((entry) => !/:\(N\)$/.test(entry)), before)
     assert.equal(readFileSync(blocker, 'utf8'), 'not a directory')
-    assert.equal(acl(blocker), before)
+    assert.equal(icacls(blocker), before)
   },
 )
