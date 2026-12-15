@@ -1203,3 +1203,52 @@ test('timeoutMs accepts up to 600000 and rejects larger values', (t) => {
   assert.throws(() => select(store, 'a', { timeoutMs: 600001 }))
   assert.throws(() => select(store, 'a', { timeoutMs: 0 }))
 })
+
+test('aborting during post-response lock retry cancels the consultation instead of accepting the answer', async (t) => {
+  const { engine, user, store } = setup(t, 'tool')
+  await user()
+  const state = store.state.bind(store)
+  let failures = 0
+  let lockedReads = 0
+  const busy = () => Object.assign(new Error('database is locked'), { errcode: 5 })
+  t.mock.method(store, 'state', (id: string) => {
+    if (failures > 0) {
+      failures--
+      lockedReads++
+      throw busy()
+    }
+    return state(id)
+  })
+  const ac = new AbortController()
+  engine.send = async () => {
+    failures = 6
+    setTimeout(() => {
+      failures = 0
+      ac.abort()
+    }, 10)
+    return { text: 'OK', usage: { input: 1, output: 1, cached: 0 }, usageReported: true }
+  }
+  const started = performance.now()
+  const view = await act(engine, 'a', 'test', {}, ac.signal)
+  const elapsed = performance.now() - started
+  assert.equal(ac.signal.aborted, true)
+  assert.equal(lockedReads, 1)
+  assert.equal(view.message, '已取消')
+  assert.equal(store.history('a')[0]?.outcome, 'cancelled')
+  assert.equal(store.state('a').testing, undefined)
+  // Abort wakes the backoff timer immediately rather than waiting through retries.
+  assert.ok(elapsed < 500, `expected prompt cancellation, took ${elapsed}ms`)
+
+  // Same check for a non-test consultation when the lock clears just after abort.
+  const ac2 = new AbortController()
+  engine.send = async () => {
+    failures = 1
+    setTimeout(() => ac2.abort(), 10)
+    return { text: 'Paid advice after abort.', usage: { input: 2, output: 3, cached: 0 }, usageReported: true }
+  }
+  const result = await consult(engine, 'a', 'tool', { signal: ac2.signal })
+  assert.equal(result.outcome, 'cancelled')
+  assert.equal(result.text.includes('Paid advice'), false)
+  assert.equal(store.history('a')[0]?.outcome, 'cancelled')
+  assert.equal(store.state('a').busy, undefined)
+})

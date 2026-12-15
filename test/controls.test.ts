@@ -599,3 +599,136 @@ test('provider editor supports two-step delete and clearing a saved credential',
   assert.equal(calls.at(-1)?.[0], 'save')
   assert.equal(calls.at(-1)?.[1]?.clearCredential, true)
 })
+
+test('in-flight save, delete and import disable connection tests and never let a stale test overwrite them', async (t) => {
+  const view = sample()
+  let finishImport!: (value: View) => void
+  let failSave!: (reason: Error) => void
+  let finishDelete!: (value: View) => void
+  const { get, button, calls, refresh, root } = fixture(t, false, view, async (action) => {
+    if (action === 'import') {
+      return new Promise<View>((done) => {
+        finishImport = done
+      })
+    }
+    if (action === 'save') {
+      return new Promise<View>((_done, reject) => {
+        failSave = reject
+      })
+    }
+    if (action === 'delete') {
+      return new Promise<View>((done) => {
+        finishDelete = done
+      })
+    }
+    return view
+  })
+  await refresh()
+
+  button('导入 ZCode 供应商').click()
+  await settle()
+  assert.equal(button('测试连通性').disabled, true)
+  button('测试连通性').click()
+  assert.equal(
+    calls.some(([action]) => action === 'test'),
+    false,
+  )
+  const imported = structuredClone(view)
+  imported.providers.push({
+    id: 'imported',
+    name: 'IMPORTED',
+    baseURL: 'https://imported.example/v1',
+    protocol: 'chat',
+    hasKey: true,
+    models: [{ id: 'm1', contextWindow: 8192, supportsImages: false, efforts: [] }],
+  })
+  finishImport({ ...imported, message: '导入完成' })
+  await settle()
+  assert.match(root.textContent!, /导入完成/)
+  assert.match(root.textContent!, /IMPORTED/)
+  assert.equal(button('测试连通性').disabled, false)
+
+  get<HTMLSelectElement>('select[name=editProvider]').closest('details')!.open = true
+  button('编辑').click()
+  button('保存供应商').click()
+  await settle()
+  assert.equal(button('测试连通性').disabled, true)
+  failSave(Error('save failed'))
+  await settle()
+  assert.match(root.textContent!, /操作失败/)
+  assert.equal(button('测试连通性').disabled, false)
+
+  button('取消').click()
+  button('删除供应商').click()
+  button('确认删除').click()
+  await settle()
+  assert.equal(button('测试连通性').disabled, true)
+  finishDelete({ ...view, message: '已删除供应商' })
+  await settle()
+  assert.match(root.textContent!, /已删除供应商/)
+  assert.equal(button('测试连通性').disabled, false)
+})
+
+test('a state poll started during a connection test cannot overwrite its finished snapshot when returning late', async (t) => {
+  const view = sample()
+  const testAsked = Promise.withResolvers<void>()
+  const pollAsked = Promise.withResolvers<void>()
+  let finishTest!: (value: View) => void
+  let failTest!: (reason: Error) => void
+  let finishPoll!: (value: View) => void
+  let failNextTest = false
+  let stateCalls = 0
+  const { button, calls, refresh, root } = fixture(t, true, view, async (action) => {
+    if (action === 'test') {
+      testAsked.resolve()
+      return new Promise<View>((done, reject) => {
+        if (failNextTest) failTest = reject
+        else finishTest = done
+      })
+    }
+    if (action === 'state') {
+      stateCalls++
+      if (stateCalls === 2 || stateCalls === 4) {
+        pollAsked.resolve()
+        return new Promise<View>((done) => {
+          finishPoll = done
+        })
+      }
+    }
+    return view
+  })
+  await refresh()
+
+  button('测试连通性').click()
+  await testAsked.promise
+  const stalePoll = refresh()
+  await pollAsked.promise
+  finishTest({ ...structuredClone(view), busy: false, message: '连接成功' })
+  await settle()
+  assert.match(root.textContent!, /连接成功/)
+  assert.equal(button('测试连通性').disabled, false)
+
+  // The poll taken while the test ran resolves late with busy: true.
+  finishPoll({ ...structuredClone(view), busy: true })
+  await stalePoll
+  await settle()
+  assert.equal(root.textContent!.includes('评审中'), false)
+  assert.equal(button('测试连通性').disabled, false)
+  assert.equal(calls.at(-1)?.[0], 'state')
+
+  // The same guard holds when the test rejects while a busy poll is in flight.
+  failNextTest = true
+  button('测试连通性').click()
+  await settle()
+  const stalePoll2 = refresh()
+  await settle()
+  failTest(Error('network failed'))
+  await settle()
+  assert.match(root.textContent!, /操作失败/)
+  assert.equal(button('测试连通性').disabled, false)
+  finishPoll({ ...structuredClone(view), busy: true })
+  await stalePoll2
+  await settle()
+  assert.equal(root.textContent!.includes('评审中'), false)
+  assert.equal(button('测试连通性').disabled, false)
+})

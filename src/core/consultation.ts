@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
 import { config, current, target, resolveKey, secrets, redact, redactor } from './config.ts'
 import { debug } from './debug.ts'
 import { readMain, readTranscript } from './transcript-reader.ts'
@@ -45,13 +46,14 @@ function locked(err: unknown): boolean {
 }
 const retryDelays = [50, 100, 200, 400, 600, 800]
 // Wait out a momentary lock a bounded number of times before reporting it.
-async function retryLocked<T>(fn: () => T): Promise<T> {
+async function retryLocked<T>(fn: () => T, signal?: AbortSignal): Promise<T> {
   for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted()
     try {
       return fn()
     } catch (err) {
       if (!locked(err) || attempt >= retryDelays.length) throw err
-      await new Promise((resolve) => setTimeout(resolve, retryDelays[attempt]))
+      await delay(retryDelays[attempt], undefined, { signal })
     }
   }
 }
@@ -175,7 +177,8 @@ export async function consult(
     if (response.usageReported !== false && response.usage) audit.usage = response.usage
     signal.throwIfAborted()
     // A paid answer is not dropped for a momentary lock on its own lease.
-    if ((await retryLocked(() => store.state(id)[slot]?.owner)) !== owner) throw Error('steered')
+    if ((await retryLocked(() => store.state(id)[slot]?.owner, signal)) !== owner) throw Error('steered')
+    signal.throwIfAborted()
     const raw = redact(store, response.text)
     const truncated = 'truncated' in response && response.truncated
     if (kind === 'test') {

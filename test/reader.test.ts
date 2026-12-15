@@ -728,11 +728,13 @@ test('credential redaction covers Basic/Digest, quoted multi-word values and par
 test('media data URLs are replaced in one linear pass, even behind a long parameter chain', () => {
   const mib = 'data:x;' + 'a=data:x;'.repeat(1024 * 1024 / 10)
   const nested = 'data:'.repeat(1024 * 1024 / 5)
+  const quotedAdversarial = 'data:x' + ';a=";k=data:x;b=";c=";d="'.repeat(40_000)
   for (const [text, expected] of [
     [mib, mib],
     [mib + 'data:image/png;base64,SGVsbG8=', mib + '[media omitted]'],
     [mib.slice(0, -1) + ';base64,SGVsbG8=', '[media omitted]'],
     ['data:' + nested + 'x;base64,SGVsbG8=', nested + '[media omitted]'],
+    [quotedAdversarial, quotedAdversarial],
   ] as const) {
     const started = performance.now()
     const out = redactMediaDataUrls(text)
@@ -752,6 +754,22 @@ test('media data URLs are replaced in one linear pass, even behind a long parame
     )
     assert.equal(redactMediaDataUrls(text), expected)
   }
+  // RFC 2397 allows omitted media types and quoted MIME parameter values.
+  for (const [text, expected] of [
+    ['data:;base64,SGVsbG8=', '[media omitted]'],
+    ['data:;charset=utf-8;base64,SGVsbG8=', '[media omitted]'],
+    ['data:;charset="utf-8";base64,SGVsbG8=', '[media omitted]'],
+    ['data:image/png;charset="utf-8";base64,SGVsbG8=', '[media omitted]'],
+    ['{"url":"data:image/png;charset=\\"utf-8\\";base64,SGVsbG8="}', '{"url":"[media omitted]"}'],
+    ['data:x;a="data:image/png;charset="utf-8";base64,SGVsbG8=', 'data:x;a="[media omitted]'],
+    ['["data:text/plain;foo=",";base64,SGVsbG8="]', '["data:text/plain;foo=",";base64,SGVsbG8="]'],
+  ] as const) {
+    assert.equal(redactMediaDataUrls(text), expected, text)
+  }
+  assert.deepEqual(
+    JSON.parse(redactMediaDataUrls('{"url":"data:image/png;charset=\\"utf-8\\";base64,SGVsbG8=","keep":1}')),
+    { url: '[media omitted]', keep: 1 },
+  )
 })
 
 test('credential redaction covers JSON-escaped quotes, URL user info and listed schemes', () => {
@@ -850,17 +868,77 @@ test('credential redaction covers JSON-escaped quotes, URL user info and listed 
   ] as const) {
     assert.deepEqual(JSON.parse(redactCredentials(text)), parsed)
   }
-  // A parameterized scheme takes the rest of its line wherever the header sits,
-  // as Digest always has. Inside a JSON string that costs the rest of the line.
-  for (const text of [
-    `${auth}: AWS4-HMAC-SHA256 Credential=${basicToken}/1, Signature=${basicToken}`,
-    `{"h":"${auth}: AWS4-HMAC-SHA256 Credential=${basicToken}/1, Signature=${basicToken}","x":1}`,
-    `{"h":"${auth}: OAuth oauth_token=${escaped('x1')}, oauth_signature=${escaped(basicToken)}","x":1}`,
-    `{${escaped('h')}:${escaped(`${auth}: Basic ${basicToken}`)},${escaped('tail')}:1}`,
-  ]) {
+  // Parameterized schemes and non-string credential values inside JSON preserve
+  // valid JSON syntax and keep sibling fields intact.
+  assert.equal(
+    redactCredentials(`${auth}: AWS4-HMAC-SHA256 Credential=${basicToken}/1, Signature=${basicToken}`),
+    `${auth}: AWS4-HMAC-SHA256 [REDACTED]`,
+  )
+  assert.equal(
+    redactCredentials(`curl -H '${auth}: OAuth oauth_token="x1", oauth_signature="${basicToken}"' https://api.example.com`),
+    `curl -H '${auth}: OAuth [REDACTED]' https://api.example.com`,
+  )
+  for (const [text, parsed] of [
+    [
+      `{"h":"${auth}: AWS4-HMAC-SHA256 Credential=${basicToken}/1, Signature=${basicToken}","x":1}`,
+      { h: `${auth}: AWS4-HMAC-SHA256 [REDACTED]`, x: 1 },
+    ],
+    [
+      `{"h":"${auth}: OAuth oauth_token=${escaped('x1')}, oauth_signature=${escaped(basicToken)}","tail":"KEEP"}`,
+      { h: `${auth}: OAuth [REDACTED]`, tail: 'KEEP' },
+    ],
+    [
+      `{"log":"sent ${auth}: OAuth oauth_token=${escaped('x1')}, oauth_signature=${escaped(basicToken)}","tail":"KEEP"}`,
+      { log: `sent ${auth}: OAuth [REDACTED]`, tail: 'KEEP' },
+    ],
+    [
+      `{"h":"${auth}: Bearer ","tail":"KEEP"}`,
+      { h: `${auth}: Bearer `, tail: 'KEEP' },
+    ],
+    [
+      `{"h":"${auth}: OAuth ","tail":"KEEP"}`,
+      { h: `${auth}: OAuth `, tail: 'KEEP' },
+    ],
+    [
+      `{"${passKey}":null,"tail":"KEEP"}`,
+      { [passKey]: '[REDACTED]', tail: 'KEEP' },
+    ],
+    [
+      `{"${passKey}":false,"${lowerKey}":12345,"tail":"KEEP"}`,
+      { [passKey]: '[REDACTED]', [lowerKey]: '[REDACTED]', tail: 'KEEP' },
+    ],
+    [
+      `{"${passKey}":{"x":"${basicToken}"},"tail":"KEEP"}`,
+      { [passKey]: '[REDACTED]', tail: 'KEEP' },
+    ],
+    [
+      `{"${passKey}":["${basicToken}",{"nested":"}"}],"tail":"KEEP"}`,
+      { [passKey]: '[REDACTED]', tail: 'KEEP' },
+    ],
+    [
+      `{\n  "${passKey}": {\n    "x": "${basicToken}"\n  },\n  "tail": "KEEP"\n}`,
+      { [passKey]: '[REDACTED]', tail: 'KEEP' },
+    ],
+  ] as const) {
     const out = redactCredentials(text)
     assert.equal(out.includes(basicToken), false, text)
-    assert.ok(out.includes('[REDACTED]'), text)
+    assert.deepEqual(JSON.parse(out), parsed, out)
+  }
+  // Double-encoded JSON payloads preserve both outer and inner JSON syntax.
+  for (const inner of [
+    { h: `${auth}: Basic ${basicToken}`, tail: 1 },
+    { h: `${auth}: OAuth oauth_token="x1", oauth_signature="${basicToken}"`, tail: 1 },
+    { h: `${auth}: AWS4-HMAC-SHA256 Credential=${basicToken}/1, Signature=${basicToken}`, tail: 1 },
+    { [passKey]: null, tail: 1 },
+    { [passKey]: { x: basicToken }, tail: 1 },
+  ]) {
+    const outer = JSON.stringify({ payload: JSON.stringify(inner), keep: true })
+    const out = redactCredentials(outer)
+    assert.equal(out.includes(basicToken), false, outer)
+    const parsedOuter = JSON.parse(out) as { payload: string; keep: boolean }
+    assert.equal(parsedOuter.keep, true)
+    const parsedInner = JSON.parse(parsedOuter.payload) as Record<string, unknown>
+    assert.equal(parsedInner.tail, 1)
   }
   for (const text of [
     escaped(passKey) + ':' + escaped(multi),

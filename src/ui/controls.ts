@@ -172,7 +172,7 @@ export function mount(
           ? `轨迹来源：${source(v.source)}`
           : '',
     )
-    test.disabled = !model || !provider?.hasKey || v.busy || pending > 0 || testing > 0
+    test.disabled = !model || !provider?.hasKey || v.busy || edits > 0 || testing > 0
     if (pending) return
     for (const radio of radios) {
       radio.checked = radio.value === s.mode
@@ -258,7 +258,9 @@ export function mount(
   // not delayed behind it. An edit made meanwhile is authoritative whether or not
   // it succeeded: its outcome, an error included, is not overwritten by the test.
   let testing = 0
+  let edits = 0
   let version = 0
+  let snapshot = 0
   const edit = (action: Action) => ['select', 'save', 'delete', 'import'].includes(action)
   function accept(action: Action, result: View) {
     view = result
@@ -280,8 +282,9 @@ export function mount(
       return (async () => {
         try {
           const result = await call(action, args)
+          snapshot++
           if (!disposed) {
-            if (version === started) accept('test', result)
+            if (version === started && edits === 0) accept('test', result)
             else {
               history.update(result, 'test')
               text(status, result.message ?? '')
@@ -290,9 +293,10 @@ export function mount(
           }
           return result
         } catch {
+          snapshot++
           // A failure reported after an edit belongs to a test that edit ended.
           if (!disposed) {
-            if (version === started) reject('test')
+            if (version === started && edits === 0) reject('test')
             else void refresh()
           }
         } finally {
@@ -301,21 +305,43 @@ export function mount(
         }
       })()
     }
-    if (edit(action)) version++
+    const mutating = edit(action)
+    if (mutating) {
+      version++
+      edits++
+      test.disabled = true
+    }
     const work = queue.then(async () => {
-      if (disposed) return
+      if (disposed) {
+        if (action === 'select') pending--
+        if (mutating) edits--
+        return
+      }
       if (action === 'state') scheduled = undefined
       if (action === 'import') importButton.disabled = true
       if (action === 'import') text(status, '正在导入…')
+      const seen = snapshot
       try {
         const result = await call(action, args)
         if (disposed) return
+        if (!mutating && seen !== snapshot) {
+          if (action === 'history') history.update(result, action)
+          void refresh()
+          return result
+        }
         accept(action, result)
         return result
       } catch {
-        if (!disposed) reject(action)
+        if (!disposed) {
+          if (action === 'state' && seen !== snapshot) void refresh()
+          else reject(action)
+        }
       } finally {
         if (action === 'select') pending--
+        if (mutating) {
+          edits--
+          version++
+        }
         if (action === 'import') importButton.disabled = false
         if (!disposed && view) render(view)
       }
@@ -325,7 +351,6 @@ export function mount(
   }
   function change(patch: Record<string, unknown>) {
     pending++
-    test.disabled = true
     void run('select', patch)
   }
   // Coalesce queued refreshes but retain one trailing read for SSE changes
