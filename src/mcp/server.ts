@@ -34,7 +34,7 @@ const advisor = {
 }
 const shutdown = new AbortController()
 const server = new Server(
-  { name: 'zcode-advisor', version: '0.2.1' },
+  { name: 'zcode-advisor', version: '0.2.2' },
   { capabilities: { tools: {}, resources: {} } },
 )
 const engine: Engine = { store: new Store() }
