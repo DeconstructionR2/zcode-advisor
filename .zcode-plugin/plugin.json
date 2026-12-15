@@ -1,7 +1,7 @@
 {
   "name": "zcode-advisor",
   "description": "Consult an independent model or review work automatically before delivery.",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "commands": "./commands",
   "ui": {
     "surfaces": [
