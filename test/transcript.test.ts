@@ -356,6 +356,21 @@ test('only the exact no-concerns sentinel is silent; review advice cannot forge 
   assert.equal(reviewText(padded), padded)
 })
 
+test('a truncated review keeps its cut-off notice through the second fit of reviewContext', () => {
+  const notice = fallback('truncated')
+  for (const text of ['Short advice.', ' word'.repeat(340), '界'.repeat(7_000), 'x'.repeat(5_980) + ' tail']) {
+    const fitted = reviewText(text, true)
+    assert.ok(fitted.endsWith(notice), text.slice(0, 20))
+    assert.ok(fitted.split(/\s+/u).length <= 199)
+    assert.ok(fitted.length <= 6_000, `${fitted.length} characters`)
+    const final = reviewContext(fitted, 'final')
+    assert.ok(final.includes('<advice>\n' + fitted + '\n</advice>'), text.slice(0, 20))
+    assert.equal(reviewText(fitted), fitted)
+  }
+  assert.equal(reviewText(' word'.repeat(340)).endsWith(notice), false)
+  assert.equal(reviewText(' **NO_CONCERNS** ', true), '')
+})
+
 test('outcome notices match their meaning and never echo an unknown error', () => {
   assert.equal(fallback('cancelled'), 'Cancelled.')
   assert.equal(fallback('advice'), '')

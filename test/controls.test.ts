@@ -307,6 +307,137 @@ test('an event burst during an in-flight poll keeps one trailing read and ordere
   assert.equal(get('[name=mode][value=tool]').checked, true)
 })
 
+test('a pending connection test does not hold back polls and edits, nor overwrite them when it returns late', async (t) => {
+  const view = sample()
+  const asked = Promise.withResolvers<void>()
+  let finishTest!: (value: View) => void
+  const { get, button, calls, refresh, root } = fixture(t, true, view, async (action, args) => {
+    if (action === 'test') {
+      asked.resolve()
+      // A slow endpoint holds the request for the whole timeout.
+      return new Promise<View>((done) => {
+        finishTest = done
+      })
+    }
+    if (action === 'select') Object.assign(view.selection, args)
+    return view
+  })
+  await refresh()
+  button('测试连通性').click()
+  await asked.promise
+  assert.equal(button('测试连通性').disabled, true)
+  const poll = refresh()
+  get('[name=mode][value=tool]').click()
+  await settle()
+  // Both ran while the test is still pending.
+  assert.deepEqual(
+    calls.map(([action]) => action),
+    ['state', 'test', 'state', 'select'],
+  )
+  assert.equal(get<HTMLInputElement>('[name=mode][value=tool]').checked, true)
+  assert.equal(button('测试连通性').disabled, true)
+  // The late reply is a snapshot from before that edit.
+  const stale = structuredClone(view)
+  stale.selection.mode = 'hybrid'
+  finishTest({ ...stale, message: '连接成功' })
+  await poll
+  await settle()
+  assert.match(root.textContent!, /连接成功/)
+  assert.equal(get<HTMLInputElement>('[name=mode][value=tool]').checked, true)
+  // It is not trusted as the view: a fresh read follows it and the button is usable again.
+  assert.deepEqual(
+    calls.map(([action]) => action),
+    ['state', 'test', 'state', 'select', 'state'],
+  )
+  assert.equal(button('测试连通性').disabled, false)
+})
+
+test('a failed edit made during a pending connection test keeps its error when the test then succeeds', async (t) => {
+  const view = sample()
+  const asked = Promise.withResolvers<void>()
+  let finishTest!: (value: View) => void
+  const { get, button, refresh, root } = fixture(t, true, view, async (action) => {
+    if (action === 'test') {
+      asked.resolve()
+      return new Promise<View>((done) => {
+        finishTest = done
+      })
+    }
+    if (action === 'select') throw Error('rejected by the server')
+    return view
+  })
+  await refresh()
+  button('测试连通性').click()
+  await asked.promise
+  get('[name=mode][value=tool]').click()
+  await settle()
+  assert.match(root.textContent!, /操作失败/)
+  // The test replies later: its result is shown, the edit's failure is not erased.
+  finishTest({ ...structuredClone(view), message: '连接成功' })
+  await settle()
+  assert.match(root.textContent!, /操作失败/)
+  assert.match(root.textContent!, /连接成功/)
+  assert.equal(button('测试连通性').disabled, false)
+})
+
+test('a late failed connection test after an edit shows no stray error and refreshes instead', async (t) => {
+  const view = sample()
+  const asked = Promise.withResolvers<void>()
+  let failTest!: (reason: Error) => void
+  const { get, button, calls, refresh, root } = fixture(t, true, view, async (action, args) => {
+    if (action === 'test') {
+      asked.resolve()
+      return new Promise<View>((_done, reject) => {
+        failTest = reject
+      })
+    }
+    if (action === 'select') Object.assign(view.selection, args)
+    return view
+  })
+  await refresh()
+  button('测试连通性').click()
+  await asked.promise
+  get('[name=mode][value=tool]').click()
+  await settle()
+  const before = calls.length
+  // The edit ended that test on the server; its late failure is not the user's to see.
+  failTest(Error('transport failed'))
+  await settle()
+  assert.equal(root.textContent!.includes('操作失败'), false)
+  assert.equal(get<HTMLInputElement>('[name=mode][value=tool]').checked, true)
+  assert.equal(calls.slice(before).some(([action]) => action === 'state'), true)
+  assert.equal(button('测试连通性').disabled, false)
+})
+
+test('a connection test reports its own result and failure and never leaves the button locked', async (t) => {
+  const view = sample()
+  let fail = false
+  const { button, calls, refresh, root } = fixture(t, true, view, async (action) => {
+    if (action === 'test') {
+      if (fail) throw Error('private error')
+      return { ...structuredClone(view), busy: true, message: '连接成功' }
+    }
+    return view
+  })
+  await refresh()
+  button('测试连通性').click()
+  await settle()
+  assert.match(root.textContent!, /连接成功/)
+  assert.equal(calls.at(-1)?.[0], 'test')
+  // The reply is a server snapshot too: the review it reports is shown at once.
+  assert.match(root.textContent!, /评审中/)
+  assert.equal(button('测试连通性').disabled, true)
+  view.busy = false
+  await refresh()
+  assert.equal(button('测试连通性').disabled, false)
+  fail = true
+  button('测试连通性').click()
+  await settle()
+  assert.match(root.textContent!, /操作失败/)
+  assert.equal(root.textContent!.includes('private error'), false)
+  assert.equal(button('测试连通性').disabled, false)
+})
+
 test('failed state can be retried; a late response cannot repopulate a disposed mount', async (t) => {
   let resolve!: (view: View) => void
   let first = true

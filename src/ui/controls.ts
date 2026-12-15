@@ -172,7 +172,7 @@ export function mount(
           ? `轨迹来源：${source(v.source)}`
           : '',
     )
-    test.disabled = !model || !provider?.hasKey || v.busy || pending > 0
+    test.disabled = !model || !provider?.hasKey || v.busy || pending > 0 || testing > 0
     if (pending) return
     for (const radio of radios) {
       radio.checked = radio.value === s.mode
@@ -253,31 +253,67 @@ export function mount(
 
   // Serialize calls so a poll started before an edit cannot win a race against the edit.
   let queue = Promise.resolve()
+  // A connection test holds its request for the whole timeout. It runs beside the
+  // queue: polls stay live and an edit, which revokes the test on the server, is
+  // not delayed behind it. An edit made meanwhile is authoritative whether or not
+  // it succeeded: its outcome, an error included, is not overwritten by the test.
+  let testing = 0
+  let version = 0
+  const edit = (action: Action) => ['select', 'save', 'delete', 'import'].includes(action)
+  function accept(action: Action, result: View) {
+    view = result
+    history.update(result, action)
+    if (result.message || !['state', 'history', 'original'].includes(action)) text(status, result.message ?? '')
+    if (action !== 'state' || error.dataset.action === 'state') text(error, '')
+  }
+  function reject(action: Action) {
+    error.dataset.action = action
+    text(error, action === 'state' ? '未能获取顾问状态，请刷新重试。' : '操作失败，请检查配置和插件连接后重试。')
+    if (action !== 'state') text(status, '')
+  }
   function run(action: Action, args?: Record<string, unknown>): Promise<View | undefined> {
+    if (action === 'test') {
+      const started = version
+      testing++
+      test.disabled = true
+      text(status, '正在测试连接…')
+      return (async () => {
+        try {
+          const result = await call(action, args)
+          if (!disposed) {
+            if (version === started) accept('test', result)
+            else {
+              history.update(result, 'test')
+              text(status, result.message ?? '')
+              void refresh()
+            }
+          }
+          return result
+        } catch {
+          // A failure reported after an edit belongs to a test that edit ended.
+          if (!disposed) {
+            if (version === started) reject('test')
+            else void refresh()
+          }
+        } finally {
+          testing--
+          if (!disposed && view) render(view)
+        }
+      })()
+    }
+    if (edit(action)) version++
     const work = queue.then(async () => {
       if (disposed) return
       if (action === 'state') scheduled = undefined
       if (action === 'import') importButton.disabled = true
-      if (action === 'test') test.disabled = true
-      if (action === 'test' || action === 'import')
-        text(status, action === 'test' ? '正在测试连接…' : '正在导入…')
+      if (action === 'import') text(status, '正在导入…')
       try {
         const result = await call(action, args)
         if (disposed) return
-        view = result
-        history.update(result, action)
-        if (result.message || !['state', 'history', 'original'].includes(action)) text(status, result.message ?? '')
-        if (action !== 'state' || error.dataset.action === 'state') text(error, '')
+        accept(action, result)
         return result
       } catch {
-        if (!disposed) {
-          error.dataset.action = action
-          text(
-            error,
-            action === 'state' ? '未能获取顾问状态，请刷新重试。' : '操作失败，请检查配置和插件连接后重试。',
-          )
-          if (action !== 'state') text(status, '')
-        }
+        if (!disposed) reject(action)
       } finally {
         if (action === 'select') pending--
         if (action === 'import') importButton.disabled = false

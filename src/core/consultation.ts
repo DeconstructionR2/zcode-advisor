@@ -43,6 +43,18 @@ function locked(err: unknown): boolean {
   const errcode = typeof err === 'object' && err !== null && 'errcode' in err ? err.errcode : undefined
   return errcode === 5 || errcode === 6 || (err instanceof Error && /busy|locked/i.test(err.message))
 }
+const retryDelays = [50, 100, 200, 400, 600, 800]
+// Wait out a momentary lock a bounded number of times before reporting it.
+async function retryLocked<T>(fn: () => T): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return fn()
+    } catch (err) {
+      if (!locked(err) || attempt >= retryDelays.length) throw err
+      await new Promise((resolve) => setTimeout(resolve, retryDelays[attempt]))
+    }
+  }
+}
 export type Eligibility = 'ready' | 'off' | 'missing_model' | 'missing_key' | 'same_model' | 'unsupported_effort'
 export function eligibilityOf(
   store: Store,
@@ -162,14 +174,15 @@ export async function consult(
     const response = await send(provider, model, s.effort, key, prompt, signal)
     if (response.usageReported !== false && response.usage) audit.usage = response.usage
     signal.throwIfAborted()
-    if (store.state(id)[slot]?.owner !== owner) throw Error('steered')
+    // A paid answer is not dropped for a momentary lock on its own lease.
+    if ((await retryLocked(() => store.state(id)[slot]?.owner)) !== owner) throw Error('steered')
     const raw = redact(store, response.text)
     const truncated = 'truncated' in response && response.truncated
     if (kind === 'test') {
       audit.text = 'OK'
       audit.outcome = 'connected'
     } else {
-      const text = kind === 'tool' ? adviseText(raw, truncated) : reviewText(raw)
+      const text = kind === 'tool' ? adviseText(raw, truncated) : reviewText(raw, truncated)
       if (text && foreignProse(raw)) {
         audit.original = raw
         audit.outcome = 'non_english'
@@ -223,18 +236,11 @@ export async function consult(
         }
         store.appendAudit(id, audit)
       })
-    const retryDelays = [50, 100, 200, 400, 600, 800]
-    for (let attempt = 0; ; attempt++) {
-      try {
-        finalize()
-        break
-      } catch (err) {
-        if (!locked(err) || attempt >= retryDelays.length) {
-          debug('consultation', 'finalize_failed', err)
-          throw err
-        }
-        await new Promise((resolve) => setTimeout(resolve, retryDelays[attempt]))
-      }
+    try {
+      await retryLocked(finalize)
+    } catch (err) {
+      debug('consultation', 'finalize_failed', err)
+      throw err
     }
     notify?.(id, 'consultation_finished')
   }

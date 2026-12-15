@@ -463,7 +463,10 @@ export function importProviders(store: Store): string {
         throw Error('overlapping storage')
     }
     let { candidates, skipped } = collect(root)
-    const secretsWrite = store.prepareWrite('secrets.json')
+    // Without a credential to store, no private writer and no ACL work is needed.
+    const secretsWrite = candidates.some((entry) => Boolean(entry.credential))
+      ? store.prepareWrite('secrets.json')
+      : undefined
     try {
       return store.atomic(() => {
         const c = config(store),
@@ -554,7 +557,7 @@ export function importProviders(store: Store): string {
         return `新增 ${added} 个供应商、${models} 个模型${extra}；跳过 ${skipped} 项；${missing} 个供应商缺少凭据${missing ? '，请手动填写或配置环境变量' : ''}。`
       })
     } finally {
-      secretsWrite.discard()
+      secretsWrite?.discard()
     }
   } catch (err) {
     // JSON, filesystem and schema errors may include private data.

@@ -161,7 +161,9 @@ export function saveProvider(store: Store, input: Provider, credential?: string,
 }
 export function deleteProvider(store: Store, providerId: string, activeSession?: string) {
   const id = name.parse(providerId)
-  const secretsWrite = store.prepareWrite('secrets.json')
+  // Only a stored credential needs the private writer. Should one appear before
+  // the transaction runs, the plain write below secures the file itself.
+  const secretsWrite = Object.hasOwn(secrets(store), id) ? store.prepareWrite('secrets.json') : undefined
   try {
     store.atomic(() => {
       const c = config(store)
@@ -201,7 +203,7 @@ export function deleteProvider(store: Store, providerId: string, activeSession?:
       store.write('config.json', c)
     })
   } finally {
-    secretsWrite.discard()
+    secretsWrite?.discard()
   }
 }
 // Local gateways take placeholder keys such as "local" or "test". Shorter than

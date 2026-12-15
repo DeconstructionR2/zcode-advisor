@@ -725,6 +725,210 @@ test('credential redaction covers Basic/Digest, quoted multi-word values and par
   assert.equal(redactCredentials(`the ${lowerPass} field`), `the ${lowerPass} field`)
 })
 
+test('media data URLs are replaced in one linear pass, even behind a long parameter chain', () => {
+  const mib = 'data:x;' + 'a=data:x;'.repeat(1024 * 1024 / 10)
+  const nested = 'data:'.repeat(1024 * 1024 / 5)
+  for (const [text, expected] of [
+    [mib, mib],
+    [mib + 'data:image/png;base64,SGVsbG8=', mib + '[media omitted]'],
+    [mib.slice(0, -1) + ';base64,SGVsbG8=', '[media omitted]'],
+    ['data:' + nested + 'x;base64,SGVsbG8=', nested + '[media omitted]'],
+  ] as const) {
+    const started = performance.now()
+    const out = redactMediaDataUrls(text)
+    assert.ok(performance.now() - started < 500, `${text.length} characters took too long`)
+    assert.equal(out, expected)
+  }
+  for (const text of [
+    'x data:image/png;base64,iVBORw0KGgo= y',
+    'x data:text/plain;charset=utf-8;base64,SGVs bG8= y',
+    '![x](data:image/svg+xml;version=1.1;charset=utf-8;base64,PHN2Zz4=)',
+    'DATA:IMAGE/PNG;BASE64,SGVsbG8=',
+    'data:x;foo=a:b;base64,QUJD',
+  ]) {
+    const expected = text.replace(
+      /data:[\w.+/-]+(?:;[\w.+-]+=[^;\s,"'<>)]+)*;base64,[^\s"'<>)]*/gi,
+      '[media omitted]',
+    )
+    assert.equal(redactMediaDataUrls(text), expected)
+  }
+})
+
+test('credential redaction covers JSON-escaped quotes, URL user info and listed schemes', () => {
+  const slash = String.fromCharCode(92)
+  // A value as it appears inside a JSON string or source code.
+  const escaped = (value: string) => slash + '"' + value + slash + '"'
+  const escapedSingle = (value: string) => slash + "'" + value + slash + "'"
+  const redacted = '[REDACTED]'
+  const passKey = 'pass' + 'word'
+  const lowerKey = 'api' + '_key'
+  const auth = 'Author' + 'ization'
+  const proxyAuth = 'Proxy-' + 'Author' + 'ization'
+  const basicToken = ['dXNl', 'cjpw', 'YXNz'].join('')
+  const token = ['Zq7-', 'PLACE', '-HOLDER-x9'].join('')
+  const multi = 'hunter two words'
+  const secret = ['sk-', '12345'].join('')
+  for (const [text, expected] of [
+    [`{${escaped(passKey)}:${escaped(multi)}}`, `{${escaped(passKey)}:${escaped(redacted)}}`],
+    [`{${escaped(auth)}:${escaped('Basic ' + basicToken)}}`, `{${escaped(auth)}:${escaped(redacted)}}`],
+    [`{${escaped(lowerKey)}:${escaped(secret)}}`, `{${escaped(lowerKey)}:${escaped(redacted)}}`],
+    [`{${escapedSingle(passKey)}:${escapedSingle('two words')}}`, `{${escapedSingle(passKey)}:${escapedSingle(redacted)}}`],
+    // The next escaped quote closes the value: later pairs stay intact.
+    [
+      `{${escaped(passKey)}:${escaped(multi)},${escaped(lowerKey)}:${escaped(secret)}}`,
+      `{${escaped(passKey)}:${escaped(redacted)},${escaped(lowerKey)}:${escaped(redacted)}}`,
+    ],
+    [
+      `{"log":"request ${escaped(passKey)}: ${escaped(multi)} accepted"},"n":1}`,
+      `{"log":"request ${escaped(passKey)}: ${escaped(redacted)} accepted"},"n":1}`,
+    ],
+    [`clone https://${'u' + 'ser'}:${'p' + 'ass'}@example.com/v1 now`, 'clone https://[REDACTED]@example.com/v1 now'],
+    ['http://user:pass@host:8080/x', 'http://[REDACTED]@host:8080/x'],
+    ['wss://user:pass@socket.example.org/s', 'wss://[REDACTED]@socket.example.org/s'],
+    ['socks5://user:pass@127.0.0.1:1080', 'socks5://[REDACTED]@127.0.0.1:1080'],
+    [`{${escaped('url')}:${escaped('https://user:pass@example.com/v1')}}`, `{${escaped('url')}:${escaped('https://[REDACTED]@example.com/v1')}}`],
+    [`https://user:p${'@'}ss@example.com/v1`, 'https://[REDACTED]@example.com/v1'],
+    // A listed scheme names the credential after it: one token, or for a
+    // parameterized scheme the rest of the line.
+    [`${auth}: ApiKey ${basicToken}`, `${auth}: ApiKey ${redacted}`],
+    [`${auth}: ApiKey secret`, `${auth}: ApiKey ${redacted}`],
+    [`${proxyAuth}: Negotiate a87421000492aa874209af8bc028`, `${proxyAuth}: Negotiate ${redacted}`],
+    [`${auth}: SharedKey account:${basicToken}==`, `${auth}: SharedKey ${redacted}`],
+    [`${auth}: AWS4-HMAC-SHA256 Credential=${basicToken}/1, Signature=${basicToken}`, `${auth}: AWS4-HMAC-SHA256 ${redacted}`],
+    [`${auth}: OAuth oauth_token="x1", oauth_signature="${basicToken}"`, `${auth}: OAuth ${redacted}`],
+    // Any other first word is the credential itself. Only that word goes: the
+    // words after it, the line's quotes and the next line stay exactly as they were.
+    [`${auth}: ${token} # set by ci`, `${auth}: ${redacted} # set by ci`],
+    [`My ${auth}: ${token} is rejected, why?`, `My ${auth}: ${redacted} is rejected, why?`],
+    [`${proxyAuth}: ${token} (expires soon)`, `${proxyAuth}: ${redacted} (expires soon)`],
+    [`${auth}: ${basicToken} # set by ci`, `${auth}: ${redacted} # set by ci`],
+    [`${auth}: ghp_abc with 401`, `${auth}: ${redacted} with 401`],
+    [`${auth}: ${token}  \r\nX-Next: v`, `${auth}: ${redacted}  \r\nX-Next: v`],
+    [`${auth}=${token} # prod`, `${auth}=${redacted} # prod`],
+    // Two backslashes are part of a bare value, not an escape pair.
+    [`${auth}: Bearer abc${slash}${slash}${token}`, `${auth}: Bearer ${redacted}`],
+    [`${auth}: ${slash}${slash}t${token}`, `${auth}: ${redacted}`],
+    [`${lowerKey}=abc${slash}${slash}def`, `${lowerKey}=${redacted}`],
+    // A folded header value is still reached.
+    [`${auth}: Bearer\n ${basicToken}\r\nX-Next: v`, `${auth}: Bearer\n ${redacted}\r\nX-Next: v`],
+    [`${auth}: Basic\r\n\t${token}\r\nX-Next: v`, `${auth}: Basic\r\n\t${redacted}\r\nX-Next: v`],
+    // Inside a JSON string the rest of the line is the line's own structure.
+    [`{"a":1,"log":"${auth}: Bearer ${token}","b":{"c":[1,2]}}`, `{"a":1,"log":"${auth}: Bearer ${redacted}","b":{"c":[1,2]}}`],
+    [`["${auth}: Bearer ${token}"]`, `["${auth}: Bearer ${redacted}"]`],
+    [`{"msg":"${auth}: ApiKey ${basicToken}","next":"kept"}`, `{"msg":"${auth}: ApiKey ${redacted}","next":"kept"}`],
+    [`{"msg":"${auth}: ${token} with 401","n":1}`, `{"msg":"${auth}: ${redacted} with 401","n":1}`],
+    [`{"a":1,"log":"${auth}: ${token} ","b":{"c":[1,2]}}`, `{"a":1,"log":"${auth}: ${redacted} ","b":{"c":[1,2]}}`],
+    [`["${auth}: ${token}  "]`, `["${auth}: ${redacted}  "]`],
+    [`{"msg":"${auth}: ${basicToken} ","n":1}`, `{"msg":"${auth}: ${redacted} ","n":1}`],
+    [`curl -H '${auth}: ${token} ' https://api.example.com/v1`, `curl -H '${auth}: ${redacted} ' https://api.example.com/v1`],
+    // An escaped quote inside another value's text is not the start of a value:
+    // the outer value closes where it did, and the JSON around it stays valid.
+    [
+      `{"tool":"Bash","output":"${passKey}='${token} # dev, bob@corp.example, ${proxyAuth}: ${escaped(token)}'","status":0}`,
+      `{"tool":"Bash","output":"${passKey}='${redacted}'","status":0}`,
+    ],
+    // Ordinary addresses and words are not credentials.
+    ['reply to alice@example.com about it', 'reply to alice@example.com about it'],
+    ['ssh git@github.com works, bob@corp too', 'ssh git@github.com works, bob@corp too'],
+    ['site https://example.com/a?to=bob@example.io mail bob@example.io', 'site https://example.com/a?to=bob@example.io mail bob@example.io'],
+    ['visit https://example.com,or mail bob@example.io', 'visit https://example.com,or mail bob@example.io'],
+    ['http://[::1]:8080/x and http://host:8080/p', 'http://[::1]:8080/x and http://host:8080/p'],
+    ['the password field and passwords table', 'the password field and passwords table'],
+    ['{"a":1,"password":"x y","b":[1,2]}', '{"a":1,"password":"[REDACTED]","b":[1,2]}'],
+    [`${auth}: none\r\nX-Next: v`, `${auth}: [REDACTED]\r\nX-Next: v`],
+    ['{"url":"data:image/png;base64,iVBORw0KGgo="}', '{"url":"data:image/png;base64,iVBORw0KGgo="}'],
+  ] as const) {
+    assert.equal(redactCredentials(text), expected, text)
+  }
+  // JSON that carried a single-token scheme or a bare value still parses, with
+  // every other field in place.
+  for (const [text, parsed] of [
+    [`{"msg":"${auth}: ApiKey ${basicToken}","next":"kept"}`, { msg: `${auth}: ApiKey [REDACTED]`, next: 'kept' }],
+    [`{"a":1,"log":"${auth}: Bearer ${token}","b":{"c":[1,2]}}`, { a: 1, log: `${auth}: Bearer [REDACTED]`, b: { c: [1, 2] } }],
+    [`{"a":1,"log":"${auth}: ${token} ","b":{"c":[1,2]}}`, { a: 1, log: `${auth}: [REDACTED] `, b: { c: [1, 2] } }],
+    [`{"clone":"https://user:pass@example.com","x":1}`, { clone: 'https://[REDACTED]@example.com', x: 1 }],
+  ] as const) {
+    assert.deepEqual(JSON.parse(redactCredentials(text)), parsed)
+  }
+  // A parameterized scheme takes the rest of its line wherever the header sits,
+  // as Digest always has. Inside a JSON string that costs the rest of the line.
+  for (const text of [
+    `${auth}: AWS4-HMAC-SHA256 Credential=${basicToken}/1, Signature=${basicToken}`,
+    `{"h":"${auth}: AWS4-HMAC-SHA256 Credential=${basicToken}/1, Signature=${basicToken}","x":1}`,
+    `{"h":"${auth}: OAuth oauth_token=${escaped('x1')}, oauth_signature=${escaped(basicToken)}","x":1}`,
+    `{${escaped('h')}:${escaped(`${auth}: Basic ${basicToken}`)},${escaped('tail')}:1}`,
+  ]) {
+    const out = redactCredentials(text)
+    assert.equal(out.includes(basicToken), false, text)
+    assert.ok(out.includes('[REDACTED]'), text)
+  }
+  for (const text of [
+    escaped(passKey) + ':' + escaped(multi),
+    `${passKey}="${multi}`,
+    `${passKey}="${'x'.repeat(50_000)}`,
+    escaped(passKey) + ':' + escaped('x'.repeat(500_000)),
+  ]) {
+    const started = performance.now()
+    const out = redactCredentials(text)
+    assert.ok(performance.now() - started < 500)
+    assert.equal(out.includes(multi) || out.includes('x'.repeat(100)), false)
+  }
+})
+
+test('escaped and URL credentials in tool input and output never reach the transcript', (t) => {
+  const f = paths(t)
+  const slash = String.fromCharCode(92)
+  // A quote as JSON.stringify writes it inside a string value.
+  const escaped = (value: string) => slash + '"' + value + slash + '"'
+  const passKey = 'pass' + 'word'
+  const lowerKey = 'api' + '_key'
+  const multi = 'hunter two words'
+  const secret = ['sk-', '12345'].join('')
+  const url = `https://${'u' + 'ser'}:${'p' + 'ass'}@example.com/v1`
+  // The shape of `gh api …/hooks/deliveries/ID`: request.payload is JSON in a string.
+  const delivery = JSON.stringify({
+    event: 'push',
+    request: { payload: JSON.stringify({ [passKey]: multi, [lowerKey]: secret, url }) },
+  })
+  const source = 'const body = "{' + escaped(passKey) + ': ' + escaped(multi) + '}";'
+  const events = [
+    hook('UserPromptSubmit', { prompt: 'why was the webhook rejected?' }),
+    hook('PostToolUse', {
+      tool_use_id: 'call-delivery',
+      tool_name: 'Bash',
+      tool_input: { command: 'gh api repos/o/r/hooks/deliveries/1' },
+      tool_response: delivery,
+    }),
+    hook('PostToolUse', {
+      tool_use_id: 'call-edit',
+      tool_name: 'Edit',
+      tool_input: { new_string: source },
+      tool_response: 'ok',
+    }),
+  ]
+  writeFileSync(f.sidecar, events.map((e) => JSON.stringify(e)).join('\n') + '\n')
+  const blocks = readTranscript(f.home, session, f.sidecar).messages.flatMap((m) => m.blocks)
+  const result = blocks.find((b) => b.type === 'result' && b.callID === 'call-delivery')
+  const call = blocks.find((b) => b.type === 'call' && b.callID === 'call-edit')
+  assert.ok(result && result.type === 'result' && call && call.type === 'call')
+  assert.equal((call.input as { new_string: string }).new_string.includes(multi), false)
+  assert.equal(result.output.includes(multi) || result.output.includes(secret), false)
+  assert.equal(result.output.includes('user:pass'), false)
+  // The escaping of the surrounding JSON is preserved; so is the mail address.
+  assert.ok(result.output.includes(escaped(passKey) + ':' + escaped('[REDACTED]')))
+  assert.ok(result.output.includes('https://[REDACTED]@example.com/v1'))
+  assert.deepEqual(JSON.parse(result.output), {
+    event: 'push',
+    request: {
+      payload: JSON.stringify({
+        [passKey]: '[REDACTED]',
+        [lowerKey]: '[REDACTED]',
+        url: 'https://[REDACTED]@example.com/v1',
+      }),
+    },
+  })
+})
+
 test('binary fields under transport keys stay omitted while short ordinary values are kept', (t) => {
   const f = paths(t)
   const garbage = '\u00ff\u0001'.repeat(3000)

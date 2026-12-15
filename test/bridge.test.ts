@@ -509,3 +509,52 @@ test('CDP attachment verifies listener ownership before sending bridge credentia
     )
   }
 })
+
+test('a refused listener is remembered across heartbeats and inspected again after a short window', async (t) => {
+  const server = await fakeCdp(t)
+  const bridge = { port: 49876, token: 'b'.repeat(64) }
+  const shutdown = new AbortController()
+  t.mock.timers.enable({ apis: ['Date'] })
+  let checks = 0
+  const connect = connector(server.port, async () => {
+    checks++
+    return false
+  })
+  assert.equal(await connect(bridge, shutdown.signal), 0)
+  assert.equal(checks, 1)
+  // Fourteen seconds of heartbeats cost no further inspection.
+  for (let beat = 0; beat < 7; beat++) {
+    t.mock.timers.tick(2000)
+    assert.equal(await connect(bridge, shutdown.signal), 0)
+  }
+  assert.equal(checks, 1)
+  // Sixteen seconds later the listener gets another chance.
+  t.mock.timers.tick(2000)
+  assert.equal(await connect(bridge, shutdown.signal), 0)
+  assert.equal(checks, 2)
+
+  const previous = process.env.ZCODEPRO_CDP_PORT
+  process.env.ZCODEPRO_CDP_PORT = String(server.port)
+  try {
+    let loaderChecks = 0
+    const load = composerLoader(shutdown.signal, async () => {
+      loaderChecks++
+      return false
+    })
+    for (let beat = 0; beat < 6; beat++) {
+      t.mock.timers.tick(2000)
+      await load(bridge)
+    }
+    assert.equal(loaderChecks, 1)
+    for (let beat = 0; beat < 6; beat++) {
+      t.mock.timers.tick(2000)
+      await load(bridge)
+    }
+    assert.equal(loaderChecks, 2)
+  } finally {
+    if (previous === undefined) delete process.env.ZCODEPRO_CDP_PORT
+    else process.env.ZCODEPRO_CDP_PORT = previous
+  }
+  // No verdict ever opened a socket, so nothing could carry the token.
+  assert.equal(server.connections.length, 0)
+})

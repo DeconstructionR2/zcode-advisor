@@ -190,10 +190,13 @@ export function adviseText(raw: string, truncated = false): string {
   return fit(raw.trim(), 300 - words) + notice
 }
 
-export function reviewText(raw: string): string {
+export function reviewText(raw: string, truncated = false): string {
   const text = raw.trim()
   if (/^[*_`\s]*NO_CONCERNS[*_`.!\s]*$/u.test(text)) return ''
-  return fit(text, 199, 6_000)
+  // Both notices count towards the same limits, so a second pass leaves them in place.
+  const notice = truncated ? fallback('truncated') : ''
+  const words = notice.match(/\S+/gu)?.length ?? 0
+  return fit(text, 199 - words, truncated ? 6_000 - notice.length - CUT_NOTE.length : 6_000) + notice
 }
 
 export function reviewContext(text: string, kind: 'proactive' | 'final'): string {

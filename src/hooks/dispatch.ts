@@ -60,7 +60,9 @@ function record(store: Store, h: Hook) {
       last_assistant_message,
     },
     (name, value) =>
-      /^(api[_-]?key|authorization|access[_-]?token|password)$/i.test(name)
+      /^(?:api[_-]?key|authorization|proxy[_-]?authorization|access[_-]?token|password|frame_id|image_ref)$/i.test(
+        name,
+      )
         ? '[REDACTED]'
         : typeof value === 'string'
           ? clean(value)

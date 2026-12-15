@@ -19,6 +19,9 @@ import {
   redactor,
 } from '../src/core/config.ts'
 import { consult, eligibilityOf, type Engine } from '../src/core/consultation.ts'
+import { importProviders } from '../src/core/importer.ts'
+import { readTranscript } from '../src/core/transcript-reader.ts'
+import { act } from '../src/mcp/actions.ts'
 import { guidance } from '../src/core/prompts.ts'
 import { dispatch, toolName } from '../src/hooks/dispatch.ts'
 import { consume } from '../src/hooks/binding.ts'
@@ -885,6 +888,232 @@ test('credential redaction protects SQLite user messages, sidecar logs, prompts 
     assert.equal(originalB.includes(secret), false, `sidecar original leaked ${secret}`)
 })
 
+test('escaped, URL and structured-header credentials never reach the prompt, the sidecar or the audit original', async (t) => {
+  const { engine, store, run, user } = setup(t, 'tool')
+  const slash = String.fromCharCode(92)
+  // A quote as JSON.stringify writes it inside a string value.
+  const escaped = (value: string) => slash + '"' + value + slash + '"'
+  const passKey = 'pass' + 'word'
+  const proxyAuth = ('Proxy-' + 'Author' + 'ization').toLowerCase()
+  const basicToken = ['dXNl', 'cjpw', 'YXNz'].join('')
+  const multi = 'hunter two words'
+  const loginUser = 'user:' + 'pass'
+  const url = `https://${loginUser}@example.com/v1`
+  const secrets = [basicToken, multi, loginUser]
+  // The shape of `gh api …/hooks/deliveries/ID`: request.payload is JSON in a string.
+  const delivery = JSON.stringify({ request: { payload: JSON.stringify({ [passKey]: multi, url }) } })
+  const headers = { headers: { [proxyAuth]: 'Basic ' + basicToken, from: 'alice@example.com' } }
+  await user('debug the webhook delivery')
+  await run('PostToolUse', { tool_name: 'Read', tool_use_id: 'call-escaped', tool_input: {}, tool_response: delivery }, 'a')
+  await run(
+    'PostToolUse',
+    { tool_name: 'Read', tool_use_id: 'call-headers', tool_input: {}, tool_response: headers },
+    'a',
+  )
+  // The sidecar keeps the JSON shape and the mail address; only the secrets are replaced.
+  const sidecar = readFileSync(store.log('a'), 'utf8')
+  for (const secret of secrets) assert.equal(sidecar.includes(secret), false, `sidecar leaked ${secret}`)
+  const recorded = sidecar.trim().split('\n').map((line) => JSON.parse(line))
+  assert.deepEqual(recorded.at(-1).tool_response, {
+    headers: { [proxyAuth]: '[REDACTED]', from: 'alice@example.com' },
+  })
+  assert.ok(recorded.at(-2).tool_response.includes(escaped(passKey) + ':' + escaped('[REDACTED]')))
+  // Long enough to be clipped for the conversation, so the full text is kept as the original.
+  const advice =
+    Array.from({ length: 320 }, (_, i) => `word${i}`).join(' ') +
+    ` ${escaped(passKey)}: ${escaped(multi)} and ${url}`
+  let captured = ''
+  engine.send = async (_p, _m, _e, _k, prompt) => {
+    captured = prompt.blocks.map((block) => (block.type === 'text' ? block.text : '')).join('\n')
+    return { text: advice, usage: { input: 1, output: 1, cached: 0 }, usageReported: true }
+  }
+  const result = await consult(engine, 'a', 'tool')
+  assert.equal(result.outcome, 'advice')
+  for (const secret of secrets) {
+    assert.equal(captured.includes(secret), false, `prompt leaked ${secret}`)
+    assert.equal(result.text.includes(secret), false, `advice leaked ${secret}`)
+  }
+  assert.ok(captured.includes('https://[REDACTED]@example.com/v1'))
+  assert.ok(captured.includes('alice@example.com'))
+  const entry = store.history('a')[0]!
+  assert.equal(entry.hasOriginal, true)
+  const original = store.original('a', entry.seq)
+  for (const secret of secrets) assert.equal(original.includes(secret), false, `original leaked ${secret}`)
+  assert.ok(original.includes('[REDACTED]'))
+})
+
+test('a bare credential keeps the rest of its line, and JSON tool output keeps its fields and screenshot', async (t) => {
+  const { engine, store, run, user } = setup(t, 'tool')
+  const auth = 'Author' + 'ization'
+  const token = ['Zq7-', 'PLACE', '-HOLDER-x9'].join('')
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+  await user(`The gateway rejects ${auth}: ${token} with 401, check the retry header`)
+  // Tool output as JSON text: a header line, then a screenshot in the same payload.
+  const output = JSON.stringify({
+    level: 'info',
+    content: [
+      { type: 'text', text: `${auth}: Bearer ${token}` },
+      { type: 'image', mimeType: 'image/png', data: png },
+    ],
+    next: 'downstream step reached',
+  })
+  await run('PostToolUse', { tool_name: 'Read', tool_use_id: 'call-json', tool_input: {}, tool_response: output }, 'a')
+  const lines = readFileSync(store.log('a'), 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+  // The token is gone and nothing after it was taken.
+  assert.equal(lines[0].prompt, `The gateway rejects ${auth}: [REDACTED] with 401, check the retry header`)
+  assert.equal(lines[1].tool_response.includes(token), false)
+  assert.deepEqual(JSON.parse(lines[1].tool_response), {
+    level: 'info',
+    content: [
+      { type: 'text', text: `${auth}: Bearer [REDACTED]` },
+      { type: 'image', mimeType: 'image/png', data: png },
+    ],
+    next: 'downstream step reached',
+  })
+  let captured = ''
+  engine.send = async (_p, _m, _e, _k, prompt) => {
+    captured = prompt.blocks.map((block) => (block.type === 'text' ? block.text : '')).join('\n')
+    return { text: 'NO_CONCERNS', usage: { input: 1, output: 1, cached: 0 } }
+  }
+  assert.equal((await consult(engine, 'a', 'tool')).outcome, 'advice')
+  assert.equal(captured.includes(token), false)
+  assert.ok(captured.includes('with 401, check the retry header'))
+  // The screenshot after the header line survives the sidecar replay as an image.
+  const replayed = readTranscript(store.home, 'a', store.log('a')).messages.flatMap((m) => m.blocks)
+  assert.deepEqual(
+    replayed.filter((block) => block.type === 'image'),
+    [{ type: 'image', mime: 'image/png', data: png }],
+  )
+})
+
+test('a bare credential followed by the closing quote of its JSON string keeps the JSON and the screenshot after it', async (t) => {
+  const { store, run, user } = setup(t, 'tool')
+  const auth = 'Author' + 'ization'
+  const token = ['Zq7-', 'PLACE', '-HOLDER-x9'].join('')
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+  await user('inspect the captured page')
+  let callID = 0
+  const kept = []
+  for (const [text, redacted] of [
+    [`${auth}: ${token}`, `${auth}: [REDACTED]`],
+    [`${auth}: ${token} `, `${auth}: [REDACTED] `],
+    [`${auth}: ${token}  `, `${auth}: [REDACTED]  `],
+    [`${auth}: Bearer ${token} `, `${auth}: Bearer [REDACTED] `],
+  ]) {
+    kept.push(redacted)
+    const output = JSON.stringify({
+      content: [
+        { type: 'text', text },
+        { type: 'image', mimeType: 'image/png', data: png },
+      ],
+      next: 'downstream step reached',
+    })
+    await run('PostToolUse', { tool_name: 'Browser', tool_use_id: `call-${callID++}`, tool_input: {}, tool_response: output }, 'a')
+  }
+  const recorded = readFileSync(store.log('a'), 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line).tool_response)
+    .filter(Boolean)
+  assert.equal(recorded.length, 4)
+  // Each record stays a JSON document: its closing quote, the screenshot and
+  // the later field are all in place, and only the credential changed.
+  for (const [i, output] of recorded.entries()) {
+    assert.deepEqual(JSON.parse(output), {
+      content: [
+        { type: 'text', text: kept[i] },
+        { type: 'image', mimeType: 'image/png', data: png },
+      ],
+      next: 'downstream step reached',
+    })
+  }
+  const replayed = readTranscript(store.home, 'a', store.log('a')).messages.flatMap((m) => m.blocks)
+  assert.equal(replayed.filter((block) => block.type === 'image').length, 4)
+  assert.equal(recorded.some((output) => output.includes(token)), false)
+})
+
+test('a connection test ended by an edit is reported as cancelled, not as a failed connection', async (t) => {
+  const { engine, store, user } = setup(t, 'tool')
+  await user()
+  const gate = Promise.withResolvers<void>()
+  const asking = Promise.withResolvers<void>()
+  engine.send = async () => {
+    asking.resolve()
+    await gate.promise
+    return { text: 'unused', usage: { input: 1, output: 1, cached: 0 } }
+  }
+  const pending = act(engine, 'a', 'test', {}, new AbortController().signal)
+  await asking.promise
+  // The panel stays usable while the test waits: this edit revokes it on the server.
+  select(store, 'a', { mode: 'off' })
+  gate.resolve()
+  assert.equal((await pending).message, '已取消')
+})
+
+test('a momentary lock on the lease read after a paid answer is waited out; a lease that changed hands still ends the review', async (t) => {
+  const { engine, user, store } = setup(t, 'tool')
+  await user()
+  const state = store.state.bind(store)
+  let failures = 0
+  const busy = () => Object.assign(new Error('database is locked'), { errcode: 5 })
+  // Armed by the provider reply: the next lease reads fail, every later one succeeds.
+  t.mock.method(store, 'state', (id: string) => {
+    if (failures > 0) {
+      failures--
+      throw busy()
+    }
+    return state(id)
+  })
+  engine.send = async () => {
+    failures = 2
+    return { text: 'Advice after two locked lease reads.', usage: { input: 1, output: 9, cached: 0 }, usageReported: true }
+  }
+  const result = await consult(engine, 'a', 'tool')
+  assert.equal(failures, 0)
+  assert.equal(result.outcome, 'advice')
+  assert.match(result.text, /Advice after two locked lease reads/)
+  const entry = store.history('a')[0]!
+  assert.equal(entry.outcome, 'advice')
+  assert.equal(entry.usage?.output, 9)
+  assert.equal(store.state('a').busy, undefined)
+
+  // The lock lifts on a lease that was revoked meanwhile: that advice is not returned.
+  engine.send = async () => {
+    failures = 1
+    setTimeout(() => select(store, 'a', { mode: 'off' }), 10)
+    return { text: 'Stale advice.', usage: { input: 1, output: 1, cached: 0 }, usageReported: true }
+  }
+  const stale = await consult(engine, 'a', 'tool')
+  assert.equal(failures, 0)
+  assert.equal(stale.outcome, 'superseded')
+  assert.ok(!stale.text.includes('Stale advice'))
+  assert.equal(store.history('a')[0]!.outcome, 'superseded')
+})
+
+test('a truncated final or mid-turn review tells the model where the advice was cut off', async (t) => {
+  const { engine, user, post, stop, store } = setup(t, 'hybrid')
+  const notice = "[The advice was cut off at the advisor model's output limit.]"
+  const long = Array.from({ length: 340 }, (_, i) => `point${i}`).join(' ')
+  await user()
+  for (const text of ['Missing verification of the boundary.', long]) {
+    engine.send = async () => ({ text, truncated: true, usage: { input: 1, output: 1, cached: 0 } })
+    await post()
+    const blocked = await stop()
+    assert.equal(blocked.decision, 'block')
+    assert.match(blocked.reason, /<advisor-review>/)
+    // reviewContext fits the advice a second time: the notice must survive that.
+    assert.ok(blocked.reason.endsWith(notice + '\n</advice>\n</advisor-review>'), text.slice(0, 40))
+    assert.equal(store.history('a')[0]!.outcome, 'truncated')
+  }
+  select(store, 'a', { midTurn: true, reviewEverySteps: 1 })
+  const review = await post()
+  assert.ok(review.hookSpecificOutput.additionalContext.includes(notice))
+  assert.equal(store.history('a')[0]!.outcome, 'truncated')
+})
+
 test('consult retries a locked final ledger write and still records the paid advice', async (t) => {
   const { engine, store, user } = setup(t, 'tool')
   await user()
@@ -943,6 +1172,28 @@ test('saving provider metadata without credential changes does not prepare secre
   calls.length = 0
   saveProvider(store, { ...p, name: 'Renamed' }, randomUUID())
   assert.deepEqual(calls, ['secrets.json', 'config.json'])
+})
+
+test('deleting or importing without a stored credential does not prepare secrets.json', (t) => {
+  const { store } = setup(t)
+  const keyed = config(store).providers[0]
+  saveProvider(store, { ...keyed, id: 'bare' })
+  const prepare = store.prepareWrite.bind(store)
+  const calls: string[] = []
+  t.mock.method(store, 'prepareWrite', (name: string) => {
+    calls.push(name)
+    return prepare(name)
+  })
+  deleteProvider(store, 'bare')
+  assert.deepEqual(calls, ['config.json'])
+  assert.equal(importProviders(store).includes('导入失败'), false)
+  assert.deepEqual(calls, ['config.json'])
+  calls.length = 0
+  // A provider that does have a credential still removes it through the private writer.
+  deleteProvider(store, keyed.id)
+  assert.deepEqual(calls, ['secrets.json', 'config.json'])
+  assert.equal(secrets(store)[keyed.id], undefined)
+  assert.deepEqual(readdirSync(store.dir).filter((name) => name.endsWith('.tmp')), [])
 })
 
 test('timeoutMs accepts up to 600000 and rejects larger values', (t) => {

@@ -44,6 +44,9 @@ type Bridge = { port: number; token: string }
 export type VerifyPort = (port: number, signal?: AbortSignal) => Promise<boolean>
 
 const VERIFY_TTL_MS = 60_000
+// A refused listener is not inspected again on every heartbeat. The short window
+// lets a real ZCode take the port over soon afterwards.
+const VERIFY_REFUSED_MS = 15_000
 
 function program(root: string | undefined, ...parts: string[]) {
   if (!root || !/^[a-z]:\\/i.test(root) || /[/:"<>|?*\x00-\x1f]/.test(root.slice(2))) return
@@ -143,6 +146,11 @@ async function inspectWindowsPort(
 
 function cachedPortVerifier(port: number, verifyPort?: VerifyPort) {
   const cache = new Map<number, { pid: number; verifiedAt: number }>()
+  const refused = new Map<number, number>()
+  const refuse = () => {
+    refused.set(port, Date.now())
+    return false
+  }
   return async (signal?: AbortSignal): Promise<boolean> => {
     const cached = cache.get(port)
     if (cached && Date.now() - cached.verifiedAt < VERIFY_TTL_MS) {
@@ -155,18 +163,23 @@ function cachedPortVerifier(port: number, verifyPort?: VerifyPort) {
     } else if (cached) {
       cache.delete(port)
     }
+    const failed = refused.get(port)
+    if (failed !== undefined) {
+      if (Date.now() - failed < VERIFY_REFUSED_MS) return false
+      refused.delete(port)
+    }
     try {
       if (verifyPort) {
-        if (!(await verifyPort(port, signal))) return false
+        if (!(await verifyPort(port, signal))) return refuse()
         cache.set(port, { pid: process.pid, verifiedAt: Date.now() })
         return true
       }
       const inspected = await inspectWindowsPort(port, signal)
-      if (!inspected) return false
+      if (!inspected) return refuse()
       cache.set(port, { pid: inspected.pid, verifiedAt: Date.now() })
       return true
     } catch {
-      return false
+      return refuse()
     }
   }
 }

@@ -81,7 +81,10 @@ export async function act(
       break
     case 'test': {
       const result = await consult(engine, id, 'test', { signal })
-      message = result.outcome === 'connected' ? '连接成功' : `连接失败：${result.text}`
+      // A test ended by the user's own edit or message did not fail to connect.
+      const ended = ['superseded', 'steered', 'cancelled'].includes(result.outcome)
+      message =
+        result.outcome === 'connected' ? '连接成功' : ended ? '已取消' : `连接失败：${result.text}`
       break
     }
     default:

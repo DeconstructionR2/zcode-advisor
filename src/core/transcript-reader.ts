@@ -22,7 +22,7 @@ function object(value: unknown): ObjectData {
 function str(value: unknown): string {
   return typeof value === 'string' ? value : ''
 }
-const secretField = /^(?:api[_-]?key|authorization|access[_-]?token|password|image_ref|frame_id)$/i
+const secretField = /^(?:api[_-]?key|authorization|proxy[_-]?authorization|access[_-]?token|password|image_ref|frame_id)$/i
 // A binary field is an encoded payload, not any value under a transport key:
 // a URL or a flag named dataUrl/base64/blob is ordinary tool data. Anything
 // this long under such a key is a payload whatever its characters.
