@@ -1,7 +1,9 @@
 import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
@@ -18,11 +20,11 @@ import {
   redact,
   redactor,
 } from '../src/core/config.ts'
-import { consult, eligibilityOf, type Engine } from '../src/core/consultation.ts'
+import { consult, DEFAULT_ADVISOR_CONTEXT_WINDOW, eligibilityOf, type Engine } from '../src/core/consultation.ts'
 import { importProviders } from '../src/core/importer.ts'
 import { readTranscript } from '../src/core/transcript-reader.ts'
 import { act } from '../src/mcp/actions.ts'
-import { guidance } from '../src/core/prompts.ts'
+import { fallback, guidance } from '../src/core/prompts.ts'
 import { dispatch, toolName } from '../src/hooks/dispatch.ts'
 import { consume } from '../src/hooks/binding.ts'
 import type { Selection } from '../src/core/types.ts'
@@ -1367,4 +1369,284 @@ test('post-response lock retry is interrupted by timeout, lease takeover and fat
   assert.equal(store.state('a').busy, undefined)
   assert.equal(store.state('a').steps, 4)
   assert.equal(store.state('a').compacted, true)
+})
+
+test('max_tokens thinking-only response retries without thinking and never falls back to provider_error', async (t) => {
+  const { store, user, post } = setup(t, 'tool')
+  const received: Record<string, any>[] = []
+  let script: { status: number; body: Record<string, unknown> }[] = []
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (chunk: Buffer) => chunks.push(chunk))
+    req.on('end', () => {
+      received.push(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+      const next = script.shift() ?? { status: 500, body: { error: { message: 'unexpected' } } }
+      res.writeHead(next.status, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(next.body))
+    })
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => {
+    server.closeAllConnections()
+    server.close()
+  })
+  const address = server.address()
+  assert.ok(address && typeof address !== 'string')
+  saveProvider(
+    store,
+    {
+      id: 'minimax-local',
+      name: 'MiniMax Local',
+      baseURL: `http://127.0.0.1:${address.port}`,
+      protocol: 'minimax-anthropic',
+      models: [
+        {
+          id: 'deepseek-flash',
+          contextWindow: 1_000_000,
+          supportsImages: true,
+          efforts: ['low', 'high', 'max'],
+        },
+      ],
+    },
+    'local-key-12345678',
+  )
+  select(store, 'a', { mode: 'tool', provider: 'minimax-local', model: 'deepseek-flash', effort: 'max' })
+  // Build a large Chinese payload similar to the observed 236KB session.
+  await user('查看跨工作区记忆并审计重复或过时内容。')
+  await post('large-1')
+  store.append(
+    'a',
+    JSON.stringify({
+      hook_event_name: 'PostToolUse',
+      session_id: 'a',
+      tool_name: 'Read',
+      tool_use_id: 'large-2',
+      tool_input: {},
+      tool_response: '中文上下文审计内容记录。'.repeat(6_000),
+    }),
+  )
+  const liveEngine: Engine = { store }
+
+  // 1. Attempt 1 hits stop_reason=max_tokens with thinking only -> Attempt 2 disables thinking and succeeds.
+  script = [
+    {
+      status: 200,
+      body: {
+        stop_reason: 'max_tokens',
+        content: [{ type: 'thinking', thinking: 'exhaustive reasoning that hit max_tokens' }],
+        usage: { input_tokens: 46685, cache_read_input_tokens: 20992, output_tokens: 8192 },
+      },
+    },
+    {
+      status: 200,
+      body: {
+        stop_reason: 'end_turn',
+        content: [{ type: 'text', text: '## 1. Requirements\n- Met.\n## 2. Risks\n- Check stale links.' }],
+        usage: { input_tokens: 1000, cache_read_input_tokens: 66677, output_tokens: 300 },
+      },
+    },
+  ]
+  const recovered = await consult(liveEngine, 'a', 'tool')
+  assert.equal(recovered.outcome, 'advice')
+  assert.match(recovered.text, /Check stale links/)
+  assert.equal(received.length, 2)
+  assert.equal(received[0].max_tokens, 24576 + 8192)
+  assert.deepEqual(received[0].thinking, { type: 'adaptive' })
+  assert.deepEqual(received[0].output_config, { effort: 'max' })
+  assert.equal(received[1].max_tokens, 8192)
+  assert.deepEqual(received[1].thinking, { type: 'disabled' })
+  assert.ok(!('output_config' in received[1]))
+  const recoveredAudit = store.history('a')[0]!
+  assert.equal(recoveredAudit.outcome, 'advice')
+  assert.equal(recoveredAudit.effort, undefined)
+  assert.deepEqual(recoveredAudit.usage, { input: 67677 + 67677, output: 8192 + 300, cached: 20992 + 66677 })
+
+  // 2. Both attempts return thinking-only max_tokens -> lands in empty_response (never provider_error).
+  received.length = 0
+  script = [
+    {
+      status: 200,
+      body: {
+        stop_reason: 'max_tokens',
+        content: [{ type: 'thinking', thinking: 'attempt 1 thinking only' }],
+        usage: { input_tokens: 50000, output_tokens: 8192 },
+      },
+    },
+    {
+      status: 200,
+      body: {
+        stop_reason: 'max_tokens',
+        content: [{ type: 'thinking', thinking: 'attempt 2 thinking only' }],
+        usage: { input_tokens: 50000, output_tokens: 8192 },
+      },
+    },
+  ]
+  const empty = await consult(liveEngine, 'a', 'tool')
+  assert.equal(received.length, 2)
+  assert.equal(empty.outcome, 'empty_response')
+  assert.equal(empty.text, fallback('empty_response'))
+  assert.notEqual(empty.outcome, 'provider_error')
+  assert.deepEqual(store.history('a')[0]?.usage, { input: 100000, output: 16384, cached: 0 })
+
+  // 3. Upstream HTTP 400 rejecting elevated max_tokens retries at default 8192 without thinking and succeeds.
+  received.length = 0
+  script = [
+    {
+      status: 400,
+      body: { type: 'error', error: { type: 'invalid_request_error', message: 'max_tokens: 32768 > 8192' } },
+    },
+    {
+      status: 200,
+      body: {
+        stop_reason: 'end_turn',
+        content: [{ type: 'text', text: 'Verify the schema bounds.' }],
+        usage: { input_tokens: 20000, output_tokens: 40 },
+      },
+    },
+  ]
+  const capped = await consult(liveEngine, 'a', 'tool')
+  assert.equal(received.length, 2)
+  assert.equal(received[0].max_tokens, 24576 + 8192)
+  assert.equal(received[1].max_tokens, 8192)
+  assert.ok(!('thinking' in received[1]) && !('output_config' in received[1]))
+  assert.equal(capped.outcome, 'advice')
+  assert.match(capped.text, /Verify the schema bounds/)
+
+  // 4. Same-model advisor downgrades effort to high instead of disabling thinking and violating distinctness.
+  received.length = 0
+  store.update('a', (s) => {
+    s.main = { provider: 'minimax-local', model: 'deepseek-flash' }
+  })
+  script = [
+    {
+      status: 200,
+      body: {
+        stop_reason: 'max_tokens',
+        content: [{ type: 'thinking', thinking: 'too long' }],
+        usage: { input_tokens: 10000, output_tokens: 8192 },
+      },
+    },
+    {
+      status: 200,
+      body: {
+        stop_reason: 'end_turn',
+        content: [{ type: 'text', text: 'Add a regression test for empty replies.' }],
+        usage: { input_tokens: 10000, output_tokens: 50 },
+      },
+    },
+  ]
+  const sameModel = await consult(liveEngine, 'a', 'tool')
+  assert.equal(sameModel.outcome, 'advice')
+  assert.equal(received.length, 2)
+  assert.deepEqual(received[0].output_config, { effort: 'max' })
+  assert.deepEqual(received[1].output_config, { effort: 'high' })
+  assert.equal(received[1].max_tokens, 8192 + 8192)
+  assert.equal(store.history('a')[0]?.effort, 'high')
+})
+
+test('mixed structured Chinese+English advice passes while pure Chinese stays non_english; NO_CONCERNS and truncated stay intact', async (t) => {
+  const { engine, user, post, stop, store } = setup(t, 'hybrid')
+  await user('审计跨工作区记忆目录')
+
+  // Mixed >=60% Chinese body + English section headings should be accepted as advice.
+  const mixedAdvice = [
+    '## 1. Requirements',
+    '- "审计跨工作区记忆目录" — **met**: 已完成全部 121 份记忆文件的扫描和重复归类。',
+    '',
+    '## 2. Risks',
+    '- **hermes-local-agent-footprint.md 未改写**：文件仍声称已删压缩包存在，请补读并修正。',
+    '- **死链复查有遗漏**：请补扫两个重命名条目并确认无残留。',
+  ].join('\n')
+  engine.send = async () => ({
+    text: mixedAdvice,
+    usage: { input: 267404, output: 8050, cached: 67840 },
+    usageReported: true,
+  })
+  const mixed = await consult(engine, 'a', 'tool')
+  assert.equal(mixed.outcome, 'advice')
+  assert.match(mixed.text, /## 1\. Requirements/)
+  assert.match(mixed.text, /hermes-local-agent-footprint\.md/)
+
+  // Truncated non-empty mixed advice still lands in truncated with the output-limit notice.
+  engine.send = async () => ({
+    text: mixedAdvice,
+    truncated: true,
+    usage: { input: 1000, output: 8192, cached: 0 },
+    usageReported: true,
+  })
+  const trunc = await consult(engine, 'a', 'tool')
+  assert.equal(trunc.outcome, 'truncated')
+  assert.ok(trunc.text.endsWith(fallback('truncated')))
+
+  // NO_CONCERNS in final review stays silent.
+  engine.send = async () => ({
+    text: 'NO_CONCERNS',
+    usage: { input: 500, output: 5, cached: 0 },
+    usageReported: true,
+  })
+  await post()
+  assert.deepEqual(await stop(), {})
+  assert.equal(store.history('a')[0]?.outcome, 'no_concerns')
+
+  // Pure Chinese prose without English headings or substantial Latin stays rejected as non_english.
+  engine.send = async () => ({
+    text: '这份回答全部都是中文说明，没有任何英文标题或英文正文，应当继续被语言校验拦截。',
+    usage: { input: 1000, output: 200, cached: 0 },
+    usageReported: true,
+  })
+  const rejected = await consult(engine, 'a', 'tool')
+  assert.equal(rejected.outcome, 'non_english')
+  assert.equal(rejected.text, fallback('non_english'))
+  assert.equal(store.history('a')[0]?.hasOriginal, true)
+})
+
+test('optimistic 1M contextWindow trims large multi-turn transcripts to default cap without falsely overflowing a single large message', async (t) => {
+  const { engine, store, user } = setup(t, 'tool')
+  const p = config(store).providers[0]!
+  saveProvider(store, {
+    ...p,
+    models: [{ ...p.models[0]!, contextWindow: 1_000_000 }],
+  })
+  assert.equal(DEFAULT_ADVISOR_CONTEXT_WINDOW, 200_000)
+
+  // Multi-turn session (about 240k estimated tokens > 200k cap, < 1M model window): trims middle turns.
+  await user('Inspect memory files.')
+  for (let i = 0; i < 8; i++) {
+    store.append(
+      'a',
+      JSON.stringify({
+        hook_event_name: 'PostToolUse',
+        session_id: 'a',
+        tool_name: 'Read',
+        tool_use_id: `big-${i}`,
+        tool_input: {},
+        tool_response: `chunk-${i}-` + 'x'.repeat(90_000),
+      }),
+    )
+  }
+  let captured = ''
+  engine.send = async (_p, _m, _e, _k, prompt) => {
+    captured = prompt.blocks.map((b) => (b.type === 'text' ? b.text : '')).join('')
+    return { text: 'Trimmed cleanly.', usage: { input: 1, output: 1, cached: 0 }, usageReported: true }
+  }
+  const trimmed = await consult(engine, 'a', 'tool')
+  assert.equal(trimmed.outcome, 'advice')
+  assert.match(captured, /\[omitted \d+ messages\]/)
+  assert.ok(captured.includes('chunk-7-'))
+  assert.ok(captured.includes('Reminder: write your advice in English'))
+
+  // Single massive prompt (about 250k estimated tokens > 200k cap, < 1M window): falls back to model.contextWindow.
+  captured = ''
+  store.append(
+    'b',
+    JSON.stringify({
+      hook_event_name: 'UserPromptSubmit',
+      session_id: 'b',
+      prompt: 'giant-' + 'z'.repeat(750_000),
+    }),
+  )
+  const fallbackBig = await consult(engine, 'b', 'tool')
+  assert.equal(fallbackBig.outcome, 'advice')
+  assert.ok(captured.includes('giant-'))
 })

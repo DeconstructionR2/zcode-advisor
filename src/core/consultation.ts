@@ -4,11 +4,25 @@ import { config, current, target, resolveKey, secrets, redact, redactor } from '
 import { debug } from './debug.ts'
 import { readMain, readTranscript } from './transcript-reader.ts'
 import { serialize } from './transcript-serializer.ts'
-import { request } from './provider-client.ts'
-import { canAdvise, supportsEffort } from './reasoning.ts'
+import { request, type RequestOptions } from './provider-client.ts'
+import { canAdvise, fallbackEffort, isAutoThinking, plannedMaxTokens, supportsEffort } from './reasoning.ts'
 import { fallback, foreignProse, reviewText, adviseText } from './prompts.ts'
 import type { Audit, State, Store } from './state-ledger.ts'
-import { MAX_HOOK_TIMEOUT_MS, MAX_TIMEOUT_MS, type Hook, type Kind, type Selection } from './types.ts'
+import {
+  MAX_HOOK_TIMEOUT_MS,
+  MAX_TIMEOUT_MS,
+  type Effort,
+  type Hook,
+  type Kind,
+  type Model,
+  type Provider,
+  type Selection,
+} from './types.ts'
+
+// Cap default multi-turn transcript serialization even when a catalog declares
+// a 1M+ window, falling back to model.contextWindow only when mandatory context
+// alone would overflow the cap.
+export const DEFAULT_ADVISOR_CONTEXT_WINDOW = 200_000
 
 export type Event = 'consultation_started' | 'consultation_finished' | 'changed'
 export type Notify = (id: string, event: Event) => void
@@ -36,6 +50,60 @@ const failures: Record<string, string> = {
   cancelled: 'cancelled',
   withheld: 'withheld',
   steered: 'steered',
+  empty_response: 'empty_response',
+  failed: 'provider_error',
+}
+
+type Usage = NonNullable<Audit['usage']>
+function mergeUsage(prev: Usage | undefined, next: Usage | undefined): Usage | undefined {
+  if (!prev) return next
+  if (!next) return prev
+  return { input: prev.input + next.input, output: prev.output + next.output, cached: prev.cached + next.cached }
+}
+
+function errorMeta(err: unknown): { usage?: Usage; retryableMaxTokens?: boolean } {
+  if (typeof err !== 'object' || err === null) return {}
+  const record = err as Record<string, unknown>
+  const raw = record.usage
+  const usage =
+    typeof raw === 'object' &&
+    raw !== null &&
+    typeof (raw as Usage).input === 'number' &&
+    typeof (raw as Usage).output === 'number' &&
+    typeof (raw as Usage).cached === 'number'
+      ? (raw as Usage)
+      : undefined
+  return { usage, retryableMaxTokens: record.retryableMaxTokens === true }
+}
+
+function retryPlan(
+  provider: Provider,
+  model: Model,
+  effort: Effort | undefined,
+  main: { provider: string; model: string; effort?: string } | undefined,
+  reason: string,
+  retryableMaxTokens: boolean,
+): { effort: Effort | undefined; options?: RequestOptions } | null {
+  const canDisableThinking =
+    (provider.protocol === 'anthropic' || provider.protocol === 'minimax-anthropic') &&
+    model.mapping !== 'none' &&
+    model.efforts.length > 0 &&
+    !isAutoThinking(model.id)
+  if (reason === 'empty_response') {
+    const lower = fallbackEffort(provider, model, effort, main)
+    if (lower !== null) {
+      return { effort: lower, ...(lower === undefined && canDisableThinking && { options: { disableThinking: true } }) }
+    }
+    if (effort === undefined && canDisableThinking && canAdvise(provider, model, undefined, main)) {
+      return { effort: undefined, options: { disableThinking: true } }
+    }
+    return null
+  }
+  if (reason === 'failed' && retryableMaxTokens && effort !== undefined) {
+    const lower = fallbackEffort(provider, model, effort, main)
+    if (lower !== null) return { effort: lower }
+  }
+  return null
 }
 // SQLITE_BUSY (5) and SQLITE_LOCKED (6) are a momentary lock on the private
 // database. They say nothing about a lease, unlike a database that cannot be
@@ -151,13 +219,26 @@ export async function consult(
       main = data.main ?? main
       if (!canAdvise(provider, model, s.effort, main)) throw Error('unavailable')
       if (!data.messages.length) throw Error('unavailable')
-      const transcript = serialize(data, {
+      const maxOutputTokens = plannedMaxTokens(provider.protocol, model, s.effort)
+      const cappedWindow = Math.min(model.contextWindow, DEFAULT_ADVISOR_CONTEXT_WINDOW)
+      let transcript = serialize(data, {
         kind,
         supportsImages: model.supportsImages,
-        contextWindow: model.contextWindow,
+        contextWindow: cappedWindow,
+        maxOutputTokens,
         boundaries,
         question: options.question,
       })
+      if (transcript.overflow && cappedWindow < model.contextWindow) {
+        transcript = serialize(data, {
+          kind,
+          supportsImages: model.supportsImages,
+          contextWindow: model.contextWindow,
+          maxOutputTokens,
+          boundaries,
+          question: options.question,
+        })
+      }
       if (transcript.overflow) throw Error('overflow')
       boundary = transcript.boundary
       const clean = redactor(store)
@@ -169,12 +250,40 @@ export async function consult(
             text: 'Write your response in English. Preserve direct quotations in their original language.\n',
           },
           ...transcript.blocks.map((b) => (b.type === 'text' ? { ...b, text: clean(b.text) } : b)),
+          {
+            type: 'text' as const,
+            text: '\nReminder: write your advice in English (keep direct quotations in their original language).',
+          },
         ],
       }
     }
     signal.throwIfAborted()
-    const response = await send(provider, model, s.effort, key, prompt, signal)
-    if (response.usageReported !== false && response.usage) audit.usage = response.usage
+    let response
+    try {
+      response = await send(provider, model, s.effort, key, prompt, signal)
+    } catch (err) {
+      const meta = errorMeta(err)
+      if (meta.usage) audit.usage = mergeUsage(audit.usage, meta.usage)
+      const reason = err instanceof Error ? err.message : ''
+      const retry =
+        kind !== 'test' && !signal.aborted
+          ? retryPlan(provider, model, s.effort, main, reason, !!meta.retryableMaxTokens)
+          : null
+      if (!retry) throw err
+      if ((await retryLocked(() => store.state(id)[slot]?.owner, signal)) !== owner) throw Error('steered')
+      signal.throwIfAborted()
+      debug('consultation', 'retry_downgraded')
+      try {
+        response = await send(provider, model, retry.effort, key, prompt, signal, retry.options)
+      } catch (retryErr) {
+        const retryMeta = errorMeta(retryErr)
+        if (retryMeta.usage) audit.usage = mergeUsage(audit.usage, retryMeta.usage)
+        throw retryErr
+      }
+      if (retry.effort === undefined) delete audit.effort
+      else audit.effort = retry.effort
+    }
+    if (response.usageReported !== false && response.usage) audit.usage = mergeUsage(audit.usage, response.usage)
     signal.throwIfAborted()
     // A paid answer is not dropped for a momentary lock on its own lease.
     if ((await retryLocked(() => store.state(id)[slot]?.owner, signal)) !== owner) throw Error('steered')

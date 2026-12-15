@@ -6,6 +6,7 @@ type Options = {
   kind: Kind
   supportsImages: boolean
   contextWindow: number
+  maxOutputTokens?: number
   boundaries: string[]
   question?: string
 }
@@ -153,7 +154,8 @@ function select(messages: Message[], rows: Line[][], options: Options, opening: 
   }
 
   // Cap the upstream output + safety reserve at a quarter on small windows.
-  const reserve = Math.max(contextWindow * 0.05, Math.min(16_384 + 2_048, contextWindow / 4))
+  const outputReserve = (options.maxOutputTokens ?? 16_384) + 2_048
+  const reserve = Math.max(contextWindow * 0.05, Math.min(outputReserve, contextWindow / 4))
   const limit = Number.isFinite(contextWindow) ? Math.floor(contextWindow - reserve) : 0
   // Use one envelope for both reviews so a different note cannot move a cut.
   const closingCost =

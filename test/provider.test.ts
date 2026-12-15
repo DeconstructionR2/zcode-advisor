@@ -6,8 +6,8 @@ import http from 'node:http'
 import https from 'node:https'
 import { Readable } from 'node:stream'
 import { test, type TestContext } from 'node:test'
-import { distinctEffort, request } from '../src/core/provider-client.ts'
-import { canAdvise, capabilities } from '../src/core/reasoning.ts'
+import { distinctEffort, request, type RequestOptions } from '../src/core/provider-client.ts'
+import { canAdvise, capabilities, fallbackEffort, plannedMaxTokens } from '../src/core/reasoning.ts'
 import { wireOption } from '../src/ui/reasoning-ui.ts'
 import type { Block, Effort, Model, Protocol, Provider } from '../src/core/types.ts'
 
@@ -35,6 +35,7 @@ function call(
     blocks?: Block[]
     signal?: AbortSignal
     key?: string
+    requestOptions?: RequestOptions
   } = {},
 ) {
   const target = { ...model, ...options.model }
@@ -52,6 +53,7 @@ function call(
     options.key ?? marker,
     { system: 'rules', blocks: options.blocks ?? blocks },
     options.signal ?? new AbortController().signal,
+    options.requestOptions,
   )
 }
 
@@ -243,6 +245,7 @@ test('Messages protocols apply explicit cache boundaries and normalize reads and
     assert.equal(w.body.system, 'rules')
     assert.deepEqual(w.body.output_config, { effort: 'max' })
     assert.deepEqual(w.body.thinking, { type: 'adaptive' })
+    assert.equal(w.body.max_tokens, 24576 + 8192)
     assert.deepEqual(w.body.messages[0].content, [
       { type: 'text', text: 'history', cache_control: { type: 'ephemeral' } },
       { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'YQ==' } },
@@ -484,8 +487,9 @@ test('redirects, API errors, partial and malformed replies return only normalize
     [200, '{', 'failed'],
     [204, '', 'failed'],
     [200, { choices: [{ message: { content: marker } }] }, 'failed'],
-    [200, { choices: [{ message: { content: '  ' } }] }, 'failed'],
-    [200, { choices: [{ finish_reason: 'length', message: { content: '' } }] }, 'failed'],
+    [200, {}, 'failed'],
+    [200, { choices: [{ message: { content: '  ' } }] }, 'empty_response'],
+    [200, { choices: [{ finish_reason: 'length', message: { content: '' } }] }, 'empty_response'],
     [400, { base_resp: { status_code: 2013, status_msg: 'invalid params' } }, 'failed'],
     [400, { base_resp: { status_code: 2013, status_msg: 'context window exceeds limit' } }, 'overflow'],
     [400, { error: { code: 'content_policy_violation' } }, 'withheld'],
@@ -659,4 +663,130 @@ test('Anthropic switch mapping keeps compatible gateways but claude-* sends budg
   const compatible: Model = { ...model, id: 'glm-5', mapping: 'switch' }
   assert.equal(wireOption('anthropic', claude, 'high').field, 'thinking.budget_tokens')
   assert.equal(wireOption('anthropic', compatible, 'high').field, 'thinking.type = enabled')
+})
+
+test('adaptive effort scales max_tokens with contextWindow clamping, and disableThinking disables reasoning cleanly', async (t) => {
+  const w = transport(t)
+  w.reply = { content: [{ type: 'text', text: 'answer' }] }
+  for (const [effort, expected] of [
+    ['low', 1024 + 8192],
+    ['medium', 4096 + 8192],
+    ['high', 8192 + 8192],
+    ['xhigh', 16384 + 8192],
+    ['max', 24576 + 8192],
+  ] as const) {
+    await call('minimax-anthropic', { effort, model: { contextWindow: 1_000_000 } })
+    assert.equal(w.body.max_tokens, expected)
+    assert.deepEqual(w.body.thinking, { type: 'adaptive' })
+    assert.deepEqual(w.body.output_config, { effort })
+    assert.equal(plannedMaxTokens('minimax-anthropic', { ...model, contextWindow: 1_000_000 }, effort), expected)
+  }
+  await call('anthropic', { effort: 'max', model: { contextWindow: 32_000 } })
+  assert.equal(w.body.max_tokens, 16_000)
+  await call('anthropic', { effort: 'max', model: { contextWindow: 8_192 } })
+  assert.equal(w.body.max_tokens, 8_192)
+  await call('anthropic', { effort: undefined })
+  assert.equal(w.body.max_tokens, 8_192)
+  assert.ok(!('thinking' in w.body) && !('output_config' in w.body))
+
+  // Retry helper can explicitly disable thinking on reasoning-capable Anthropic/MiniMax models.
+  await call('minimax-anthropic', { effort: undefined, requestOptions: { disableThinking: true } })
+  assert.deepEqual(w.body.thinking, { type: 'disabled' })
+  assert.equal(w.body.max_tokens, 8_192)
+  assert.ok(!('output_config' in w.body))
+
+  // Auto-thinking Claude 5+, mapping=none and non-reasoning models do not receive thinking.disabled.
+  for (const override of [{ id: 'claude-opus-5' }, { mapping: 'none' as const }, { efforts: [] }]) {
+    await call('anthropic', { effort: undefined, model: override, requestOptions: { disableThinking: true } })
+    assert.ok(!('thinking' in w.body))
+  }
+})
+
+test('thinking-only and empty protocol responses throw empty_response with usage; 400 max_tokens marks retryable', async (t) => {
+  const w = transport(t)
+  const emptyCases: [Protocol, unknown, boolean, { input: number; output: number; cached: number } | undefined][] = [
+    [
+      'minimax-anthropic',
+      {
+        stop_reason: 'max_tokens',
+        content: [{ type: 'thinking', thinking: 'long chain of thought' }],
+        usage: { input_tokens: 46685, cache_read_input_tokens: 20992, output_tokens: 8192 },
+      },
+      true,
+      { input: 67677, output: 8192, cached: 20992 },
+    ],
+    [
+      'anthropic',
+      {
+        stop_reason: 'end_turn',
+        content: [{ type: 'thinking', thinking: 'only reasoning' }],
+      },
+      false,
+      undefined,
+    ],
+    [
+      'chat',
+      {
+        choices: [{ finish_reason: 'length', message: { content: '<think>unclosed reasoning' } }],
+        usage: { prompt_tokens: 500, completion_tokens: 8192 },
+      },
+      true,
+      { input: 500, output: 8192, cached: 0 },
+    ],
+    [
+      'responses',
+      {
+        status: 'incomplete',
+        incomplete_details: { reason: 'max_output_tokens' },
+        output: [{ type: 'reasoning', content: [] }],
+        usage: { input_tokens: 100, output_tokens: 4096 },
+      },
+      true,
+      { input: 100, output: 4096, cached: 0 },
+    ],
+    [
+      'gemini',
+      {
+        candidates: [{ finishReason: 'MAX_TOKENS', content: { parts: [{ thought: true, text: 'private' }] } }],
+        usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 0, thoughtsTokenCount: 8192 },
+      },
+      true,
+      { input: 100, output: 8192, cached: 0 },
+    ],
+  ]
+  for (const [protocol, reply, truncated, usage] of emptyCases) {
+    w.status = 200
+    w.reply = reply
+    let caught: unknown
+    try {
+      await call(protocol, { effort: 'max' })
+    } catch (err) {
+      caught = err
+    }
+    assert.ok(caught instanceof Error, protocol)
+    assert.equal(caught.message, 'empty_response', protocol)
+    assert.equal(Boolean((caught as { truncated?: boolean }).truncated), truncated, protocol)
+    assert.deepEqual((caught as { usage?: unknown }).usage, usage, protocol)
+  }
+
+  // HTTP 400 rejecting elevated max_tokens remains normalized as failed but marks retryableMaxTokens.
+  w.status = 400
+  w.reply = { error: { type: 'invalid_request_error', message: 'max_tokens: 32768 > 8192' } }
+  let rejected: unknown
+  try {
+    await call('anthropic', { effort: 'max' })
+  } catch (err) {
+    rejected = err
+  }
+  assert.ok(rejected instanceof Error)
+  assert.equal(rejected.message, 'failed')
+  assert.equal((rejected as { retryableMaxTokens?: boolean }).retryableMaxTokens, true)
+
+  // fallbackEffort never violates same-model distinctness.
+  const provider: Provider = { id: 'p', name: 'p', baseURL: base, protocol: 'minimax-anthropic', models: [model] }
+  assert.equal(fallbackEffort(provider, model, 'max', { provider: 'other', model: 'm' }), undefined)
+  assert.equal(fallbackEffort(provider, model, 'max', { provider: 'p', model: 'reviewer' }), 'high')
+  assert.equal(fallbackEffort(provider, model, 'high', { provider: 'p', model: 'reviewer' }), null)
+  assert.equal(fallbackEffort(provider, model, 'max', { provider: 'p', model: 'reviewer', effort: 'medium' }), 'low')
+  assert.equal(fallbackEffort(provider, model, undefined, { provider: 'other', model: 'm' }), null)
 })

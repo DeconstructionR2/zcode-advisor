@@ -131,7 +131,9 @@ export function fallback(outcome: string): string {
     case 'superseded':
       return 'Advisor settings changed. The previous consultation was cancelled; ignore any stale advice.'
     case 'non_english':
-      return 'The advisor did not return advice in English. Continue with your own judgement.'
+      return 'The advisor did not return advice in English (the redacted original is saved in the session ledger). Continue with your own judgement.'
+    case 'empty_response':
+      return 'The advisor model responded without visible advice (for example, its reasoning exhausted the output limit). Continue with your own judgement.'
     case 'cancelled':
       return 'Cancelled.'
     case 'withheld':
@@ -175,13 +177,21 @@ function fit(text: string, maxWords: number, maxChars = Infinity): string {
   )
 }
 
-// Preserve quoted requirements, source identifiers and code. Reject clear
-// non-English prose without a second paid translation or a fabricated review.
+const ENGLISH_SECTION_HEADING =
+  /^\s*(?:#{1,6}\s+(?:\*{1,2})?(?:\d+\.\s+)?(?:\*{1,2})?|\*{1,2}(?:\d+\.\s+)?|\d+\.\s+(?:\*{1,2})?)(?:Requirements|Risks|Earlier advice)\b/imu
+
+// Preserve quoted requirements, source identifiers and code. Allow mixed
+// structured advice (English section headings or substantial Latin prose) and
+// reject purely non-English prose without a second paid translation.
 export function foreignProse(text: string) {
-  const prose = text.replace(/```[\s\S]*?```|`[^`\n]*`|“[^”\n]*”|「[^」\n]*」|『[^』\n]*』|《[^》\n]*》|"[^"\n]*"/gu, ' ')
+  const unfenced = text.replace(/```[\s\S]*?```/gu, ' ')
+  const prose = unfenced.replace(/`[^`\n]*`|“[^”\n]*”|「[^」\n]*」|『[^』\n]*』|《[^》\n]*》|"[^"\n]*"/gu, ' ')
   const letters = prose.match(/\p{L}/gu) ?? []
+  if (letters.length === 0) return false
   const latin = prose.match(/\p{Script=Latin}/gu)?.length ?? 0
-  return letters.length > 0 && (latin === 0 || (letters.length - latin >= 8 && latin * 2 < letters.length))
+  if (latin === 0) return true
+  if (ENGLISH_SECTION_HEADING.test(unfenced) || latin >= 100) return false
+  return letters.length - latin >= 8 && latin * 3 < letters.length
 }
 
 export function adviseText(raw: string, truncated = false): string {

@@ -354,6 +354,18 @@ test('provider replies are explained by protocol, outcome and status, never by t
     ['failed', 'chat', 200, secret, 'parse_failed'],
     // A status that is neither complete nor a failure the provider reported.
     ['failed', 'responses', 200, JSON.stringify({ status: 'in_progress', output: [] }), 'parse_failed'],
+    // A valid protocol reply with zero visible text (e.g. thinking consumed max_tokens).
+    [
+      'empty_response',
+      'minimax-anthropic',
+      200,
+      JSON.stringify({
+        stop_reason: 'max_tokens',
+        content: [{ type: 'thinking', thinking: secret }],
+        usage: { input_tokens: 100, output_tokens: 8192 },
+      }),
+      'empty_response',
+    ],
   ]
   for (const on of [false, true]) {
     env.ZCODE_ADVISOR_DEBUG = on ? '1' : ''

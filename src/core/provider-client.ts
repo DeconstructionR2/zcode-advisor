@@ -1,10 +1,11 @@
 import { MIN_REDACTED_SECRET_LENGTH } from './config.ts'
 import { debug } from './debug.ts'
 import { post } from './network.ts'
-import { reasoning } from './reasoning.ts'
+import { isAutoThinking, reasoning } from './reasoning.ts'
 import type { Block, Effort, Model, Protocol, Provider } from './types.ts'
 
 export { distinctEffort } from './reasoning.ts'
+export type RequestOptions = { disableThinking?: boolean }
 
 type Prompt = { system: string; blocks: Block[] }
 type Advice = {
@@ -13,7 +14,15 @@ type Advice = {
   usageReported?: boolean
   truncated?: boolean
 }
-type Failure = 'rate_limited' | 'overflow' | 'timeout' | 'cancelled' | 'unavailable' | 'failed' | 'withheld'
+type Failure =
+  | 'rate_limited'
+  | 'overflow'
+  | 'timeout'
+  | 'cancelled'
+  | 'unavailable'
+  | 'empty_response'
+  | 'failed'
+  | 'withheld'
 
 /**
  * baseURL is an API prefix, not an origin to which we always add /v1.
@@ -61,11 +70,24 @@ function auth(protocol: Protocol, key: string): Record<string, string> {
   return { authorization: `Bearer ${key}` }
 }
 
-function payload(protocol: Protocol, model: Model, effort: Effort | undefined, prompt: Prompt) {
+function payload(
+  protocol: Protocol,
+  model: Model,
+  effort: Effort | undefined,
+  prompt: Prompt,
+  requestOptions?: RequestOptions,
+) {
   const { system } = prompt
   const blocks = prompt.blocks.filter((b) => (b.type === 'image' ? model.supportsImages : b.text.length > 0))
   if (!blocks.length) throw new Error('unavailable')
-  const options = reasoning(protocol, model, effort)
+  const options =
+    requestOptions?.disableThinking &&
+    (protocol === 'anthropic' || protocol === 'minimax-anthropic') &&
+    model.mapping !== 'none' &&
+    model.efforts.length > 0 &&
+    !isAutoThinking(model.id)
+      ? { thinking: { type: 'disabled' } }
+      : reasoning(protocol, model, effort)
   if (protocol === 'gemini') {
     const parts = blocks.map((b) =>
       b.type === 'text' ? { text: b.text } : { inlineData: { mimeType: b.mime, data: b.data } },
@@ -116,6 +138,18 @@ function string(value: unknown): string {
   return typeof value === 'string' ? value : ''
 }
 
+function errorDetail(data: Record<string, unknown>, raw: string): string {
+  const base = record(data.base_resp)
+  const err = record(data.error)
+  return (
+    [err.code, err.type, err.status, err.message, data.message, data.error, base.status_msg]
+      .map(string)
+      .join(' ')
+      .trim()
+      .slice(0, 8192) || raw.slice(0, 8192)
+  )
+}
+
 function failure(status: number, data: Record<string, unknown>, raw: string): Failure | undefined {
   const base = record(data.base_resp)
   const code = typeof base.status_code === 'string' ? Number(base.status_code) : (base.status_code ?? 0)
@@ -129,13 +163,7 @@ function failure(status: number, data: Record<string, unknown>, raw: string): Fa
     data.status !== 'failed'
   )
     return
-  const err = record(data.error)
-  const detail =
-    [err.code, err.type, err.status, err.message, data.message, data.error, base.status_msg]
-      .map(string)
-      .join(' ')
-      .trim()
-      .slice(0, 8192) || raw.slice(0, 8192)
+  const detail = errorDetail(data, raw)
   if (status === 401 || status === 403 || status === 404 || [1004, 1008, 2049, 1400010161].includes(code))
     return 'unavailable'
   if (
@@ -188,8 +216,13 @@ function matchesModel(requested: string, actual: unknown): boolean {
  * is the read subset. Gemini bills thought tokens separately from candidates. */
 function parse(protocol: Protocol, model: string, status: number, body: string): Advice {
   let data: Record<string, unknown> = {}
+  let parsed = false
   try {
-    data = record(JSON.parse(body))
+    const value: unknown = JSON.parse(body)
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      data = value as Record<string, unknown>
+      parsed = true
+    }
   } catch {
     /* Non-JSON HTTP failures still carry a status. */
   }
@@ -198,7 +231,15 @@ function parse(protocol: Protocol, model: string, status: number, body: string):
   // never the body, the model, the key or a provider message.
   if (error) {
     debug(`provider.${protocol}`, error, { code: status })
-    throw new Error(error)
+    const err = new Error(error)
+    if (error === 'failed' && status === 400 && /max[_ ]?(?:output[_ ]?)?tokens/i.test(errorDetail(data, body))) {
+      Object.assign(err, { retryableMaxTokens: true })
+    }
+    throw err
+  }
+  if (!parsed) {
+    debug(`provider.${protocol}`, 'parse_failed')
+    throw new Error('failed')
   }
   if (!matchesModel(model, data.model) || !matchesModel(model, data.modelVersion)) {
     debug(`provider.${protocol}`, 'model_mismatch')
@@ -212,12 +253,15 @@ function parse(protocol: Protocol, model: string, status: number, body: string):
     return value
   }
   let truncated = false
+  let recognized = false
   let text: string
   let input: number
   let output: number
   let cached: number
   if (protocol === 'gemini') {
-    const candidate = list(data.candidates)[0]
+    const candidates = list(data.candidates)
+    const candidate = candidates[0]
+    recognized = Array.isArray(data.candidates) && candidates.length > 0
     const finish = candidate?.finishReason
     if (
       record(data.promptFeedback).blockReason ||
@@ -243,6 +287,7 @@ function parse(protocol: Protocol, model: string, status: number, body: string):
   } else if (protocol === 'anthropic' || protocol === 'minimax-anthropic') {
     if (data.stop_reason === 'model_context_window_exceeded') throw new Error('overflow')
     const parts = list(data.content)
+    recognized = Array.isArray(data.content) || typeof data.stop_reason === 'string'
     if (data.stop_reason === 'refusal' || parts.some((p) => p.type === 'refusal')) throw new Error('withheld')
     truncated = data.stop_reason === 'max_tokens'
     text = parts
@@ -257,6 +302,7 @@ function parse(protocol: Protocol, model: string, status: number, body: string):
     const parts = list(data.output)
       .filter((p) => p.type === 'message')
       .flatMap((p) => list(p.content))
+    recognized = Array.isArray(data.output) || typeof data.status === 'string' || typeof data.output_text === 'string'
     if (reason === 'content_filter' || parts.some((p) => p.type === 'refusal')) throw new Error('withheld')
     truncated = data.status === 'incomplete' && reason === 'max_output_tokens'
     if (data.status && data.status !== 'completed' && !truncated) {
@@ -273,7 +319,9 @@ function parse(protocol: Protocol, model: string, status: number, body: string):
     output = count(usage.output_tokens)
     cached = count(record(usage.input_tokens_details).cached_tokens)
   } else {
-    const choice = list(data.choices)[0]
+    const choices = list(data.choices)
+    const choice = choices[0]
+    recognized = Array.isArray(data.choices) && choices.length > 0
     const { content, refusal } = record(choice?.message)
     const parts = list(content)
     if (refusal || choice?.finish_reason === 'content_filter' || parts.some((p) => p.type === 'refusal'))
@@ -295,6 +343,13 @@ function parse(protocol: Protocol, model: string, status: number, body: string):
     )
   }
   if (!text.trim()) {
+    if (recognized) {
+      debug(`provider.${protocol}`, 'empty_response')
+      const meta: { truncated?: boolean; usage?: Advice['usage'] } = {}
+      if (truncated) meta.truncated = true
+      if (usageReported) meta.usage = { input, output, cached }
+      throw Object.assign(new Error('empty_response'), meta)
+    }
     debug(`provider.${protocol}`, 'parse_failed')
     throw new Error('failed')
   }
@@ -310,6 +365,7 @@ export async function request(
   key: string,
   prompt: Prompt,
   signal: AbortSignal,
+  options?: RequestOptions,
 ): Promise<Advice> {
   const { protocol } = provider
   const modelId = model.id
@@ -318,7 +374,7 @@ export async function request(
     signal.throwIfAborted()
     if (!key.trim() || /[\r\n]/.test(key) || !model.id.trim()) throw new Error('unavailable')
     const url = endpoint(provider, model.id)
-    const body = JSON.stringify(payload(provider.protocol, model, effort, prompt))
+    const body = JSON.stringify(payload(provider.protocol, model, effort, prompt, options))
     response = await post(url, auth(provider.protocol, key), body, signal, provider.baseURL)
     signal.throwIfAborted()
   } catch (err) {

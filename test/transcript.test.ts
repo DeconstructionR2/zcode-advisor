@@ -5,6 +5,7 @@ import {
   adviseText,
   description,
   fallback,
+  foreignProse,
   guidance,
   reviewContext,
   reviewText,
@@ -382,6 +383,88 @@ test('outcome notices match their meaning and never echo an unknown error', () =
   assert.match(fallback('context_overflow'), /context window/)
   assert.match(fallback('withheld'), /could not answer/)
   assert.match(fallback('rate_limited'), /rate limit/)
+  assert.match(fallback('empty_response'), /without visible advice/)
+  assert.notEqual(fallback('empty_response'), fallback('provider_error'))
+  assert.match(fallback('non_english'), /session ledger/)
   assert.equal(fallback('untrusted error details'), fallback('provider_error'))
   assert.doesNotMatch(fallback('provider_error'), /untrusted/)
+})
+
+test('foreignProse allows mixed structured advice, pure English and code, while rejecting pure non-English prose', () => {
+  // Mixed >=60% Chinese body with English section headings (matching real large-payload advisor output).
+  const mixedHeadings = [
+    '## 1. Requirements',
+    '',
+    '- "查看跨工作区记忆，看看是否有重复/过时/可精简部分" — **met**: 121 个实际记忆文件已完成全文审计并交付重复簇清单。',
+    '- 用户答 "全套执行" — **mostly met**: 删除 59 份冗余文件并新建 7 份合并文档，但两处自批项未落地。',
+    '',
+    '## 2. Risks',
+    '',
+    '- **hermes-local-agent-footprint.md 未见改写**：计划保留辨析并删除日志，但文件仍声称备份压缩包存在，请立即复核并更新。',
+    '- **死链复查有漏扫**：请运行 `grep -rn "stale-link" ./memories` 确认是否存在残留引用，不要跳过。',
+    '',
+    '## 3. Earlier advice',
+    '',
+    '- 检查全局记忆位置：已核实仅存在项目目录 — acted。',
+  ].join('\n')
+  assert.equal(foreignProse(mixedHeadings), false)
+
+  // Short mixed advice (>65% Chinese, <100 Latin letters) with bold/numbered English section headings.
+  const shortMixedBold = '**1. Requirements**\n- 用户要求修复导出逻辑并补充单测。\n\n**2. Risks**\n- 缺少空数组边界保护，建议先补测试再合入。'
+  const shortMixedNum = '1. **Requirements**\n- 已完成核心修改，但边界条件仍需核对。\n2. **Risks**\n- 配置文件在缺失字段时可能报错，请补充回归用例。'
+  assert.equal(foreignProse(shortMixedBold), false)
+  assert.equal(foreignProse(shortMixedNum), false)
+
+  // Mixed proactive/final review without section headings: >=60% Chinese with >=100 Latin letters,
+  // and shorter bilingual review with about 50% Latin prose after backtick stripping.
+  const mixedNoHeading =
+    'Check `src/core/consultation.ts` and `src/core/provider-client.ts` before shipping: ' +
+    'Ensure `fallbackEffort` preserves same-model distinctness and verify `retryPlan` handles `empty_response` cleanly. ' +
+    '当前实现虽然覆盖了主要错误分支，但在高并发场景下仍需要确认租约校验、超时中断、以及用量统计汇总不会在重试路径中发生重复计数或丢失记录的问题，请补齐对应单元测试与端到端回归验证。'
+  const mixedNoHeadingLong =
+    'Verify the retry lease guard, combined token usage accounting, and timeout cancellation behavior across both attempts before shipping this change to users. ' +
+    '当前实现虽然覆盖了主要错误分支，但在高并发场景下仍需要确认租约校验、超时中断、以及用量统计汇总不会在重试路径中发生重复计数或丢失记录的问题，同时还需要在真实大上下文中文会话中核对提示词缓存前缀是否保持稳定、尾部英文提醒是否生效、以及失败后的账本脱敏原文展示是否与交互规范完全一致，请补齐对应单元测试与端到端回归验证。'
+  assert.equal(foreignProse(mixedNoHeading), false)
+  assert.equal(foreignProse(mixedNoHeadingLong), false)
+
+  // Pure English and pure code/quoted replies stay allowed.
+  assert.equal(foreignProse('Check the null boundary in `src/core/config.ts` before merging.'), false)
+  assert.equal(foreignProse('```ts\n// 这是中文注释\nconst 结果 = 1\n```'), false)
+  assert.equal(foreignProse('`中文标识符` "纯引用内容"'), false)
+  assert.equal(foreignProse('NO_CONCERNS'), false)
+
+  // Pure non-English prose, stray acronyms, and headings hidden inside code fences stay rejected.
+  assert.equal(foreignProse('这段回复完全是中文，没有按照英文输出规则返回结果，应当被拦截。'), true)
+  assert.equal(foreignProse('你的 API 配置和 JSON 解析有明显漏洞，必须先补测试再交付给用户。'), true)
+  assert.equal(foreignProse('この実装には重大なバグがあり、テストが不足しています。修正が必要です。'), true)
+  assert.equal(
+    foreignProse('```md\n## 1. Requirements\n```\n这段回复把标题放进代码块，正文完全是中文，仍应被拦截。'),
+    true,
+  )
+})
+
+test('serialize respects custom maxOutputTokens reserve without changing default behavior', () => {
+  const big = session(
+    task,
+    reply('m1', 'a'.repeat(60_000)),
+    reply('m2', 'b'.repeat(60_000)),
+    reply('last', 'Done.'),
+  )
+  const def = serialize(big, { ...options, contextWindow: 64_000 })
+  const raised = serialize(big, { ...options, contextWindow: 64_000, maxOutputTokens: 32_768 })
+  assert.equal(def.overflow, false)
+  assert.equal(raised.overflow, false)
+  // Default reserves 18,432 capped at 16,000 on 64k; on 128k, 32768+2048 reserves 32,000 vs 18,432.
+  const medium = session(
+    task,
+    reply('a', 'x'.repeat(280_000)),
+    reply('b', 'y'.repeat(30_000)),
+    reply('last', 'Done.'),
+  )
+  const on128Default = serialize(medium, { ...options, contextWindow: 128_000 })
+  const on128HighOut = serialize(medium, { ...options, contextWindow: 128_000, maxOutputTokens: 32_768 })
+  assert.equal(on128Default.overflow, false)
+  assert.equal(on128HighOut.overflow, false)
+  assert.ok(body(on128Default).includes('x'.repeat(100)))
+  assert.match(body(on128HighOut), /\[omitted 1 messages\]/)
 })

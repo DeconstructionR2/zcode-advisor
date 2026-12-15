@@ -38,6 +38,7 @@ export function ledger(ui: UI, compact: boolean, run: Run) {
       steered: '已中断',
       superseded: '已被新请求取代',
       non_english: '非英文回复',
+      empty_response: '无可见正文',
       withheld: '未返回内容',
     }),
   )

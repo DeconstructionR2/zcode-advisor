@@ -216,7 +216,7 @@ function legacy(id: string, p: Row): Candidate | undefined {
     const model = providerSchema.shape.models.element.safeParse({
       id: modelId,
       ...(name && { name }),
-      contextWindow: row(m.limit).context ?? m.contextWindow ?? 200_000,
+      contextWindow: row(m.limit).context ?? m.contextWindow ?? 128_000,
       supportsImages: strings(row(m.modalities).input).includes('image'),
       efforts:
         m.reasoning === false || reasoning.enabled === false ? [] : efforts(variants, row(reasoning.aliases)),
@@ -302,7 +302,7 @@ function modelRules(builtin: Row, personal: Row) {
       ...exact.filter((r) => r.providerId === p.id && r.modelId === id),
     ]
     let enabled = true,
-      contextWindow = fallback?.contextWindow ?? 200_000,
+      contextWindow = fallback?.contextWindow ?? 128_000,
       supportsImages = fallback?.supportsImages ?? false
     let values: string[] = fallback?.efforts ?? [],
       map = '',
