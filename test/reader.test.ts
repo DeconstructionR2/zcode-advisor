@@ -770,6 +770,15 @@ test('media data URLs are replaced in one linear pass, even behind a long parame
     JSON.parse(redactMediaDataUrls('{"url":"data:image/png;charset=\\"utf-8\\";base64,SGVsbG8=","keep":1}')),
     { url: '[media omitted]', keep: 1 },
   )
+  // Double-encoded JSON and escaped inner quotes in MIME parameters stay valid and redacted.
+  const doubleMedia = JSON.stringify({ payload: JSON.stringify({ url: 'data:image/png;base64,SGVsbG8=', keep: 1 }), ok: true })
+  const redactedDoubleMedia = redactMediaDataUrls(doubleMedia)
+  assert.equal(redactedDoubleMedia.includes('SGVsbG8='), false)
+  const parsedOuterMedia = JSON.parse(redactedDoubleMedia) as { payload: string; ok: boolean }
+  assert.equal(parsedOuterMedia.ok, true)
+  assert.deepEqual(JSON.parse(parsedOuterMedia.payload), { url: '[media omitted]', keep: 1 })
+  const escapedInnerParam = JSON.stringify({ url: 'data:image/png;a="x\\"y";base64,SGVsbG8=', keep: 1 })
+  assert.deepEqual(JSON.parse(redactMediaDataUrls(escapedInnerParam)), { url: '[media omitted]', keep: 1 })
 })
 
 test('credential redaction covers JSON-escaped quotes, URL user info and listed schemes', () => {
@@ -900,6 +909,26 @@ test('credential redaction covers JSON-escaped quotes, URL user info and listed 
       { h: `${auth}: OAuth `, tail: 'KEEP' },
     ],
     [
+      `{"h":"log: ${auth}: ","tail":"KEEP"}`,
+      { h: `log: ${auth}: `, tail: 'KEEP' },
+    ],
+    [
+      `{"h":"log: ${auth}: Bearer ","tail":"KEEP"}`,
+      { h: `log: ${auth}: Bearer `, tail: 'KEEP' },
+    ],
+    [
+      `{"h":"log: ${auth}: OAuth ","tail":"KEEP"}`,
+      { h: `log: ${auth}: OAuth `, tail: 'KEEP' },
+    ],
+    [
+      `{"h":"log: ${passKey}=","tail":"KEEP"}`,
+      { h: `log: ${passKey}=`, tail: 'KEEP' },
+    ],
+    [
+      `{\n  "h": "sent ${proxyAuth}: Digest ",\n  "tail": "KEEP"\n}`,
+      { h: `sent ${proxyAuth}: Digest `, tail: 'KEEP' },
+    ],
+    [
       `{"${passKey}":null,"tail":"KEEP"}`,
       { [passKey]: '[REDACTED]', tail: 'KEEP' },
     ],
@@ -929,6 +958,10 @@ test('credential redaction covers JSON-escaped quotes, URL user info and listed 
     { h: `${auth}: Basic ${basicToken}`, tail: 1 },
     { h: `${auth}: OAuth oauth_token="x1", oauth_signature="${basicToken}"`, tail: 1 },
     { h: `${auth}: AWS4-HMAC-SHA256 Credential=${basicToken}/1, Signature=${basicToken}`, tail: 1 },
+    { [auth.toLowerCase()]: `OAuth oauth_token="x1", oauth_signature="${basicToken}"`, tail: 1 },
+    { [passKey]: `pre"${basicToken}"post`, tail: 1 },
+    { [lowerKey]: `sk-"quoted"-${basicToken}`, tail: 1 },
+    { h: `hdr: ${proxyAuth}: Basic `, tail: 1 },
     { [passKey]: null, tail: 1 },
     { [passKey]: { x: basicToken }, tail: 1 },
   ]) {
@@ -940,6 +973,42 @@ test('credential redaction covers JSON-escaped quotes, URL user info and listed 
     const parsedInner = JSON.parse(parsedOuter.payload) as Record<string, unknown>
     assert.equal(parsedInner.tail, 1)
   }
+  // Parameterized schemes inside malformed or unescaped-quote logs fail closed
+  // rather than stopping early and leaking trailing parameters.
+  for (const text of [
+    `"${auth}: Digest realm="api", response="${basicToken}""`,
+    `"${auth}: Digest realm=" x", response="${basicToken}""`,
+    `msg="sent ${auth}: OAuth token=":foo", oauth_signature="${basicToken}"`,
+    `msg="sent ${auth}: Digest realm=",", response="${basicToken}"`,
+    `msg="sent ${auth}: OAuth token="}a", oauth_signature="${basicToken}"`,
+    `msg="sent ${auth}: OAuth token=",true_secret="${basicToken}"`,
+  ]) {
+    const out = redactCredentials(text)
+    assert.equal(out.includes(basicToken), false, text)
+  }
+  assert.equal(
+    redactCredentials(`curl -H "${auth}: OAuth oauth_token=${escaped('x1')}, oauth_signature=${escaped(basicToken)}" https://api.example.com`),
+    `curl -H "${auth}: OAuth [REDACTED]" https://api.example.com`,
+  )
+  // JSON-escaped newlines and tabs before credentials still count as boundaries,
+  // while an escaped backslash followed by 'n' (e.g. a Windows path) does not.
+  for (const log of [
+    `line1\n${passKey}=${basicToken}`,
+    `line1\t${lowerKey}=${basicToken}`,
+    `line1\n${auth}: OAuth oauth_token="x1", oauth_signature="${basicToken}"`,
+    `line1\r\nBearer ${basicToken}`,
+  ]) {
+    const single = JSON.stringify({ log, tail: 'KEEP' })
+    const singleOut = redactCredentials(single)
+    assert.equal(singleOut.includes(basicToken), false, single)
+    assert.equal((JSON.parse(singleOut) as { tail: string }).tail, 'KEEP')
+    const dbl = JSON.stringify({ payload: single, keep: true })
+    const dblOut = redactCredentials(dbl)
+    assert.equal(dblOut.includes(basicToken), false, dbl)
+    assert.equal((JSON.parse((JSON.parse(dblOut) as { payload: string }).payload) as { tail: string }).tail, 'KEEP')
+  }
+  const winPath = JSON.stringify({ path: `C:\\n${passKey}=keep_word`, tail: 'KEEP' })
+  assert.equal(redactCredentials(winPath), winPath)
   for (const text of [
     escaped(passKey) + ':' + escaped(multi),
     `${passKey}="${multi}`,
@@ -950,6 +1019,15 @@ test('credential redaction covers JSON-escaped quotes, URL user info and listed 
     const out = redactCredentials(text)
     assert.ok(performance.now() - started < 500)
     assert.equal(out.includes(multi) || out.includes('x'.repeat(100)), false)
+  }
+  // Container scanning stays linear on minified JSON arrays and repeated escaped containers.
+  for (const text of [
+    '[' + Array.from({ length: 20_000 }, () => `{"${passKey}":{}}`).join(',') + ']',
+    `"{${escaped(passKey)}:{`.repeat(20_000),
+  ]) {
+    const started = performance.now()
+    redactCredentials(text)
+    assert.ok(performance.now() - started < 500, `linear scan exceeded budget (${text.length} chars)`)
   }
 })
 

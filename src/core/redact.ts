@@ -11,15 +11,17 @@ const KEYS = String.raw`api[_-]?key|access[_-]?token|proxy[_-]?authorization|aut
 const TOKEN_SCHEMES = String.raw`(?:Bearer|Basic|Token|Api[_-]?Key|Negotiate|NTLM|SharedKey|DPoP)`
 const PARAMETERIZED = String.raw`(?:Digest|OAuth|Hawk|AWS4-HMAC-SHA256)`
 const AUTH = String.raw`(?:${TOKEN_SCHEMES}|${PARAMETERIZED})`
-// Inside a JSON string or source code a quote is still escaped (\" or \'). One
-// level is recognized: the backslash stays with its quote, and the closing quote
-// of a complete value is left in place. There the next escaped quote ends the
-// value again; in plain text an escaped quote belongs to the value.
+// Inside a JSON string or source code a quote is still escaped (\" or \'). Both
+// single-escaped and double-encoded JSON strings (\\\" and \\\\) are recognized:
+// the backslash stays with its quote, and the closing quote of a complete value
+// is left in place.
 function quoted(consume = false) {
   const close = (quote: string) => (consume ? quote : `(?=${quote})`)
   const escaped = String.raw`\\"`
   const escapedSingle = String.raw`\\'`
-  return String.raw`(?:"(?:[^"\\\r\n]|\\.)*${close('"')}|'(?:[^'\\\r\n]|\\.)*${close("'")})|(?:\\(?:"(?:[^"\\\r\n]|\\[^"\r\n])*${close(escaped)}|'(?:[^'\\\r\n]|\\[^'\r\n])*${close(escapedSingle)}))`
+  const escapedDoubleBody = String.raw`(?:[^"\\\r\n]|\\\\\\\\|\\\\\\"|\\\\(?![\\"])|\\[^"\\\r\n])*`
+  const escapedSingleBody = String.raw`(?:[^'\\\r\n]|\\\\\\\\|\\\\\\'|\\\\(?![\\'])|\\[^'\\\r\n])*`
+  return String.raw`(?:"(?:[^"\\\r\n]|\\.)*${close('"')}|'(?:[^'\\\r\n]|\\.)*${close("'")})|(?:\\(?:"${escapedDoubleBody}${close(escaped)}|'${escapedSingleBody}${close(escapedSingle)}))`
 }
 // Only a complete escaped value is recognized. An escaped quote that nothing
 // closes may belong to the text of another value, so it is never taken for the
@@ -28,13 +30,17 @@ const UNCLOSED = String.raw`"[^"\r\n]+|'[^'\r\n]+`
 // One bare value: everything up to the next whitespace, delimiter, or an
 // escaped closing quote (\" or \') at the end of a JSON-escaped string.
 const BARE = String.raw`(?:[^\s,"'\`}\\]|\\\\|\\(?![\"'\\]))+`
+// Allow credential keys and Bearer right after JSON-escaped whitespace (\n, \r,
+// \t); the caller verifies backslash parity so \\n in a path is not treated as
+// a newline escape.
+const BOUNDARY = String.raw`(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))`
 
 const digestHead = new RegExp(
-  String.raw`(?<![A-Za-z0-9])(?<prefix>(?<open>\\?["']?)(?:proxy[_-]?authorization|authorization)(?<close>\\?["']?)\s*[:=]\s*)(?:(?<quoted>${quoted()})|(?<unclosed>${UNCLOSED})|(?<scheme>${PARAMETERIZED}\s+))`,
+  String.raw`${BOUNDARY}(?<prefix>(?<open>\\?["']?)(?:proxy[_-]?authorization|authorization)(?<close>\\?["']?)\s*[:=]\s*)(?:(?<quoted>${quoted()})|(?<unclosed>${UNCLOSED})|(?<scheme>${PARAMETERIZED}\s+))`,
   'gi',
 )
 const namedHead = new RegExp(
-  String.raw`(?<![A-Za-z0-9])(?<prefix>(?<open>\\?["']?)(?:${KEYS})(?<close>\\?["']?)\s*(?<sep>[:=])\s*)`,
+  String.raw`${BOUNDARY}(?<prefix>(?<open>\\?["']?)(?:${KEYS})(?<close>\\?["']?)\s*(?<sep>[:=])\s*)`,
   'gi',
 )
 const quotedAt = new RegExp(quoted(), 'y')
@@ -42,7 +48,7 @@ const quotedConsumeAt = new RegExp(quoted(true), 'y')
 const unclosedAt = new RegExp(UNCLOSED, 'y')
 const authSchemeAt = new RegExp(String.raw`${AUTH}\s+`, 'iy')
 const bareAt = new RegExp(BARE, 'y')
-const bearer = new RegExp(String.raw`(?<![A-Za-z0-9])(?<scheme>Bearer\s+)(?<token>${BARE})`, 'gi')
+const bearer = new RegExp(String.raw`${BOUNDARY}(?<scheme>Bearer\s+)(?<token>${BARE})`, 'gi')
 // Only a URL with an explicit scheme carries credentials in front of its host.
 // Everything up to the last `@` of the run belongs to them, as a URL parser sees it.
 const userinfo =
@@ -52,6 +58,62 @@ function lineEnd(text: string, from: number): number {
   let i = from
   while (i < text.length && text[i] !== '\r' && text[i] !== '\n') i++
   return i
+}
+
+function validBoundary(text: string, index: number, inEscapedDouble: boolean): boolean {
+  if (index === 0) return true
+  const prev = text[index - 1]
+  if (!/[A-Za-z0-9]/.test(prev)) return true
+  if (prev !== 'n' && prev !== 'r' && prev !== 't') return false
+  let slashes = 0
+  for (let i = index - 2; i >= 0 && text[i] === '\\'; i--) slashes++
+  return (slashes & 1) === 1 || (inEscapedDouble && (slashes & 3) === 2)
+}
+
+function createQuoteTracker(text: string) {
+  let cursor = 0
+  let inDouble = false
+  let inEscapedDouble = false
+  return {
+    advance(to: number) {
+      while (cursor < to) {
+        const ch = text[cursor]
+        if (ch === '\r' || ch === '\n') {
+          inDouble = false
+          inEscapedDouble = false
+          cursor++
+        } else if (ch === '"') {
+          inDouble = !inDouble
+          if (!inDouble) inEscapedDouble = false
+          cursor++
+        } else if (inDouble && ch === '\\') {
+          if (cursor + 1 < to && text[cursor + 1] === '"') {
+            inEscapedDouble = !inEscapedDouble
+            cursor += 2
+          } else if (
+            cursor + 3 < to &&
+            text[cursor + 1] === '\\' &&
+            text[cursor + 2] === '\\' &&
+            (text[cursor + 3] === '"' || text[cursor + 3] === '\\')
+          ) {
+            cursor += 4
+          } else if (cursor + 1 < to && text[cursor + 1] !== '\r' && text[cursor + 1] !== '\n') {
+            cursor += 2
+          } else {
+            cursor++
+          }
+        } else {
+          cursor++
+        }
+      }
+    },
+    get inDouble() {
+      return inDouble
+    },
+    get inEscapedDouble() {
+      return inEscapedDouble
+    },
+  }
 }
 
 // Scan to the end of an enclosing quoted string on the same line, leaving its
@@ -81,12 +143,92 @@ function scanQuotedEnd(text: string, from: number, quote: '"' | "'", escaped: bo
   return i
 }
 
-function isJsonBoundaryAfter(text: string, afterQuote: number): boolean {
-  let j = afterQuote
+function skipHorizontal(text: string, at: number): number {
+  let j = at
   while (j < text.length && (text[j] === ' ' || text[j] === '\t')) j++
+  return j
+}
+
+// Verify that `afterQuote` sits at a legal continuation of a JSON string value
+// (not an unescaped quote inside a plain log line such as token=":x" or realm=",").
+function isJsonValueBoundaryAfter(text: string, afterQuote: number, escaped: boolean): boolean {
+  const j = skipHorizontal(text, afterQuote)
   if (j >= text.length) return true
   const ch = text[j]
-  return ch === ',' || ch === '}' || ch === ']' || ch === ':' || ch === '\r' || ch === '\n'
+  if (ch === '\r' || ch === '\n') return true
+  if (escaped && ch === '"') return true
+  if (ch === '}' || ch === ']') {
+    const next = skipHorizontal(text, j + 1)
+    if (next >= text.length) return true
+    const c = text[next]
+    return c === ',' || c === '}' || c === ']' || c === '\r' || c === '\n' || (escaped && c === '"')
+  }
+  if (ch !== ',') return false
+  const next = skipHorizontal(text, j + 1)
+  if (next >= text.length) return true
+  const c = text[next]
+  if (c === '\r' || c === '\n' || c === '{' || c === '[') return true
+  if (c === '-' || (c >= '0' && c <= '9')) {
+    const num = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/.exec(text.slice(next, next + 64))
+    if (num) {
+      const after = text[next + num[0].length]
+      if (!after || /[\s,}\]\r\n]/.test(after) || (escaped && after === '"')) return true
+    }
+    return false
+  }
+  for (const lit of ['true', 'false', 'null']) {
+    if (text.startsWith(lit, next)) {
+      const after = text[next + lit.length]
+      if (!after || /[\s,}\]\r\n]/.test(after) || (escaped && after === '"')) return true
+    }
+  }
+  if (!escaped && c === '"') {
+    const close = scanQuotedEnd(text, next + 1, '"', false)
+    if (text[close] !== '"') return false
+    const after = skipHorizontal(text, close + 1)
+    if (after >= text.length) return true
+    const tail = text[after]
+    return tail === ':' || tail === ',' || tail === ']' || tail === '\r' || tail === '\n'
+  }
+  if (escaped && c === '\\' && text[next + 1] === '"') {
+    const close = scanQuotedEnd(text, next + 2, '"', true)
+    if (text[close] !== '\\' || text[close + 1] !== '"') return false
+    const after = skipHorizontal(text, close + 2)
+    if (after >= text.length) return true
+    const tail = text[after]
+    return tail === ':' || tail === ',' || tail === ']' || tail === '"' || tail === '\r' || tail === '\n'
+  }
+  return false
+}
+
+function isClosingStringQuote(
+  text: string,
+  at: number,
+  tracker: ReturnType<typeof createQuoteTracker>,
+): boolean {
+  if (tracker.inEscapedDouble) {
+    return text[at] === '\\' && text[at + 1] === '"' && isJsonValueBoundaryAfter(text, at + 2, true)
+  }
+  if (tracker.inDouble) {
+    return text[at] === '"' && isJsonValueBoundaryAfter(text, at + 1, false)
+  }
+  return false
+}
+
+function isClosedEnclosingDouble(text: string, valStart: number, end: number): boolean {
+  if (text[end] !== '"') return false
+  if (isJsonValueBoundaryAfter(text, end + 1, false)) return true
+  // An unescaped quote immediately after `key=` inside a non-JSON line opens a
+  // parameter value (e.g. `realm=" x", response="..."`), not the outer string.
+  if (/(?:^|[\s,])[\w.-]+=$/.test(text.slice(valStart, end))) return false
+  const next = text[end + 1]
+  if (next === undefined || next === '\r' || next === '\n' || next === ')') return true
+  if (next === ' ' || next === '\t') {
+    const after = skipHorizontal(text, end + 1)
+    const c = text[after]
+    return c === undefined || c === '\r' || c === '\n' || (c !== '"' && c !== ',' && c !== ':')
+  }
+  return false
 }
 
 function scanJsonContainer(
@@ -96,41 +238,61 @@ function scanJsonContainer(
   multiLineBudget: number,
 ): { end: number; spent: number } {
   const stack: string[] = [text[from] === '{' ? '}' : ']']
-  const firstLine = lineEnd(text, from)
-  const limit = multiLineBudget > 0 ? text.length : firstLine
   let i = from + 1
-  while (i < limit) {
+  let crossed = false
+  let spent = 0
+  const max = text.length
+  while (i < max) {
     const ch = text[i]
+    if (ch === '\r' || ch === '\n') {
+      if (escaped || multiLineBudget <= 0) return { end: -1, spent }
+      crossed = true
+      spent++
+      if (spent >= multiLineBudget) return { end: -1, spent }
+      i++
+      continue
+    }
+    if (crossed) {
+      spent++
+      if (spent >= multiLineBudget) return { end: -1, spent }
+    }
     if (!escaped) {
       if (ch === '"') {
         i++
-        while (i < limit) {
+        while (i < max) {
           const inner = text[i]
           if (inner === '"') {
             i++
+            if (crossed) spent++
             break
           }
-          if (inner === '\r' || inner === '\n') return { end: -1, spent: Math.max(0, i - firstLine) }
-          if (inner === '\\') i += 2
-          else i++
+          if (inner === '\r' || inner === '\n') return { end: -1, spent }
+          if (inner === '\\' && i + 1 < max && text[i + 1] !== '\r' && text[i + 1] !== '\n') {
+            i += 2
+            if (crossed) spent += 2
+          } else {
+            i++
+            if (crossed) spent++
+          }
+          if (crossed && spent >= multiLineBudget) return { end: -1, spent }
         }
         continue
       }
     } else {
-      if (ch === '\r' || ch === '\n' || ch === '"') return { end: -1, spent: Math.max(0, i - firstLine) }
+      if (ch === '"') return { end: -1, spent }
       if (ch === '\\' && text[i + 1] === '"') {
         i = scanQuotedEnd(text, i + 2, '"', true)
         if (text[i] === '\\' && text[i + 1] === '"') {
           i += 2
           continue
         }
-        return { end: -1, spent: Math.max(0, i - firstLine) }
+        return { end: -1, spent }
       }
     }
     if (ch === '{') stack.push('}')
     else if (ch === '[') stack.push(']')
     else if (ch === '}' || ch === ']') {
-      if (stack[stack.length - 1] !== ch) return { end: -1, spent: Math.max(0, i - firstLine) }
+      if (stack[stack.length - 1] !== ch) return { end: -1, spent }
       stack.pop()
       i++
       if (stack.length === 0) return { end: i, spent: 0 }
@@ -138,7 +300,7 @@ function scanJsonContainer(
     }
     i++
   }
-  return { end: -1, spent: Math.max(0, i - firstLine) }
+  return { end: -1, spent }
 }
 
 function redactQuoted(prefix: string, value: string, unclosed: boolean): string {
@@ -152,41 +314,13 @@ function redactParameterized(text: string): string {
   digestHead.lastIndex = 0
   let out = ''
   let copied = 0
-  let quoteCursor = 0
-  let inDouble = false
-  let inEscapedDouble = false
-  const advanceQuotes = (to: number) => {
-    while (quoteCursor < to) {
-      const ch = text[quoteCursor]
-      if (ch === '\r' || ch === '\n') {
-        inDouble = false
-        inEscapedDouble = false
-        quoteCursor++
-      } else if (ch === '"') {
-        inDouble = !inDouble
-        if (!inDouble) inEscapedDouble = false
-        quoteCursor++
-      } else if (inDouble && ch === '\\') {
-        if (text[quoteCursor + 1] === '"') {
-          inEscapedDouble = !inEscapedDouble
-          quoteCursor += 2
-        } else if (
-          text[quoteCursor + 1] === '\\' &&
-          text[quoteCursor + 2] === '\\' &&
-          (text[quoteCursor + 3] === '"' || text[quoteCursor + 3] === '\\')
-        ) {
-          quoteCursor += 4
-        } else if (quoteCursor + 1 < to && text[quoteCursor + 1] !== '\r' && text[quoteCursor + 1] !== '\n') {
-          quoteCursor += 2
-        } else {
-          quoteCursor++
-        }
-      } else {
-        quoteCursor++
-      }
-    }
-  }
+  const tracker = createQuoteTracker(text)
   for (let match = digestHead.exec(text); match; match = digestHead.exec(text)) {
+    tracker.advance(match.index)
+    if (!validBoundary(text, match.index, tracker.inEscapedDouble)) {
+      digestHead.lastIndex = match.index + 1
+      continue
+    }
     const groups = match.groups!
     const prefix = groups.prefix ?? ''
     const open = groups.open ?? ''
@@ -194,8 +328,9 @@ function redactParameterized(text: string): string {
     const enclosing = open && !close ? open : ''
     if (groups.quoted || groups.unclosed) {
       const value = groups.quoted ?? groups.unclosed!
-      if (enclosing && value.startsWith(enclosing)) {
-        digestHead.lastIndex = match.index + prefix.length
+      const valAt = match.index + prefix.length
+      if ((enclosing && value.startsWith(enclosing)) || (!enclosing && isClosingStringQuote(text, valAt, tracker))) {
+        digestHead.lastIndex = valAt
         continue
       }
       out += text.slice(copied, match.index) + redactQuoted(prefix, value, !!groups.unclosed)
@@ -204,21 +339,26 @@ function redactParameterized(text: string): string {
     }
     const scheme = groups.scheme ?? ''
     const valStart = digestHead.lastIndex
-    let valEnd: number
+    let valEnd = -1
     if (enclosing) {
       const escaped = open.startsWith('\\')
       const quote = (escaped ? open[1] : open) as '"' | "'"
-      valEnd = scanQuotedEnd(text, valStart, quote, escaped)
-    } else {
-      advanceQuotes(match.index)
-      valEnd = -1
-      if (inEscapedDouble) {
-        const end = scanQuotedEnd(text, valStart, '"', true)
-        if (text[end] === '\\' && text[end + 1] === '"' && isJsonBoundaryAfter(text, end + 2)) valEnd = end
+      const end = scanQuotedEnd(text, valStart, quote, escaped)
+      if (quote === "'") valEnd = end
+      else if (escaped) {
+        if (text[end] === '\\' && text[end + 1] === '"' && isJsonValueBoundaryAfter(text, end + 2, true)) valEnd = end
+      } else if (isClosedEnclosingDouble(text, valStart, end)) {
+        valEnd = end
       }
-      if (valEnd < 0 && inDouble) {
+      if (valEnd < 0) valEnd = lineEnd(text, valStart)
+    } else {
+      if (tracker.inEscapedDouble) {
+        const end = scanQuotedEnd(text, valStart, '"', true)
+        if (text[end] === '\\' && text[end + 1] === '"' && isJsonValueBoundaryAfter(text, end + 2, true)) valEnd = end
+      }
+      if (valEnd < 0 && tracker.inDouble) {
         const end = scanQuotedEnd(text, valStart, '"', false)
-        if (text[end] === '"' && isJsonBoundaryAfter(text, end + 1)) valEnd = end
+        if (text[end] === '"' && isJsonValueBoundaryAfter(text, end + 1, false)) valEnd = end
       }
       if (valEnd < 0) valEnd = lineEnd(text, valStart)
     }
@@ -239,7 +379,13 @@ function redactNamed(text: string): string {
   let out = ''
   let copied = 0
   let multiLineBudget = Math.max(4096, text.length)
+  const tracker = createQuoteTracker(text)
   for (let match = namedHead.exec(text); match; match = namedHead.exec(text)) {
+    tracker.advance(match.index)
+    if (!validBoundary(text, match.index, tracker.inEscapedDouble)) {
+      namedHead.lastIndex = match.index + 1
+      continue
+    }
     const groups = match.groups!
     const prefix = groups.prefix ?? ''
     const open = groups.open ?? ''
@@ -250,6 +396,7 @@ function redactNamed(text: string): string {
     const enclosing = open && !close ? open : ''
 
     if (enclosing && text.startsWith(enclosing, valStart)) continue
+    if (!enclosing && isClosingStringQuote(text, valStart, tracker)) continue
 
     const q = matchSticky(quotedAt, text, valStart)
     if (q) {
@@ -281,6 +428,7 @@ function redactNamed(text: string): string {
     if (schemeMatch) {
       const afterStart = valStart + schemeMatch[0].length
       if (enclosing && text.startsWith(enclosing, afterStart)) continue
+      if (!enclosing && isClosingStringQuote(text, afterStart, tracker)) continue
       const after =
         matchSticky(quotedConsumeAt, text, afterStart) ??
         matchSticky(unclosedAt, text, afterStart) ??
@@ -304,6 +452,23 @@ function redactNamed(text: string): string {
   return copied ? out + text.slice(copied) : text
 }
 
+function redactBearer(text: string): string {
+  bearer.lastIndex = 0
+  let out = ''
+  let copied = 0
+  const tracker = createQuoteTracker(text)
+  for (let match = bearer.exec(text); match; match = bearer.exec(text)) {
+    tracker.advance(match.index)
+    if (!validBoundary(text, match.index, tracker.inEscapedDouble)) {
+      bearer.lastIndex = match.index + 1
+      continue
+    }
+    out += text.slice(copied, match.index) + `${match.groups?.scheme ?? 'Bearer '}[REDACTED]`
+    copied = bearer.lastIndex
+  }
+  return copied ? out + text.slice(copied) : text
+}
+
 function replaceGroups(
   pattern: RegExp,
   text: string,
@@ -320,16 +485,16 @@ export function redactCredentials(text: string): string {
   if (!text) return text
   let output = redactParameterized(text)
   output = redactNamed(output)
-  output = replaceGroups(bearer, output, (groups) => `${groups.scheme ?? 'Bearer '}[REDACTED]`)
+  output = redactBearer(output)
   return replaceGroups(userinfo, output, (groups) => `${groups.scheme}[REDACTED]@`)
 }
 
 const dataUrlStart = /data:/gi
 const dataUrlType = /[\w.+/-]+/y
 const dataUrlParam =
-  /;[\w.+-]+=(?:"(?:[^"\\\r\n,]|\\[^,\r\n])*"|\\"(?:[^"\\\r\n,]|\\[^"\r\n,])*\\"|[^;\s,"'<>)]+)/y
+  /;[\w.+-]+=(?:"(?:[^"\\\r\n,]|\\[^,\r\n])*"|\\"(?:[^"\\\r\n,]|\\\\\\\\|\\\\\\"|\\\\(?![\\"\r\n,])|\\[^"\\\r\n,])*\\"|[^;\s,"'<>)]+)/y
 const dataUrlBase64 = /;base64,/iy
-const dataUrlPayload = /[^\s"'<>)]*/y
+const dataUrlPayload = /(?:[^\s"'<>\)\\]|\\\\|\\(?![\"'\\]))*/y
 
 // Run a sticky pattern at one offset; -1 when it does not match there.
 function reach(pattern: RegExp, text: string, at: number): number {

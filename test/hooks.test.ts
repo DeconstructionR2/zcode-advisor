@@ -1252,3 +1252,119 @@ test('aborting during post-response lock retry cancels the consultation instead 
   assert.equal(store.history('a')[0]?.outcome, 'cancelled')
   assert.equal(store.state('a').busy, undefined)
 })
+
+test('post-response lock retry is interrupted by timeout, lease takeover and fatal watch errors, while finalize still retries after abort', async (t) => {
+  const { engine, user, store } = setup(t, 'proactive')
+  select(store, 'a', { reviewEverySteps: 1, timeoutMs: 120 })
+  await user()
+  const origState = store.state.bind(store)
+  const origUpdate = store.update.bind(store)
+  const busy = () => Object.assign(new Error('database is locked'), { errcode: 5 })
+
+  // 1. Timeout interrupts lock retry promptly without returning or storing the paid answer.
+  let lockReads = 0
+  t.mock.method(store, 'state', (id: string) => {
+    if (!store.db.isTransaction && lockReads > 0) {
+      lockReads--
+      throw busy()
+    }
+    return origState(id)
+  })
+  store.update('a', (s) => { s.steps = 1 })
+  engine.send = async () => {
+    lockReads = 20
+    return { text: 'Paid answer after timeout.', usage: { input: 2, output: 3, cached: 0 }, usageReported: true }
+  }
+  const t0 = performance.now()
+  const timedOut = await consult(engine, 'a', 'proactive')
+  t.mock.restoreAll()
+  assert.ok(performance.now() - t0 < 800)
+  assert.equal(timedOut.outcome, 'timed_out')
+  assert.equal(timedOut.text.includes('Paid answer'), false)
+  assert.equal(store.history('a')[0]?.outcome, 'timed_out')
+  assert.equal(store.history('a')[0]?.hasOriginal, undefined)
+  assert.equal(store.state('a').busy, undefined)
+
+  // 2. Watch detects lease takeover (steered) during retry backoff and drops the paid answer.
+  select(store, 'a', { timeoutMs: 10_000 })
+  store.update('a', (s) => { s.steps = 1 })
+  let calls = 0
+  let active = false
+  t.mock.method(store, 'state', (id: string) => {
+    if (!store.db.isTransaction && active) {
+      calls++
+      if (calls <= 3) throw busy()
+    }
+    return origState(id)
+  })
+  engine.send = async () => {
+    active = true
+    setTimeout(() => {
+      origUpdate('a', (s) => { delete s.busy })
+    }, 120)
+    return { text: 'Paid answer after steering.', usage: { input: 2, output: 3, cached: 0 }, usageReported: true }
+  }
+  const steered = await consult(engine, 'a', 'proactive')
+  assert.equal(steered.outcome, 'steered')
+  assert.equal(steered.text.includes('Paid answer'), false)
+  assert.equal(store.history('a')[0]?.outcome, 'steered')
+  assert.equal(store.history('a')[0]?.hasOriginal, undefined)
+
+  // 3. Watch fatal non-lock error during retry cancels and restores reserved steps/compacted.
+  t.mock.restoreAll()
+  store.update('a', (s) => {
+    s.steps = 2
+    s.compacted = true
+  })
+  let fatalCalls = 0
+  let fatalMode = false
+  t.mock.method(store, 'state', (id: string) => {
+    if (!store.db.isTransaction && fatalMode) {
+      fatalCalls++
+      if (fatalCalls <= 3) throw busy()
+      if (fatalCalls === 4) {
+        fatalMode = false
+        throw new Error('database is not open')
+      }
+    }
+    return origState(id)
+  })
+  engine.send = async () => {
+    fatalMode = true
+    return { text: 'Paid answer after fatal.', usage: { input: 2, output: 3, cached: 0 }, usageReported: true }
+  }
+  const fatalRes = await consult(engine, 'a', 'proactive')
+  assert.equal(fatalRes.outcome, 'cancelled')
+  assert.equal(fatalRes.text.includes('Paid answer'), false)
+  assert.equal(store.state('a').busy, undefined)
+  assert.equal(store.state('a').steps, 2)
+  assert.equal(store.state('a').compacted, true)
+
+  // 4. Finalize still retries through transient SQLITE_BUSY even after caller signal aborts.
+  t.mock.restoreAll()
+  store.update('a', (s) => {
+    s.steps = 4
+    s.compacted = true
+  })
+  let finalizeLocks = 0
+  t.mock.method(store, 'update', (id: string, fn: Parameters<typeof origUpdate>[1]) => {
+    if (finalizeLocks > 0) {
+      finalizeLocks--
+      throw busy()
+    }
+    return origUpdate(id, fn)
+  })
+  const ac = new AbortController()
+  engine.send = async (_p, _m, _e, _k, _pr, sig) => {
+    finalizeLocks = 2
+    ac.abort()
+    sig.throwIfAborted()
+    return { text: 'never', usage: { input: 0, output: 0, cached: 0 } }
+  }
+  const cancelled = await consult(engine, 'a', 'proactive', { signal: ac.signal })
+  assert.equal(cancelled.outcome, 'cancelled')
+  assert.equal(finalizeLocks, 0)
+  assert.equal(store.state('a').busy, undefined)
+  assert.equal(store.state('a').steps, 4)
+  assert.equal(store.state('a').compacted, true)
+})

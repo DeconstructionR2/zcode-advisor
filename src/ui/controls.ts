@@ -296,8 +296,10 @@ export function mount(
           snapshot++
           // A failure reported after an edit belongs to a test that edit ended.
           if (!disposed) {
-            if (version === started && edits === 0) reject('test')
-            else void refresh()
+            if (version === started && edits === 0) {
+              reject('test')
+              if (view?.busy) void refresh()
+            } else void refresh()
           }
         } finally {
           testing--
@@ -311,14 +313,15 @@ export function mount(
       edits++
       test.disabled = true
     }
+    if (action === 'import') importButton.disabled = true
     const work = queue.then(async () => {
       if (disposed) {
         if (action === 'select') pending--
         if (mutating) edits--
+        if (action === 'import') importButton.disabled = false
         return
       }
       if (action === 'state') scheduled = undefined
-      if (action === 'import') importButton.disabled = true
       if (action === 'import') text(status, '正在导入…')
       const seen = snapshot
       try {

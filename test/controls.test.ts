@@ -732,3 +732,113 @@ test('a state poll started during a connection test cannot overwrite its finishe
   assert.equal(root.textContent!.includes('评审中'), false)
   assert.equal(button('测试连通性').disabled, false)
 })
+
+test('a rejected connection test refreshes out of a busy poll snapshot and preserves its error', async (t) => {
+  const view = sample()
+  let failTest!: (reason: Error) => void
+  let stateCalls = 0
+  const { button, refresh, root } = fixture(t, false, view, async (action) => {
+    if (action === 'test') {
+      return new Promise<View>((_done, reject) => {
+        failTest = reject
+      })
+    }
+    if (action === 'state') {
+      stateCalls++
+      // A poll arriving while the test holds state.testing marks the UI busy.
+      if (stateCalls === 2) return { ...structuredClone(view), busy: true }
+    }
+    return structuredClone(view)
+  })
+  await refresh()
+
+  button('测试连通性').click()
+  await settle()
+  await refresh()
+  await settle()
+  assert.match(root.textContent!, /评审中/)
+  assert.equal(button('测试连通性').disabled, true)
+
+  failTest(Error('transport dropped'))
+  await settle()
+  await settle()
+  assert.match(root.textContent!, /操作失败/)
+  assert.equal(root.textContent!.includes('评审中'), false)
+  assert.equal(button('测试连通性').disabled, false)
+})
+
+test('stale history and original reads across a connection test keep their data without relocking busy, and rapid import clicks coalesce', async (t) => {
+  const view = sample()
+  view.history = [
+    {
+      seq: 10,
+      at: 1000,
+      kind: 'tool',
+      outcome: 'advice',
+      duration: 50,
+      text: 'Clipped',
+      hasOriginal: true,
+    },
+  ]
+  view.totals = { calls: 2, duration: 100, input: 10, output: 5, cached: 0, reported: 2 }
+  let finishTest!: (value: View) => void
+  let finishHistory!: (value: View) => void
+  let finishOriginal!: (value: View) => void
+  let finishState!: (value: View) => void
+  let holdNextState = false
+  const { button, calls, refresh, root } = fixture(t, false, view, async (action) => {
+    if (action === 'test') return new Promise<View>((done) => { finishTest = done })
+    if (action === 'history') return new Promise<View>((done) => { finishHistory = done })
+    if (action === 'original') return new Promise<View>((done) => { finishOriginal = done })
+    if (action === 'state' && holdNextState) {
+      holdNextState = false
+      return new Promise<View>((done) => { finishState = done })
+    }
+    return structuredClone(view)
+  })
+  await refresh()
+
+  button('测试连通性').click()
+  await settle()
+  button('加载更早记录').click()
+  await settle()
+  finishTest({ ...structuredClone(view), busy: false, message: '连接成功' })
+  await settle()
+  finishHistory({
+    ...structuredClone(view),
+    busy: true,
+    history: [{ seq: 5, at: 900, kind: 'tool', outcome: 'advice', duration: 30, text: 'Older' }],
+  })
+  await settle()
+  await settle()
+  assert.equal(root.querySelectorAll('li').length, 2)
+  assert.equal(root.textContent!.includes('评审中'), false)
+  assert.equal(button('测试连通性').disabled, false)
+
+  button('测试连通性').click()
+  await settle()
+  button('查看脱敏原文').click()
+  await settle()
+  finishTest({ ...structuredClone(view), busy: false, message: '连接成功' })
+  await settle()
+  finishOriginal({ ...structuredClone(view), busy: true, original: 'Full original text.' })
+  await settle()
+  await settle()
+  assert.match(root.textContent!, /Full original text\./)
+  assert.equal(root.textContent!.includes('评审中'), false)
+  assert.equal(button('测试连通性').disabled, false)
+
+  // Clicking import twice while a poll is in flight disables the button immediately.
+  holdNextState = true
+  const poll = refresh()
+  await settle()
+  const importBtn = button('导入 ZCode 供应商')
+  importBtn.click()
+  assert.equal(importBtn.disabled, true)
+  importBtn.click()
+  finishState(structuredClone(view))
+  await poll
+  await settle()
+  assert.equal(calls.filter(([action]) => action === 'import').length, 1)
+  assert.equal(importBtn.disabled, false)
+})
