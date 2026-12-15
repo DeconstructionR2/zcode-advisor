@@ -223,6 +223,92 @@ test('composer button collapses to icon-only or clamps label when toolbar space 
   assert.equal(signal.style.getPropertyValue('--label-max'), '')
 })
 
+test('composer widget synchronizes tooltip, popover motion origin and rolling trigger label', async (t) => {
+  const dom = new JSDOM(
+    '<main data-session-id="first"><button data-testid="chat-model-select-trigger"></button></main>',
+  )
+  const win = dom.window
+  Object.assign(globalThis, {
+    window: win,
+    document: win.document,
+    HTMLButtonElement: win.HTMLButtonElement,
+    innerWidth: 1200,
+    innerHeight: 800,
+  })
+  const attach = win.HTMLElement.prototype.attachShadow
+  let shadow: ShadowRoot | undefined
+  win.HTMLElement.prototype.attachShadow = function (options) {
+    shadow = attach.call(this, options)
+    return shadow
+  }
+  const bridge = { port: 34345, token: randomBytes(32).toString('hex') }
+  const stream = new ReadableStream<Uint8Array>({ start() {} })
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (String(url).endsWith('/events')) return new Response(stream)
+    return Response.json({
+      selection: { ...defaults, mode: 'hybrid', provider: 'p', model: 'M4', effort: 'high' },
+      providers: [
+        {
+          id: 'p',
+          name: 'P',
+          baseURL: 'https://example.org/v1',
+          protocol: 'chat',
+          hasKey: true,
+          models: [{ id: 'M4', contextWindow: 128000, supportsImages: false, efforts: ['high'] }],
+        },
+      ],
+      eligibility: 'ready',
+      history: [],
+      steps: 0,
+      busy: false,
+    })
+  })
+  t.after(() => {
+    ;(win as any)[Symbol.for('zcode-advisor.installed')]?.dispose()
+    win.close()
+    for (const key of ['window', 'document', 'HTMLButtonElement', 'innerWidth', 'innerHeight'])
+      Reflect.deleteProperty(globalThis, key)
+  })
+  install(bridge, 'v-motion')
+  await wait(25)
+  assert.ok(shadow)
+  const signal = shadow.querySelector<HTMLButtonElement>('#signal')!
+  const pop = shadow.querySelector<HTMLElement>('#popover')!
+  const tip = shadow.querySelector<HTMLElement>('#tooltip')!
+  const badge = signal.querySelector<HTMLSpanElement>('.label-current')!
+  const exit = signal.querySelector<HTMLElement>('.label-exit')!
+  signal.getBoundingClientRect = () => ({ left: 500, top: 700, bottom: 728, width: 120, height: 28 }) as DOMRect
+
+  // Hover opens custom tooltip and suppresses native browser title until leave.
+  assert.equal(signal.title, 'Advisor: M4 · high (Hybrid)')
+  const enter = new win.Event('pointerenter') as PointerEvent
+  Object.defineProperty(enter, 'pointerType', { value: 'mouse' })
+  signal.dispatchEvent(enter)
+  assert.equal(tip.dataset.open, 'true')
+  assert.equal(tip.textContent, 'Advisor: M4 · high (Hybrid)')
+  assert.equal(signal.hasAttribute('title'), false)
+
+  // Opening the popover closes the tooltip, sets top-anchored transform origin, locks width and rolls label.
+  pop.dispatchEvent(Object.assign(new win.Event('toggle'), { newState: 'open' }))
+  assert.equal(tip.dataset.open, 'false')
+  assert.equal(signal.title, 'Advisor: M4 · high (Hybrid)')
+  assert.equal(pop.dataset.side, 'top')
+  assert.match(pop.style.transformOrigin, /\d+px 100%/)
+  assert.equal(signal.style.minWidth, '120px')
+  assert.equal(badge.textContent, '配置顾问')
+  assert.equal(exit.textContent, '顾问 · M4')
+  assert.equal(badge.classList.contains('rolling'), true)
+
+  // Closing the popover restores width and rolls back to the closed label.
+  pop.dispatchEvent(Object.assign(new win.Event('toggle'), { newState: 'closed' }))
+  assert.equal(signal.style.minWidth, '')
+  assert.equal(badge.textContent, '顾问 · M4')
+  assert.equal(exit.textContent, '配置顾问')
+  badge.dispatchEvent(new win.Event('animationend'))
+  assert.equal(badge.classList.contains('rolling'), false)
+  assert.equal(exit.textContent, '')
+})
+
 test('staging starts from an empty tree, so a file dropped from the package never ships again', async (t) => {
   assert.ok(existsSync(root), 'Run `npm run build` before `npm test` (missing dist/marketplace)')
   // Left behind by an earlier build of a previous version.

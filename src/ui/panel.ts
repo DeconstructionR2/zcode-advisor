@@ -16,7 +16,7 @@ let timer: number | undefined
 document.title = '顾问 · ZCode'
 const style = document.createElement('style')
 style.textContent = `
-  :root { color-scheme:light dark; background:var(--color-background-primary, Canvas); color:var(--color-text-primary, CanvasText) }
+  :root { color-scheme:light dark; background:var(--color-background-primary, Canvas); color:var(--color-text-primary, CanvasText); scrollbar-width:thin; scrollbar-color:var(--color-border, var(--color-border-primary, ButtonBorder)) transparent }
   :root[data-theme=dark] { color-scheme:dark }
   :root[data-theme=light] { color-scheme:light }
   body { margin:0; font:var(--font-text-md-size, 14px)/1.5 var(--font-sans, system-ui, sans-serif) }

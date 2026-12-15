@@ -78,17 +78,109 @@ export function mount(
   const picker = select('model')
   const detail = el('p', 'hint')
   const warning = el('p', 'warning')
+  // Fixed seed matching ZCode's ComposerModelMenu so max-effort bubbles drift smoothly without random jumps.
+  const effortBubbles = [
+    { top: 4, size: 2, duration: 2.6, delay: -0.4 },
+    { top: 14, size: 3, duration: 3.2, delay: -2.1 },
+    { top: 8, size: 4, duration: 2.8, delay: -1.1 },
+    { top: 18, size: 2, duration: 3.6, delay: -0.8 },
+    { top: 3, size: 3, duration: 3, delay: -2.5 },
+    { top: 12, size: 2, duration: 3.4, delay: -1.7 },
+    { top: 6, size: 3, duration: 3.1, delay: -0.9 },
+    { top: 17, size: 4, duration: 2.9, delay: -2.3 },
+    { top: 10, size: 2, duration: 3.5, delay: -0.2 },
+    { top: 2, size: 2, duration: 2.7, delay: -1.8 },
+    { top: 15, size: 3, duration: 3.3, delay: -1.2 },
+    { top: 7, size: 4, duration: 3.6, delay: -3.1 },
+  ]
   const slider = input('effort', 'range', '0')
+  slider.className = 'za-slider-range'
   slider.min = '0'
   slider.step = '1'
+  const sliderFill = box('za-slider-fill')
+  const sliderBubbles = box('za-slider-bubbles')
+  sliderBubbles.hidden = true
+  for (const bubble of effortBubbles) {
+    const dot = el('span')
+    dot.style.width = `${bubble.size}px`
+    dot.style.height = `${bubble.size}px`
+    const lane = el('span', 'za-slider-bubble')
+    lane.style.top = `${bubble.top}px`
+    lane.style.animationDuration = `${bubble.duration}s`
+    lane.style.animationDelay = `${bubble.delay}s`
+    lane.append(dot)
+    sliderBubbles.append(lane)
+  }
+  sliderFill.append(sliderBubbles)
+  const sliderTrack = box('za-slider-track', box('za-slider-border'), sliderFill)
+  const sliderStops = box('za-slider-stops')
+  const sliderThumb = box('za-slider-thumb')
+  const sliderVisual = box('za-slider-visual', sliderTrack, sliderStops, sliderThumb)
+  sliderVisual.setAttribute('aria-hidden', 'true')
+  const sliderWrap = box('za-slider', sliderVisual, slider)
   const effort = el('span', 'mono')
   const scale = box('row split hint')
   let effortOptions: { level: Effort; label: string; field: string }[] = []
+  let effortKind: 'none' | 'default' | 'switch' | 'tiers' = 'none'
+  let stopDots: HTMLSpanElement[] = []
+  let hoveredStop = -1
+  function paintStops(current: number, filled: boolean) {
+    for (let i = 0; i < stopDots.length; i++) {
+      const dot = stopDots[i]!
+      dot.dataset.filled = String(filled && i <= current)
+      dot.dataset.hovered = String(!slider.disabled && hoveredStop === i)
+    }
+  }
+  function rebuildStops(total: number) {
+    const count = total > 0 ? total + 1 : 0
+    if (stopDots.length === count) return
+    hoveredStop = -1
+    stopDots = Array.from({ length: count }, () => el('span', 'za-slider-stop'))
+    sliderStops.replaceChildren(...stopDots)
+  }
   function showEffort() {
-    const choice = effortOptions[slider.valueAsNumber - 1]
+    const current = Number.isFinite(slider.valueAsNumber) ? slider.valueAsNumber : 0
+    const choice = effortOptions[current - 1]
     const value = choice ? choice.label : '默认'
     text(effort, value)
     slider.setAttribute('aria-valuetext', value)
+    const count = effortOptions.length
+    const disabled = slider.disabled || count === 0
+    sliderWrap.dataset.disabled = String(disabled)
+    const ratio = count > 0 ? Math.max(0, Math.min(1, current / count)) : 0
+    const filled = !disabled && current > 0
+    const isMax = filled && current === count && effortKind === 'tiers'
+    sliderFill.dataset.max = String(isMax)
+    sliderFill.style.width = filled ? `calc(14px + (100% - 28px) * ${ratio})` : '0'
+    sliderBubbles.hidden = !isMax
+    sliderThumb.hidden = disabled
+    sliderThumb.style.left = `calc((100% - 28px) * ${ratio})`
+    paintStops(current, filled)
+  }
+  slider.onpointermove = (event) => {
+    const count = effortOptions.length
+    if (slider.disabled || count <= 0 || event.pointerType === 'touch') {
+      if (hoveredStop !== -1) {
+        hoveredStop = -1
+        paintStops(slider.valueAsNumber, slider.valueAsNumber > 0)
+      }
+      return
+    }
+    const rect = slider.getBoundingClientRect()
+    const trackWidth = rect.width - 28
+    if (trackWidth <= 0) return
+    const index = Math.round(((event.clientX - rect.left - 14) / trackWidth) * count)
+    const center = rect.left + 14 + (trackWidth * index) / count
+    const next = index >= 0 && index <= count && Math.abs(event.clientX - center) <= 10 ? index : -1
+    if (next !== hoveredStop) {
+      hoveredStop = next
+      paintStops(slider.valueAsNumber, slider.valueAsNumber > 0)
+    }
+  }
+  slider.onpointerleave = () => {
+    if (hoveredStop === -1) return
+    hoveredStop = -1
+    paintStops(slider.valueAsNumber, !slider.disabled && slider.valueAsNumber > 0)
   }
   slider.oninput = () => {
     editing.add(slider)
@@ -103,7 +195,7 @@ export function mount(
   const effortBox = box(
     'field',
     box('row split', label('推理强度', slider), box('row', effort, reset)),
-    slider,
+    sliderWrap,
     scale,
   )
   picker.onchange = () => {
@@ -226,9 +318,11 @@ export function mount(
     )
     if (!editing.has(slider)) {
       effortOptions = cap?.options ?? []
+      effortKind = cap?.kind ?? 'none'
       effortBox.hidden = !model
       slider.max = String(effortOptions.length)
       slider.disabled = !effortOptions.length
+      rebuildStops(effortOptions.length)
       const index = s.effort
         ? effortOptions.findIndex((opt) => opt.level === s.effort || (effective && opt.label === effective))
         : -1

@@ -842,3 +842,61 @@ test('stale history and original reads across a connection test keep their data 
   assert.equal(calls.filter(([action]) => action === 'import').length, 1)
   assert.equal(importBtn.disabled, false)
 })
+
+test('effort slider renders ZCode-style gradient track, max bubbles, stop dots and disabled states', async (t) => {
+  const { window, root, get, change, refresh } = fixture(t, true)
+  await refresh()
+  const slider = get('[name=effort]')
+  const wrap = root.querySelector<HTMLElement>('.za-slider')!
+  const fill = root.querySelector<HTMLElement>('.za-slider-fill')!
+  const bubbles = root.querySelector<HTMLElement>('.za-slider-bubbles')!
+  const thumb = root.querySelector<HTMLElement>('.za-slider-thumb')!
+  const stops = () => Array.from(root.querySelectorAll<HTMLElement>('.za-slider-stop'))
+
+  // Sample starts at max tier (xhigh = index 2 of 2): filled, max gradient + 12 bubbles active.
+  assert.equal(wrap.dataset.disabled, 'false')
+  assert.equal(fill.dataset.max, 'true')
+  assert.equal(bubbles.hidden, false)
+  assert.equal(bubbles.querySelectorAll('.za-slider-bubble').length, 12)
+  assert.equal(thumb.hidden, false)
+  assert.equal(stops().length, 3)
+  assert.deepEqual(
+    stops().map((s) => s.dataset.filled),
+    ['true', 'true', 'true'],
+  )
+
+  // Moving to an intermediate tier keeps green fill without max gradient or bubbles.
+  slider.value = '1'
+  change(slider, 'input')
+  assert.equal(fill.dataset.max, 'false')
+  assert.equal(bubbles.hidden, true)
+  assert.deepEqual(
+    stops().map((s) => s.dataset.filled),
+    ['true', 'true', 'false'],
+  )
+
+  // Hovering a stop dot enlarges only that stop and clears on leave.
+  slider.getBoundingClientRect = () => ({ left: 0, width: 228 }) as DOMRect
+  const move = new window.Event('pointermove') as PointerEvent
+  Object.defineProperties(move, { clientX: { value: 114 }, pointerType: { value: 'mouse' } })
+  slider.dispatchEvent(move)
+  assert.deepEqual(
+    stops().map((s) => s.dataset.hovered),
+    ['false', 'true', 'false'],
+  )
+  slider.dispatchEvent(new window.Event('pointerleave'))
+  assert.deepEqual(
+    stops().map((s) => s.dataset.hovered),
+    ['false', 'false', 'false'],
+  )
+
+  // Default (0) empties fill and clears filled dots.
+  slider.value = '0'
+  change(slider, 'input')
+  assert.equal(fill.style.width, '0px')
+  assert.equal(fill.dataset.max, 'false')
+  assert.deepEqual(
+    stops().map((s) => s.dataset.filled),
+    ['false', 'false', 'false'],
+  )
+})
