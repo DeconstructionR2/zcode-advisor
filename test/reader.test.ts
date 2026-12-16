@@ -1151,3 +1151,11 @@ test(
   },
 )
 
+test('artifact loading supports both regular binary files and JSON image wrappers', (t) => {
+  const f = paths(t)
+  const file = join(f.artifacts, filename)
+  for (const value of [Buffer.from(png, 'base64'), JSON.stringify({ type: 'mcp-image-artifact', dataUrl: url })]) {
+    writeFileSync(file, value)
+    assert.deepEqual(artifactLoader(f.home, session)('image/png', ref), { type: 'image', mime: 'image/png', data: png })
+  }
+})

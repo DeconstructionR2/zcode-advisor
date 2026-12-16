@@ -2,7 +2,7 @@ import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash, randomUUID, publicEncrypt, createPublicKey } from 'node:crypto'
 import { once } from 'node:events'
-import { createServer } from 'node:http'
+import { createServer, Server } from 'node:http'
 import type { Duplex } from 'node:stream'
 import {
   existsSync,
@@ -557,4 +557,19 @@ test('a refused listener is remembered across heartbeats and inspected again aft
   }
   // No verdict ever opened a socket, so nothing could carry the token.
   assert.equal(server.connections.length, 0)
+})
+
+test('the bridge publishes a port bound to IPv4 loopback', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'bridge-'))
+  const store = new Store(root, join(root, 'isolated'))
+  const shutdown = new AbortController()
+  t.after(() => {
+    shutdown.abort()
+    store.close()
+    rmSync(root, { recursive: true, force: true })
+  })
+  const address = t.mock.method(Server.prototype, 'address')
+  const port = await bridge({ store }, shutdown.signal)
+  assert.deepEqual(address.mock.calls.at(-1)?.result, { address: '127.0.0.1', family: 'IPv4', port })
+  assert.equal(store.read('bridge.json', { port: 0 }).port, port)
 })

@@ -12,6 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { saveProvider, select } from '../src/core/config.ts'
 import type { Engine } from '../src/core/consultation.ts'
 import { Store } from '../src/core/state-ledger.ts'
+import { MAX_RELAY_TIMEOUT_MS } from '../src/core/types.ts'
 import { startRelay } from '../src/hooks/relay.ts'
 
 const exe = fileURLToPath(new URL('../dist/relay.exe', import.meta.url))
@@ -214,3 +215,17 @@ test(
     assert.equal(inProcessCalls, 2)
   },
 )
+
+test('post-tool relay gives the review its full time budget', { skip, timeout: 10000 }, async (t) => {
+  const { store, post } = await setup(t, async () => ({
+    text: 'Check the result.',
+    usage: { input: 1, output: 1, cached: 0 },
+  }))
+  // Observe the real timers without sleeping through a review deadline.
+  const timer = t.mock.method(globalThis, 'setTimeout')
+  const result = await post().done
+  assert.equal(result.code, 0)
+  assert.match(result.text, /<advisor-review>/)
+  assert.equal(store.history('test')[0].outcome, 'advice')
+  assert.ok(timer.mock.calls.some(({ arguments: args }) => args[1] === MAX_RELAY_TIMEOUT_MS))
+})

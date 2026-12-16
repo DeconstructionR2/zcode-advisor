@@ -2115,3 +2115,46 @@ test('consult() overflow rescue tightens tool_result cap to OVERFLOW_TOOL_RESULT
   assert.equal(captured.includes(key.slice(0, 12)), false)
   assert.equal(captured.includes(key.slice(-12)), false)
 })
+
+test('audit history, totals and original advice are scoped to the selected session', (t) => {
+  const { store } = setup(t)
+  store.atomic(() => {
+    for (const id of ['a', 'b'])
+      store.appendAudit(id, {
+        at: 1, kind: 'tool', duration: 1, outcome: 'advice', text: id, original: 'full ' + id,
+      })
+  })
+  const [first] = store.history('a')
+  const [second] = store.history('b')
+  assert.equal(store.history('a').length, 1)
+  assert.equal(store.history('b').length, 1)
+  assert.equal(store.summary('a').totals.calls, 1)
+  assert.equal(store.original('a', first.seq), 'full a')
+  assert.equal(store.original('b', second.seq), 'full b')
+  assert.throws(() => store.original('b', first.seq), /Original unavailable/)
+})
+
+test('expired review reservations restore work once within the same turn', (t) => {
+  const { store } = setup(t, 'proactive')
+  store.update('a', (state) => {
+    state.steps = 3
+    state.busy = { owner: 'review', until: Date.now() - 1, turn: state.turn, reserved: 2, compacted: true }
+  })
+  store.update('a', (state) => {
+    assert.equal(state.busy, undefined)
+    assert.equal(state.compacted, true)
+    assert.equal(state.steps, 5)
+  })
+  assert.equal(store.state('a').steps, 5)
+})
+
+test('tool consultations respect off and proactive modes without sending', async (t) => {
+  for (const mode of ['off', 'proactive'] as const) {
+    const { engine, user, calls } = setup(t, mode)
+    await user()
+    const result = await consult(engine, 'a', 'tool')
+    assert.equal(result.outcome, mode)
+    assert.ok(result.text)
+    assert.equal(calls.length, 0)
+  }
+})
