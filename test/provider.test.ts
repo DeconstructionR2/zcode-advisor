@@ -471,7 +471,10 @@ test('access and model HTTP errors retain the numeric status without the provide
   const w = transport(t)
   for (const status of [401, 403, 404]) {
     w.status = status
-    w.reply = status === 403 ? 'Private response text' : { error: { message: 'Private response text' } }
+    w.reply = status === 403 ? 'Private response text' : {
+      base_resp: { status_code: false },
+      error: { message: 'Private response text' },
+    }
     await assert.rejects(call('chat'), (err: unknown) => {
       assert.ok(err instanceof Error)
       assert.equal(err.message, 'unavailable')
