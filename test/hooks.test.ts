@@ -1885,6 +1885,16 @@ test('CLI hook fails open on runtime storage errors while keeping strict session
     timeout: 5000,
   })
   assert.equal(mismatch.status, 1)
+  for (const event of [{ hook_event_name: 'Other', session_id: 's-1' }, { hook_event_name: 'Stop' }]) {
+    const invalid = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', hookScript], {
+      encoding: 'utf8',
+      env: { ...baseEnv, ZCODE_SESSION_ID: '', ZCODE_PLUGIN_DATA: 'relative/not-absolute' },
+      input: JSON.stringify(event),
+      timeout: 5000,
+    })
+    assert.equal(invalid.status, 1)
+    assert.equal(invalid.stdout, '')
+  }
 
   // 2. Runtime store initialization failure after valid hook auth fails open with {} and exit 0.
   const runtimeErr = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', hookScript], {
@@ -1912,27 +1922,45 @@ test('CLI hook fails open on runtime storage errors while keeping strict session
         '}',
       ].join('\n'),
     )
-    const closeErr = spawnSync(
-      process.execPath,
-      ['--disable-warning=ExperimentalWarning', '--import', pathToFileURL(patchFile).href, hookScript],
-      {
-        encoding: 'utf8',
-        env: { ...baseEnv, ZCODE_PLUGIN_DATA: dataDir },
-        input: JSON.stringify({
-          hook_event_name: 'PostToolUse',
-          session_id: 's-1',
-          tool_use_id: 'call-close-1',
-          tool_name: 'Read',
-          tool_input: {},
-          tool_response: 'ok',
-        }),
-        timeout: 5000,
-      },
-    )
+    const runWithCloseError = (event: Record<string, unknown>) =>
+      spawnSync(
+        process.execPath,
+        ['--disable-warning=ExperimentalWarning', '--import', pathToFileURL(patchFile).href, hookScript],
+        {
+          encoding: 'utf8',
+          env: { ...baseEnv, ZCODE_PLUGIN_DATA: dataDir },
+          input: JSON.stringify({ session_id: 's-1', ...event }),
+          timeout: 5000,
+        },
+      )
+    const closeErr = runWithCloseError({
+      hook_event_name: 'PostToolUse',
+      tool_use_id: 'call-close-1',
+      tool_name: 'Read',
+      tool_input: {},
+      tool_response: 'ok',
+    })
     assert.equal(closeErr.status, 0)
     assert.equal(closeErr.stdout, '{}')
     assert.deepEqual(JSON.parse(closeErr.stdout), {})
     assert.match(closeErr.stderr, /store close failed/)
+
+    // A successful non-empty response must survive cleanup, without a second JSON document.
+    const bound = runWithCloseError({
+      hook_event_name: 'PreToolUse',
+      tool_use_id: 'call-close-2',
+      tool_name: toolName,
+      tool_input: { question: 'Check the change.' },
+    })
+    assert.equal(bound.status, 0)
+    assert.deepEqual(JSON.parse(bound.stdout), {
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'allow',
+        updatedInput: { _session_id: 's-1', question: 'Check the change.' },
+      },
+    })
+    assert.match(bound.stderr, /store close failed/)
   } finally {
     rmSync(scratch, { recursive: true, force: true })
   }

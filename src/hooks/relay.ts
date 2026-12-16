@@ -6,32 +6,17 @@ import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Engine } from '../core/consultation.ts'
 import { debug } from '../core/debug.ts'
-import { sessionId } from '../core/state-ledger.ts'
 import { MAX_RELAY_TIMEOUT_MS, type Hook } from '../core/types.ts'
 import { dispatch } from './dispatch.ts'
+import { parseEvent } from './events.ts'
 
 const maxFrame = 16 * 1024 * 1024
-const events = new Set([
-  'SessionStart',
-  'UserPromptSubmit',
-  'PreToolUse',
-  'PostToolUse',
-  'PostToolUseFailure',
-  'Stop',
-])
 
 function parseHook(body: Buffer): Hook {
   // Check the hook process's session, never the long-lived server's environment.
   const split = body.indexOf(10)
   if (split < 0 || split > 256) throw Error('Invalid header')
-  const hook = JSON.parse(body.toString('utf8', split + 1))
-  if (
-    !hook ||
-    !events.has(hook.hook_event_name) ||
-    (split && body.toString('utf8', 0, split) !== hook.session_id)
-  )
-    throw Error('Invalid hook')
-  sessionId(hook.session_id)
+  const hook = parseEvent(body.toString('utf8', split + 1), body.toString('utf8', 0, split))
   if (hook.hook_event_name === 'UserPromptSubmit' && typeof hook.prompt !== 'string')
     throw Error('Invalid prompt')
   if (

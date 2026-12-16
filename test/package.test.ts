@@ -7,6 +7,7 @@ import { randomBytes } from 'node:crypto'
 import { setTimeout as wait } from 'node:timers/promises'
 import { defaults } from '../src/core/config.ts'
 import { toolName } from '../src/hooks/dispatch.ts'
+import { hookEvents } from '../src/hooks/events.ts'
 import { install } from '../widget/extension.ts'
 
 const root = 'dist/marketplace'
@@ -35,6 +36,7 @@ test('distribution: metadata, discoverable commands/hooks, exact official matche
     'Stop',
     'UserPromptSubmit',
   ])
+  assert.deepEqual(Object.keys(hooks).sort(), [...hookEvents].sort())
   assert.equal(hooks.PreToolUse[0].matcher, `^${toolName}$`)
   for (const name of Object.keys(hooks)) {
     const h = hooks[name][0].hooks[0]
