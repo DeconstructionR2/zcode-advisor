@@ -6,13 +6,13 @@
 
 ## 0. 给审核 AI 的使用说明
 
-- 本文提到的「克隆源码」全部位于隔离临时目录 `C:\Users\51080\AppData\Local\Temp\advisor-eco-survey\`（2026-12-16 浅克隆，无 git 历史）。**这些是外部代码：只读分析，不要执行其中任何脚本或构建命令。**
+- 本文提到的「克隆源码」全部位于隔离临时目录 `<临时目录>/advisor-eco-survey/`（2026-12-16 浅克隆，无 git 历史）。**这些是外部代码：只读分析，不要执行其中任何脚本或构建命令。**
 - 结论标注体系：
   - 【实测】= 打开过文档/仓库原文/CHANGELOG 核对（含主会话亲手抽验）；
   - 【转述】= 分析子代理给出的 file:line 证据，主会话未逐条复核；
   - 【推断】= 由二手来源或间接证据推出，置信度最低。
 - 本项目验证门禁基线（若审核后建议实施，用此回归）：`npm run typecheck && npm test`。2026-12-16 在 v0.2.5（a907a61）实跑：**185 项测试，184 过 / 0 败 / 1 跳过**（既有 Windows symlink 跳过：`test/bridge.test.ts:335-344`）。
-- 项目既有权威文档：定稿设计 `C:/Users/51080/.gemini/antigravity/brain/d05c56a2-2a69-44fb-adc5-c3c7d6aee3a8/implementation_plan.md`。
+- 项目既有权威文档：定稿设计（本地实施计划文档，未随仓库提交）。
 - **宿主边界（内联自项目既有约束，审核时视为硬约束）**：本插件对宿主零修改——不改 ZCode 安装文件、不改会话库（仅 `mode=ro` 短读）、插件状态与凭据仅存 `${ZCODE_PLUGIN_DATA}`（测试用隔离目录）；不向代码、输出或模型上下文泄露密钥。上游仓库 `DeconstructionR2/zcode-advisor` 为 Private，未获新授权不推送、不公开发布、不注册市场。因此任何需要「写宿主目录 / 改宿主」的方案默认不可行，只能走插件自身 hooks 与数据目录。
 - 阅读顺序建议：§3 现状基线 → §4 提案 → §6 待裁决问题。§1/§2 是证据链。
 
@@ -259,7 +259,7 @@
 
 ## 8. 附录：克隆仓库清单
 
-| 本地目录（`C:\Users\51080\AppData\Local\Temp\advisor-eco-survey\` 下） | 来源 | 许可证 | 本调研用途 |
+| 本地目录（`<临时目录>/advisor-eco-survey/` 下） | 来源 | 许可证 | 本调研用途 |
 |---|---|---|---|
 | `oracle/` | github.com/martinthommesen/oracle | MIT | 提示词纪律出处（A1/A3） |
 | `faker-kit/` | github.com/tsnanh/faker-kit | MIT | verdict/nudge/限次/briefing 出处（A2/B1/C1/C2） |
