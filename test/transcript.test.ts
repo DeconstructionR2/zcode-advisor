@@ -728,3 +728,19 @@ test('foreignProse skips adjacent quotations and keeps unquoted prose on each li
   assert.equal(foreignProse('“\n“下一行”'), false)
   assert.equal(foreignProse('“第一段\r第二段”'), false)
 })
+
+test('short all-clear reviews stay silent while qualifications and cut-off answers stay visible', () => {
+  for (const raw of ['No concerns found.', 'No issues found.', 'None.', 'Nothing to flag.', '✅ NO_CONCERNS', 'NO-CONCERNS']) {
+    assert.equal(reviewText(raw), '', raw)
+    assert.equal(reviewContext(raw, 'final'), '', raw)
+    assert.equal(adviseText(raw), raw)
+  }
+  for (const raw of [
+    'NO_CONCERNS but verify this.',
+    'No concerns except line 42.',
+    'No issues found.\nVerify the migration.',
+    'None. Check the logs.',
+    'Nothing to flag yet.',
+  ]) assert.equal(reviewText(raw), raw)
+  assert.ok(reviewText('No concerns found.', true).includes(fallback('truncated')))
+})

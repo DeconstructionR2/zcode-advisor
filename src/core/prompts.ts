@@ -450,10 +450,15 @@ export function adviseText(raw: string, truncated = false): string {
   return fit(raw.trim(), 300 - words) + notice
 }
 
+// Accept only complete standalone replies. A qualifying second sentence or
+// a truncation notice can change the meaning of an otherwise positive prefix.
+const CLEAR_REVIEW = /^(?:no (?:concerns|issues) found|none|nothing to flag|✅ no_concerns|no-concerns)[.!]?$/iu
+
 export function reviewText(raw: string, truncated = false): string {
   const text = raw.trim()
   const unwrapped = stripSingleFence(text)
   if (!text || /^[*_`\s]*no[_ ]?concerns[*_`.!\s]*$/iu.test(unwrapped)) return ''
+  if (!truncated && CLEAR_REVIEW.test(unwrapped)) return ''
   // Both notices count towards the same limits, so a second pass leaves them in place.
   const notice = truncated ? fallback('truncated') : ''
   const words = notice.match(/\S+/gu)?.length ?? 0

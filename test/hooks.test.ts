@@ -2227,3 +2227,20 @@ test('provider edits reset only affected failure streaks and preserve successful
   assert.equal(store.state('a').toolConsults, 1)
   assert.equal(store.state('b').consecutiveToolFailures, 3)
 })
+
+test('final reviews ignore complete all-clear replies and retain any follow-up advice', async (t) => {
+  const { engine, post, stop, user, store } = setup(t, 'proactive')
+  await user()
+  for (const text of ['No issues found.', 'No issues found. Verify the migration.']) {
+    engine.send = async () => ({ text, usage: { input: 10, output: 3, cached: 0 } })
+    await post()
+    const result = await stop()
+    if (text === 'No issues found.') {
+      assert.deepEqual(result, {})
+      assert.equal(store.history('a')[0].outcome, 'no_concerns')
+    } else {
+      assert.equal(result.decision, 'block')
+      assert.ok(result.reason.includes(text))
+    }
+  }
+})
