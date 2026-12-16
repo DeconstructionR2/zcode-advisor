@@ -1248,3 +1248,78 @@ test('images must fit both the 5 MiB individual limit and 16 MiB decoded total',
   assert.equal(load('image/png', ref)?.type, 'image')
   assert.equal(load('image/png', url)?.type, undefined)
 })
+
+test('SQLite omits browser turn-end markers but keeps ordinary browser calls and results', (t) => {
+  const f = fixture(t)
+  f.message('a', 0, assistant)
+  for (const [index, source] of ['browser_action', 'browser_turn_end'].entries()) {
+    f.part('a', index, {
+      type: 'tool',
+      tool: 'Browser',
+      callID: source,
+      state: { status: 'completed', input: { source }, output: source },
+    })
+  }
+  const data = f.read()
+  assert.equal(data.source, 'sqlite')
+  assert.deepEqual(data.messages.flatMap((m) => m.blocks), [
+    { type: 'call', name: 'Browser', callID: 'browser_action', input: { source: 'browser_action' } },
+    { type: 'result', name: 'Browser', callID: 'browser_action', output: 'browser_action' },
+  ])
+})
+
+test('an unknown visible message role rejects the snapshot and recovers the sidecar', (t) => {
+  const f = fixture(t)
+  f.message('new', 0, { ...user, role: 'unrecognized' })
+  f.part('new', 0, { type: 'text', text: 'unknown role text' })
+  writeFileSync(f.sidecar, JSON.stringify(hook('UserPromptSubmit', { prompt: 'recover me' })) + '\n')
+  const data = f.read()
+  assert.equal(data.source, 'sidecar')
+  assert.deepEqual(data.messages.map((m) => m.blocks), [[{ type: 'text', text: 'recover me' }]])
+})
+
+test('nested tool inputs drop transport metadata and redact private fields before serialization', (t) => {
+  const f = fixture(t)
+  f.message('a', 0, assistant)
+  f.part('a', 0, {
+    type: 'tool',
+    tool: 'Read',
+    callID: 'read',
+    state: {
+      status: 'running',
+      input: { nested: { path: 'fixture', _meta: { trace: 'omit' }, frame_id: 'opaque', password: 'sample' } },
+    },
+  })
+  assert.deepEqual(f.read().messages[0]?.blocks, [
+    {
+      type: 'call',
+      name: 'Read',
+      callID: 'read',
+      input: { nested: { path: 'fixture', frame_id: '[REDACTED]', password: '[REDACTED]' } },
+    },
+  ])
+})
+
+test('artifact IDs and session names must be valid even for matching files on disk', (t) => {
+  const { home, artifacts } = paths(t)
+  const hidden = '.hidden'
+  const other = join(home, 'cli', 'artifacts', hidden)
+  mkdirSync(other)
+  writeFileSync(join(artifacts, 'tool-result-ok.txt'), url)
+  writeFileSync(join(artifacts, 'tool-result-bad.id.txt'), url)
+  writeFileSync(join(other, 'tool-result-ok.txt'), url)
+  const load = artifactLoader(home, session)
+  assert.equal(load('image/png', `zcode-artifact://${session}/tool-result-ok`)?.type, 'image')
+  assert.equal(load('image/png', `zcode-artifact://${session}/tool-result-bad.id`), undefined)
+  assert.equal(artifactLoader(home, hidden)('image/png', `zcode-artifact://${hidden}/tool-result-ok`), undefined)
+})
+
+test('artifact references longer than 1024 characters are rejected before URI decoding', (t) => {
+  const load = artifactLoader(paths(t).home, session)
+  // Both IDs fail the later shape check. Observe the early work bound separately.
+  const decode = t.mock.method(globalThis, 'decodeURIComponent')
+  assert.equal(load('image/png', ref.padEnd(1025, 'a')), undefined)
+  assert.equal(decode.mock.callCount(), 0)
+  assert.equal(load('image/png', ref.padEnd(1024, 'a')), undefined)
+  assert.ok(decode.mock.callCount() > 0)
+})

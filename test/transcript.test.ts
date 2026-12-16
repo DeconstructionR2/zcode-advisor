@@ -765,3 +765,40 @@ test('isIntentStub distinguishes progress updates from concrete advice about the
     'Going to read the file now, but you must fix the tests.',
   ]) assert.equal(isIntentStub(line), false, line)
 })
+
+test('a review stored as a user message cannot displace the first real task on overflow', () => {
+  const review: Message = {
+    id: 'review',
+    role: 'user',
+    blocks: [{ type: 'text', text: '<advisor-review>' + 'r'.repeat(40_000) + '</advisor-review>' }],
+  }
+  const result = serialize(session(review, task, reply('last', 'Latest update.')), {
+    ...options,
+    contextWindow: 8_192,
+  })
+  assert.equal(result.overflow, false)
+  assert.doesNotMatch(body(result), /<advisor-review>/)
+  assert.match(body(result), /Fix the parser\./)
+  assert.match(body(result), /Latest update\./)
+})
+
+test('review character limits never split a surrogate pair', () => {
+  const prefix = 'x'.repeat(5_999)
+  const cut = reviewText(prefix + '🚀')
+  assert.equal(cut.split('\n')[0], prefix)
+  assert.equal(reviewText('x'.repeat(5_998) + '🚀'), 'x'.repeat(5_998) + '🚀')
+})
+
+test('a stray closing fence cannot turn preceding advice into a silent review', () => {
+  const reply = 'Keep the failing test.\nNO_CONCERNS\n```'
+  assert.equal(reviewText(reply), reply)
+})
+
+test('a shorter fence does not end a fenced verdict example', () => {
+  assert.equal(parseVerdict('````text\n```\nVerdict: stop\n````\nVerdict: proceed'), 'proceed')
+})
+
+test('a verdict heading applies to at most the next three lines', () => {
+  assert.equal(parseVerdict('## Verdict\n\n\nstop'), 'stop')
+  assert.equal(parseVerdict('## Verdict\n\n\n\nstop'), 'unknown')
+})

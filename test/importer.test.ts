@@ -548,3 +548,54 @@ test('importing a missing provider credential restores retries without spending 
   assert.equal(store.state('a').consecutiveToolFailures, 0)
   assert.equal(store.state('a').toolConsults, 1)
 })
+
+test('manual providers reject username-only endpoints', (t) => {
+  const { store } = fixture(t)
+  assert.throws(() =>
+    saveProvider(store, {
+      id: 'bad',
+      name: 'Bad',
+      protocol: 'chat',
+      baseURL: 'https://user@gateway.invalid/v1',
+      models: [{ id: 'first', contextWindow: 32000, supportsImages: false, efforts: [] }],
+    }),
+  )
+  assert.deepEqual(config(store).providers, [])
+})
+
+test('an imported URL with userinfo is excluded before preparing any credential writer', (t) => {
+  const { store, modern, run } = fixture(t)
+  modern([rule('invalid', {
+    api: { ...api, baseUrl: 'https://user@gateway.invalid/v1' },
+    access: auth('synthetic-invalid'),
+  })])
+  const prepare = t.mock.method(store, 'prepareWrite')
+  assert.match(run(), /跳过 1 项/)
+  assert.equal(prepare.mock.callCount(), 0)
+  assert.deepEqual(config(store).providers, [])
+})
+
+test('import rejects a private store inside the host configuration tree', (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'advisor-overlap-'))
+  const store = new Store(join(home, 'v2', 'data'), home)
+  t.after(() => {
+    store.close()
+    rmSync(home, { recursive: true, force: true })
+  })
+  assert.match(importProviders(store), /^导入失败/)
+  assert.ok(!existsSync(store.file('config.json')))
+})
+
+test('multiple control-plane caches leave the bundled provider catalog authoritative', (t) => {
+  const { store, put, modern, run } = fixture(t)
+  function release(revision: number, host: string) {
+    const entry = { providerId: 'demo', config: { api: { ...api, baseUrl: `https://${host}.invalid` } } }
+    return { schemaVersion: 1, revision, config: { providerConfigRules: { providerRules: [entry] } } }
+  }
+  put('runtime/provider/bundled/zcode-builtin.json', release(1, 'bundled'))
+  put('runtime/provider/platform/version/endpoint-a/zcode-builtin.json', release(2, 'first'))
+  put('runtime/provider/platform/version/endpoint-b/zcode-builtin.json', release(3, 'second'))
+  modern([{ providerId: 'demo', config: { personalModelIds: ['first'] } }])
+  assert.match(run(), /新增 1 个供应商/)
+  assert.equal(config(store).providers[0].baseURL, 'https://bundled.invalid')
+})

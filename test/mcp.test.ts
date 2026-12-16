@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createServer } from 'node:http'
@@ -222,3 +222,44 @@ test(
     assert.ok(!diagnostics.includes(root))
   },
 )
+
+test('panel snapshots expire after ten minutes without a read', { timeout: 30_000 }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'advisor-scoped-'))
+  const client = new Client({ name: 'scoped-fixture', version: '1' })
+  t.after(async () => {
+    await client.close()
+    rmSync(root, { recursive: true, force: true, maxRetries: 6 })
+  })
+
+  // Advance the disposable server's clock only, without waiting ten minutes or issuing another snapshot.
+  const advanced = join(root, 'advanced')
+  const clock = `
+    import { existsSync } from 'node:fs'
+    const now = Date.now
+    Date.now = () => now() + (existsSync(process.env.TEST_ADVANCED) ? 600_001 : 0)
+  `
+  await client.connect(new StdioClientTransport({
+    command: process.execPath,
+    args: [
+      '--disable-warning=ExperimentalWarning',
+      '--import', 'data:text/javascript,' + encodeURIComponent(clock),
+      resolve('dist/server.mjs'),
+    ],
+    env: {
+      USERPROFILE: root,
+      HOME: root,
+      PATH: process.env.PATH!,
+      SystemRoot: process.env.SystemRoot ?? '',
+      ZCODE_PLUGIN_DATA: join(root, 'data'),
+      TEST_ADVANCED: advanced,
+    },
+    stderr: 'pipe',
+  }))
+
+  const meta = { session_id: 'host' }
+  const panel = await client.callTool({ name: 'advisor_state', arguments: {}, _meta: meta })
+  const uri = (panel.structuredContent as { snapshot: string }).snapshot
+  assert.equal((await client.readResource({ uri })).contents.length, 1)
+  writeFileSync(advanced, '')
+  await assert.rejects(client.readResource({ uri }), /Unknown resource/)
+})

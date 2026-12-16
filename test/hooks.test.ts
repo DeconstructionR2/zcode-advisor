@@ -2244,3 +2244,99 @@ test('final reviews ignore complete all-clear replies and retain any follow-up a
     }
   }
 })
+
+test('ledger session identifiers exclude inherited object names', (t) => {
+  const { store } = setup(t)
+  for (const id of ['toString', 'constructor']) {
+    assert.throws(() => store.state(id), /Invalid session/)
+  }
+  assert.equal(store.state('constructor-2').turn, 0)
+})
+
+test('committed and discarded writes cannot publish a second value', (t) => {
+  const { store } = setup(t)
+  const original = config(store)
+  const committed = store.prepareWrite('config.json')
+  committed.commit(original)
+  assert.throws(() => committed.commit({}), /no longer usable/)
+  const discarded = store.prepareWrite('config.json')
+  discarded.discard()
+  assert.throws(() => discarded.commit({}), /no longer usable/)
+  assert.deepEqual(config(store), original)
+})
+
+test('draft prompt hooks leave the template without turn state or a transcript', async (t) => {
+  const { store, run } = setup(t)
+  assert.deepEqual(await run('UserPromptSubmit', { prompt: 'draft prompt' }, 'draft'), {})
+  assert.equal(store.state('draft').turn, 0)
+  assert.ok(!existsSync(store.log('draft')))
+})
+
+test('app-only tool events never count as work or enter the sidecar', async (t) => {
+  const { store, run } = setup(t, 'hybrid')
+  for (const event of ['PostToolUse', 'PostToolUseFailure']) {
+    await run(event, { tool_name: `${toolName}_save`, tool_use_id: randomUUID(), tool_input: { name: 'panel' } })
+  }
+  assert.equal(store.state('a').steps, 0)
+  assert.ok(!existsSync(store.log('a')))
+})
+
+test('successful consultations remember the final transcript boundary exactly once', async (t) => {
+  const { store, engine, user } = setup(t)
+  await user('task')
+  const latest = readTranscript(store.home, 'a', store.log('a')).messages.at(-1)!
+  for (let i = 0; i < 2; i++) {
+    assert.equal((await consult(engine, 'a', 'tool')).outcome, 'advice')
+    assert.deepEqual(store.state('a').boundaries, [latest.id])
+  }
+})
+
+test('finalization gives up after six lock retries', async (t) => {
+  const { store, engine, user } = setup(t)
+  await user()
+  const update = store.update.bind(store)
+  let finalizing = false
+  let attempts = 0
+  engine.send = async () => {
+    finalizing = true
+    return { text: 'Advice.', usage: { input: 1, output: 1, cached: 0 } }
+  }
+  t.mock.method(store, 'update', (id: string, fn: Parameters<typeof update>[1]) => {
+    if (finalizing && ++attempts <= 7) throw Object.assign(Error('database busy'), { errcode: 5 })
+    return update(id, fn)
+  })
+  await assert.rejects(consult(engine, 'a', 'tool'), /database busy/)
+  assert.equal(attempts, 7)
+  assert.equal(store.history('a').length, 0)
+})
+
+test('a connection test cannot displace the latest advice in the ledger summary', (t) => {
+  const { store } = setup(t)
+  store.atomic(() => {
+    store.appendAudit('a', { at: 1, kind: 'tool', duration: 1, outcome: 'advice', text: 'review' })
+    store.appendAudit('a', { at: 2, kind: 'test', duration: 1, outcome: 'advice', text: 'diagnostic' })
+  })
+  assert.equal(store.summary('a').latestAdvice, 'review')
+  assert.equal(store.summary('a').totals.calls, 2)
+})
+
+test('binding a new call prunes stale pending rows across sessions', async (t) => {
+  const { store, run } = setup(t)
+  const bindCall = (id: string) =>
+    run('PreToolUse', { tool_name: toolName, tool_use_id: randomUUID(), tool_input: {} }, id)
+  await bindCall('a')
+  assert.equal(store.db.prepare('UPDATE pending SET ts=?').run(Date.now() - 31000).changes, 1)
+  await bindCall('b')
+  assert.deepEqual(store.db.prepare('SELECT id FROM pending').all().map((row) => row.id), ['b'])
+})
+
+test('a stale connection-test lease expires independently of an active review', (t) => {
+  const { store } = setup(t)
+  store.update('a', (state) => {
+    state.testing = { owner: 'stale', turn: state.turn, until: Date.now() - 1 }
+    state.busy = { owner: 'live', turn: state.turn, until: Date.now() + 60000 }
+  })
+  const state = store.state('a')
+  assert.equal(state.testing, undefined)
+  assert.equal(state.busy?.owner, 'live')
+})

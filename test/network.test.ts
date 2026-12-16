@@ -481,3 +481,14 @@ test('provider responses accept 4 MiB and reject the first byte beyond it', asyn
   assert.equal(await read('/exact'), limit)
   await assert.rejects(read('/over'), { message: 'failed' })
 })
+
+test('even a configured loopback gateway rejects queries, fragments and port zero before transport', async (t) => {
+  env(t)
+  const attempt = t.mock.method(http, 'request', () => {
+    throw Error('unexpected transport request')
+  })
+  for (const base of ['http://127.0.0.1/v1?q=1', 'http://127.0.0.1/v1#section', 'http://127.0.0.1:0/v1']) {
+    await assert.rejects(post(new URL(base), {}, '{}', AbortSignal.timeout(1000), base), /unavailable/)
+  }
+  assert.equal(attempt.mock.callCount(), 0)
+})
