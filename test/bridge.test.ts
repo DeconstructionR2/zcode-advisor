@@ -2,7 +2,7 @@ import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash, randomUUID, publicEncrypt, createPublicKey } from 'node:crypto'
 import { once } from 'node:events'
-import { createServer } from 'node:http'
+import { createServer, Server } from 'node:http'
 import type { Duplex } from 'node:stream'
 import {
   existsSync,
@@ -557,4 +557,96 @@ test('a refused listener is remembered across heartbeats and inspected again aft
   }
   // No verdict ever opened a socket, so nothing could carry the token.
   assert.equal(server.connections.length, 0)
+})
+
+test('the bridge publishes a port bound to IPv4 loopback', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'bridge-'))
+  const store = new Store(root, join(root, 'isolated'))
+  const shutdown = new AbortController()
+  t.after(() => {
+    shutdown.abort()
+    store.close()
+    rmSync(root, { recursive: true, force: true })
+  })
+  const address = t.mock.method(Server.prototype, 'address')
+  const port = await bridge({ store }, shutdown.signal)
+  assert.deepEqual(address.mock.calls.at(-1)?.result, { address: '127.0.0.1', family: 'IPv4', port })
+  assert.equal(store.read('bridge.json', { port: 0 }).port, port)
+})
+
+test('loopback bridge caps JSON bodies at 512 KiB and concurrent event streams at 32', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'bridge-limits-'))
+  const store = new Store(root, join(root, 'isolated'))
+  const shutdown = new AbortController()
+  t.after(() => {
+    shutdown.abort()
+    store.close()
+    rmSync(root, { recursive: true, force: true })
+  })
+  const port = await bridge({ store }, shutdown.signal)
+  const base = `http://127.0.0.1:${port}`
+  const { token } = store.read('bridge.json', { token: '' })
+  const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }
+  const call = async (size: number) => {
+    const body = JSON.stringify({ id: 'draft', action: 'state' }).padEnd(size)
+    const res = await fetch(base + '/call', { method: 'POST', headers, body, signal: AbortSignal.timeout(5000) })
+    await res.text()
+    return res.status
+  }
+  assert.equal(await call(512 * 1024), 200)
+  assert.equal(await call(512 * 1024 + 1), 413)
+
+  const streams: Response[] = []
+  try {
+    for (let i = 0; i <= 32; i++) {
+      const res = await fetch(base + '/events', { headers, signal: AbortSignal.timeout(10000) })
+      streams.push(res)
+      assert.equal(res.status, i < 32 ? 200 : 429, `stream ${i + 1}`)
+    }
+  } finally {
+    await Promise.all(streams.map((res) => res.body?.cancel()))
+  }
+})
+
+async function isolatedBridge(t: TestContext, onOwner?: () => void) {
+  const root = mkdtempSync(join(tmpdir(), 'advisor-owner-'))
+  const store = new Store(root, join(root, 'isolated'))
+  const shutdown = new AbortController()
+  t.after(() => {
+    shutdown.abort()
+    store.close()
+    rmSync(root, { recursive: true, force: true })
+  })
+  const port = await bridge({ store }, shutdown.signal, onOwner)
+  return { store, shutdown, port }
+}
+
+test('bridge refuses authenticated JSON sent with the wrong media type', async (t) => {
+  const { store, port } = await isolatedBridge(t)
+  const { token } = store.read('bridge.json', { token: '' })
+  const response = await fetch(`http://127.0.0.1:${port}/call`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'text/plain' },
+    body: JSON.stringify({ id: 'draft', action: 'state' }),
+    signal: AbortSignal.timeout(5000),
+  })
+  assert.equal(response.status, 415)
+})
+
+test('bridge renewal defers to a live peer and shutdown preserves its descriptor', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  let refreshes = 0
+  const { store, shutdown } = await isolatedBridge(t, () => refreshes++)
+  t.mock.timers.tick(2000)
+  assert.equal(refreshes, 1)
+  const peer = { pid: process.pid + 1, token: randomUUID(), port: 1 }
+  const probe = t.mock.method(process, 'kill', () => true)
+  store.write('bridge.json', peer)
+  t.mock.timers.tick(2000)
+  assert.equal(probe.mock.callCount(), 1)
+  assert.deepEqual(probe.mock.calls[0].arguments, [peer.pid, 0])
+  assert.equal(refreshes, 1)
+  assert.equal(store.read('bridge.json', { pid: 0 }).pid, peer.pid)
+  shutdown.abort()
+  assert.equal(store.read('bridge.json', { pid: 0 }).pid, peer.pid)
 })

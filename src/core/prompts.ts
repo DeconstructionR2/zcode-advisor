@@ -229,23 +229,69 @@ function fit(text: string, maxWords: number, maxChars = Infinity): string {
 const ENGLISH_SECTION_HEADING =
   /^\s*(?:#{1,6}\s+(?:\*{1,2})?(?:\d+\.\s+)?(?:\*{1,2})?|\*{1,2}(?:\d+\.\s+)?|\d+\.\s+(?:\*{1,2})?)(?:Requirements|Risks|Earlier advice)\b/imu
 
+const quotePairs = new Map([
+  ['`', '`'], ['"', '"'], ['“', '”'], ['「', '」'], ['『', '』'], ['《', '》'],
+])
+
+function stripQuoted(text: string): string {
+  let start = 0
+  let out = ''
+  const missing = new Set<string>()
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (ch === '\n') {
+      missing.clear()
+      continue
+    }
+    const closer = quotePairs.get(ch)
+    if (!closer || missing.has(closer)) continue
+    let end = i + 1
+    while (end < text.length && text[end] !== closer && text[end] !== '\n') end++
+    if (text[end] !== closer) {
+      // Only one unsuccessful search per kind of quote per line.
+      missing.add(closer)
+      continue
+    }
+    out += text.slice(start, i) + ' '
+    start = end + 1
+    i = end
+  }
+  return start ? out + text.slice(start) : text
+}
+
 // Preserve quoted requirements, source identifiers and code. Allow mixed
 // structured advice (English section headings or substantial Latin prose) and
 // reject purely non-English prose without a second paid translation.
 export function foreignProse(text: string) {
   const unfenced = text.replace(/```[\s\S]*?```/gu, ' ')
-  const prose = unfenced.replace(/`[^`\n]*`|“[^”\n]*”|「[^」\n]*」|『[^』\n]*』|《[^》\n]*》|"[^"\n]*"/gu, ' ')
-  const letters = prose.match(/\p{L}/gu) ?? []
-  if (letters.length === 0) return false
-  const latin = prose.match(/\p{Script=Latin}/gu)?.length ?? 0
-  if (latin === 0) return true
-  if (ENGLISH_SECTION_HEADING.test(unfenced) || latin >= 100) return false
-  return letters.length - latin >= 8 && latin * 3 < letters.length
+  const prose = stripQuoted(unfenced)
+  // Stop counting as soon as the language decision is final.
+  const latinLetter = /\p{Script=Latin}/gu
+  let latin = 0
+  while (latinLetter.test(prose)) {
+    if (++latin >= 100) return false
+  }
+  if (!latin) return /\p{L}/u.test(prose)
+  if (ENGLISH_SECTION_HEADING.test(unfenced)) return false
+  const letters = prose.match(/\p{L}/gu)?.length ?? 0
+  return letters - latin >= 8 && latin * 3 < letters
 }
 
 const INTENT_STUB_MAX_CHARS = 240
 const INTENT_STUB_RE =
   /^\W*(?:(?:Okay|OK|Sure|Alright|Right|Well|First),?\s+)?(?:(?:now|first|quickly|just)\s+)?(?:I(?:['’]ll| will|['’]m going to| am going to)|Let me|Let(?:['’]s| us))\s+(?:(?:now|first|quickly|just)\s+)?(?:begin|start|verify|check|read|look|find|open|examine|inspect|review|explore|search|scan|run|fetch|gather|walk|dig|investigate|analy[sz]e|take a look|go through)\b/iu
+// Short progress reports can omit the subject. Require a time cue to keep
+// statements about the consequences of an action out of this form.
+const PROGRESS_RE =
+  /^(?:checking|reading|reviewing|inspecting|examining|going to (?:check|read|review|inspect|examine))\s+(?:(?:the|this|these|your)\s+)?(?:files?|code|logs?|results?|diff|tests?|patch|report|configuration)\s+(?:now|first)[.!]?$/iu
+// A dash after an acknowledgement can introduce a progress update. Require
+// one inspection target and a complete promise so actual advice stays visible.
+const REPORT_BACK_RE =
+  /^(?:okay|ok|sure|alright|right|well)[ \t]*[—–][ \t]*i(?:['’]ll| will) (?:dig into|inspect|check|review) (?:`[\w./-]+`|(?:the )?(?:files?|code|logs?|results?|diff|tests?|patch|report|configuration)) and report back[.!]?$/iu
+// These objects of inspection can mention the user. Match the entire phrase
+// after the opening verb so a second clause with advice remains visible.
+const INTENT_OBJECT_RE =
+  /^(?:(?:at )?your (?:files?|code|logs?|results?|diff|tests?|patch|report|configuration) (?:first|now)|(?:this|that|it) for you|(?:by (?:examining|checking|reviewing) )?what you['’]ve done)[.!]?$/iu
 const SUBSTANTIVE_ADVICE_RE =
   /\b(?:you|your|you['’]re|you['’]ve|do not|don['’]t|must not|cannot|can['’]t|unverified|contradict\w*|missing|skipped|dropped|never ran|no evidence|blocker|no blockers)\b/iu
 
@@ -255,10 +301,12 @@ const SUBSTANTIVE_ADVICE_RE =
 export function isIntentStub(raw: string): boolean {
   const text = raw.trim()
   if (!text || text.length >= INTENT_STUB_MAX_CHARS) return false
-  if (/[:—–\r\n\u2028\u2029]/u.test(text)) return false
+  if (/[:—–\r\n\u2028\u2029]/u.test(text)) return REPORT_BACK_RE.test(text)
   if (/[.!?]\s+[A-Z0-9`"'(]/u.test(text.replace(/\.{2,}/g, ''))) return false
-  if (SUBSTANTIVE_ADVICE_RE.test(text)) return false
-  return INTENT_STUB_RE.test(text)
+  if (PROGRESS_RE.test(text)) return true
+  const intent = INTENT_STUB_RE.exec(text)
+  if (!intent) return false
+  return !SUBSTANTIVE_ADVICE_RE.test(text) || INTENT_OBJECT_RE.test(text.slice(intent[0].length).trim())
 }
 
 // Strict O(n) single outer code-fence unwrapper: locates only the first and
@@ -336,12 +384,17 @@ function stripFencedLines(raw: string): string[] {
   const lines: string[] = []
   let fenceChar: string | null = null
   let fenceLen = 0
+  let fenceDepth = 0
   for (const line of raw.split(/\r?\n/u)) {
     const trimmed = line.trimStart()
-    const match = trimmed.match(/^(`{3,}|~{3,})/u)
+    // Match container prefixes only for fence detection. Keep the original
+    // lines elsewhere so quoted or indented prose never becomes a verdict.
+    const match = trimmed.match(/^((?:>[ \t]*|(?:[-+*]|\d{1,9}[.)])[ \t]+)*)(`{3,}|~{3,})/u)
     if (match) {
-      const marker = match[1]!
-      const rest = trimmed.slice(marker.length)
+      const prefix = match[1]!
+      const marker = match[2]!
+      const rest = trimmed.slice(match[0].length)
+      const depth = prefix.match(/>/gu)?.length ?? 0
       if (!fenceChar) {
         // CommonMark backtick fence info strings cannot contain backticks (excludes inline ```code```).
         if (marker[0] === '`' && rest.includes('`')) {
@@ -350,7 +403,14 @@ function stripFencedLines(raw: string): string[] {
         }
         fenceChar = marker[0]!
         fenceLen = marker.length
-      } else if (marker[0] === fenceChar && marker.length >= fenceLen && !rest.trim()) {
+        fenceDepth = depth
+      } else if (
+        marker[0] === fenceChar &&
+        marker.length >= fenceLen &&
+        depth === fenceDepth &&
+        !/[^> \t]/u.test(prefix) &&
+        !rest.trim()
+      ) {
         fenceChar = null
         fenceLen = 0
       }
@@ -416,10 +476,16 @@ export function adviseText(raw: string, truncated = false): string {
   return fit(raw.trim(), 300 - words) + notice
 }
 
+// Accept only complete standalone replies. A qualifying second sentence or
+// a truncation notice can change the meaning of an otherwise positive prefix.
+const CLEAR_REVIEW = /^(?:no (?:concerns|issues) found|none|nothing to flag|✅ no_concerns|no-concerns)[.!]?$/iu
+const VERIFIED_REVIEW = /^[*_`]*no[_ ]?concerns[*_`.!]*\s+all verified[.!]?$/iu
+
 export function reviewText(raw: string, truncated = false): string {
   const text = raw.trim()
   const unwrapped = stripSingleFence(text)
   if (!text || /^[*_`\s]*no[_ ]?concerns[*_`.!\s]*$/iu.test(unwrapped)) return ''
+  if (!truncated && (CLEAR_REVIEW.test(unwrapped) || VERIFIED_REVIEW.test(unwrapped))) return ''
   // Both notices count towards the same limits, so a second pass leaves them in place.
   const notice = truncated ? fallback('truncated') : ''
   const words = notice.match(/\S+/gu)?.length ?? 0
@@ -431,7 +497,7 @@ export function reviewContext(text: string, kind: 'proactive' | 'final'): string
   if (!advice) return ''
   const preamble = kind === 'final' ? FINAL_REVIEW_PREAMBLE : REVIEW_PREAMBLE
   const quoted = advice.replace(
-    /<(\s*\/?\s*(?:system-reminder|advisor-review|advice))(?=[\s/>]|$)/giu,
+    /<(\s*(?:\/\s*)?(?:system-reminder|advisor-review|advice))(?=[\s/>]|$)/giu,
     '<\\$1',
   )
   return `<advisor-review>\n${preamble}\n\n<advice>\n${quoted}\n</advice>\n</advisor-review>`

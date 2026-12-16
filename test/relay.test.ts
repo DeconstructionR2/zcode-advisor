@@ -4,7 +4,7 @@ import { execFileSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { createConnection } from 'node:net'
+import { createConnection, Server, Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -12,6 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { saveProvider, select } from '../src/core/config.ts'
 import type { Engine } from '../src/core/consultation.ts'
 import { Store } from '../src/core/state-ledger.ts'
+import { MAX_RELAY_TIMEOUT_MS } from '../src/core/types.ts'
 import { startRelay } from '../src/hooks/relay.ts'
 
 const exe = fileURLToPath(new URL('../dist/relay.exe', import.meta.url))
@@ -49,11 +50,11 @@ async function setup(t: TestContext, send?: Engine['send'], before?: (home: stri
   }
   before?.(home)
   await startRelay({ store, send }, shutdown.signal)
-  function post(event = 'PostToolUse', session = 'test') {
+  function post(event = 'PostToolUse', session = 'test', timeout = 5000) {
     const child = spawn(exe, [], {
       cwd: home,
       windowsHide: true,
-      timeout: 5000,
+      timeout,
       env: {
         SystemRoot: process.env.SystemRoot,
         PATH: dirname(process.execPath),
@@ -214,3 +215,45 @@ test(
     assert.equal(inProcessCalls, 2)
   },
 )
+
+test('post-tool relay gives the review its full time budget', { skip, timeout: 10000 }, async (t) => {
+  const { store, post } = await setup(t, async () => ({
+    text: 'Check the result.',
+    usage: { input: 1, output: 1, cached: 0 },
+  }))
+  // Observe the real timers without sleeping through a review deadline.
+  const timer = t.mock.method(globalThis, 'setTimeout')
+  const result = await post().done
+  assert.equal(result.code, 0)
+  assert.match(result.text, /<advisor-review>/)
+  assert.equal(store.history('test')[0].outcome, 'advice')
+  assert.ok(timer.mock.calls.some(({ arguments: args }) => args[1] === MAX_RELAY_TIMEOUT_MS))
+})
+
+test('a local review that takes longer than five seconds is delivered exactly once', { skip, timeout: 20000 }, async (t) => {
+  let sends = 0
+  const { store, post } = await setup(t, async () => {
+    sends++
+    await delay(5500)
+    return { text: 'Check the report.', usage: { input: 1, output: 3, cached: 0 } }
+  })
+  const result = await post('PostToolUse', 'test', 14000).done
+  assert.equal(result.code, 0)
+  assert.match(JSON.parse(result.text).hookSpecificOutput.additionalContext, /Check the report\./)
+  assert.equal(sends, 1)
+  assert.deepEqual(store.history('test').map((row) => row.outcome), ['advice'])
+})
+
+test('relay assigns connection and initial wait limits before accepting work', { skip }, async (t) => {
+  const listen = t.mock.method(Server.prototype, 'listen')
+  await setup(t)
+  const server = listen.mock.calls[0].this as Server
+  assert.equal(server.maxConnections, 64)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const socket = new Socket()
+  server.emit('connection', socket)
+  t.mock.timers.tick(4999)
+  assert.equal(socket.destroyed, false)
+  t.mock.timers.tick(1)
+  assert.equal(socket.destroyed, true)
+})

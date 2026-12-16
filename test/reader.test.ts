@@ -1151,3 +1151,175 @@ test(
   },
 )
 
+test('artifact loading supports both regular binary files and JSON image wrappers', (t) => {
+  const f = paths(t)
+  const file = join(f.artifacts, filename)
+  for (const value of [Buffer.from(png, 'base64'), JSON.stringify({ type: 'mcp-image-artifact', dataUrl: url })]) {
+    writeFileSync(file, value)
+    assert.deepEqual(artifactLoader(f.home, session)('image/png', ref), { type: 'image', mime: 'image/png', data: png })
+  }
+})
+
+test('SQLite checks the 8 MiB byte limit on both session entries and individual parts', (t) => {
+  const f = fixture(t)
+  // The UTF-8 byte count crosses the limit while the JS string length does not.
+  const padding = 'é'.repeat(4 * 1024 * 1024)
+  f.entry('runtime/model_selection', { providerId: 'p', modelId: 'oversized', padding })
+  f.entry('runtime/prompt_snapshot', { model: { providerId: 'p', modelId: 'fallback' } })
+  f.message('u', 1, user)
+  f.part('u', 1, { type: 'text', text: 'oversized', padding })
+  f.part('u', 2, { type: 'text', text: 'visible' })
+  const data = f.read()
+  assert.equal(data.source, 'sqlite')
+  assert.equal(data.main?.model, 'fallback')
+  assert.deepEqual(data.messages[0]!.blocks, [
+    { type: 'text', text: '[Oversized part omitted]' },
+    { type: 'text', text: 'visible' },
+  ])
+})
+
+test('SQLite keeps recent parts when the history character budget fills', (t) => {
+  const f = fixture(t)
+  f.message('old', 1, user)
+  f.part('old', 1, { type: 'text', text: 'old' })
+  f.message('new', 2, user)
+  const part = { type: 'text', text: 'kept', padding: '' }
+  part.padding = 'x'.repeat(8 * 1024 * 1024 - JSON.stringify(part).length)
+  for (let i = 0; i < 6; i++) f.part('new', i, part)
+  const data = f.read()
+  assert.deepEqual(data.messages.map((m) => m.id), ['old', 'new'])
+  assert.deepEqual(data.messages[0]!.blocks, [{ type: 'text', text: '[Oversized part omitted]' }])
+  assert.deepEqual(data.messages[1]!.blocks, Array(6).fill({ type: 'text', text: 'kept' }))
+})
+
+test('sidecar replay keeps the last 16 MiB and skips complete lines over 8 MiB inside it', (t) => {
+  const f = paths(t)
+  const line = (prompt: string) => JSON.stringify(hook('UserPromptSubmit', { prompt }))
+  const limit = 8 * 1024 * 1024
+  // The tail starts inside the padding line, before the entire oversized event.
+  writeFileSync(f.sidecar, [line('old'), ' '.repeat(limit), line('large').padEnd(limit + 1), line('new')].join('\n'))
+  const data = readTranscript(f.home, session, f.sidecar)
+  assert.deepEqual(data.messages.flatMap((m) => m.blocks), [{ type: 'text', text: 'new' }])
+})
+
+test('tool output traversal stops beyond 16 levels or 4096 visited nodes', (t) => {
+  const f = paths(t)
+  const output = (value: unknown) => {
+    const live = hook('PostToolUse', { ...tool, tool_response: value })
+    const block = readTranscript(f.home, session, f.sidecar, live).messages.at(-1)?.blocks[0]
+    assert.ok(block?.type === 'result')
+    return block.output
+  }
+  let nested: unknown = 'visible'
+  for (let i = 0; i < 16; i++) nested = [nested]
+  assert.equal(output(nested), 'visible')
+  assert.equal(output([nested]), '[Content omitted]')
+  assert.equal(output([...Array(4095).fill(''), 'excess']), '[Content omitted]')
+})
+
+test('attachment lookup budgets include missing files', (t) => {
+  const load = artifactLoader(paths(t).home, session)
+  for (let i = 0; i < 255; i++) assert.equal(load('image/png', ref), undefined)
+  assert.equal(load('image/png', url)?.type, 'image')
+  assert.equal(load('image/png', url)?.type, undefined)
+})
+
+test('attachment inspection charges the wrapper size separately from decoded image bytes', (t) => {
+  const f = paths(t)
+  const wrapper = JSON.stringify({ type: 'mcp-image-artifact', dataUrl: url })
+  writeFileSync(join(f.artifacts, filename), wrapper.padEnd(4 * 1024 * 1024))
+  const load = artifactLoader(f.home, session)
+  for (let i = 0; i < 8; i++) assert.equal(load('image/png', ref)?.type, 'image')
+  assert.equal(load('image/png', url), undefined)
+})
+
+test('images must fit both the 5 MiB individual limit and 16 MiB decoded total', (t) => {
+  const f = paths(t)
+  const file = join(f.artifacts, filename)
+  const mib = 1024 * 1024
+  const load = artifactLoader(f.home, session)
+  writeFileSync(file, Buffer.from(png, 'base64'))
+  truncateSync(file, 5 * mib + 1)
+  assert.equal(load('image/png', ref)?.type, undefined)
+  truncateSync(file, 5 * mib)
+  for (let i = 0; i < 3; i++) assert.equal(load('image/png', ref)?.type, 'image')
+  assert.equal(load('image/png', ref)?.type, undefined)
+  truncateSync(file, mib)
+  assert.equal(load('image/png', ref)?.type, 'image')
+  assert.equal(load('image/png', url)?.type, undefined)
+})
+
+test('SQLite omits browser turn-end markers but keeps ordinary browser calls and results', (t) => {
+  const f = fixture(t)
+  f.message('a', 0, assistant)
+  for (const [index, source] of ['browser_action', 'browser_turn_end'].entries()) {
+    f.part('a', index, {
+      type: 'tool',
+      tool: 'Browser',
+      callID: source,
+      state: { status: 'completed', input: { source }, output: source },
+    })
+  }
+  const data = f.read()
+  assert.equal(data.source, 'sqlite')
+  assert.deepEqual(data.messages.flatMap((m) => m.blocks), [
+    { type: 'call', name: 'Browser', callID: 'browser_action', input: { source: 'browser_action' } },
+    { type: 'result', name: 'Browser', callID: 'browser_action', output: 'browser_action' },
+  ])
+})
+
+test('an unknown visible message role rejects the snapshot and recovers the sidecar', (t) => {
+  const f = fixture(t)
+  f.message('new', 0, { ...user, role: 'unrecognized' })
+  f.part('new', 0, { type: 'text', text: 'unknown role text' })
+  writeFileSync(f.sidecar, JSON.stringify(hook('UserPromptSubmit', { prompt: 'recover me' })) + '\n')
+  const data = f.read()
+  assert.equal(data.source, 'sidecar')
+  assert.deepEqual(data.messages.map((m) => m.blocks), [[{ type: 'text', text: 'recover me' }]])
+})
+
+test('nested tool inputs drop transport metadata and redact private fields before serialization', (t) => {
+  const f = fixture(t)
+  f.message('a', 0, assistant)
+  f.part('a', 0, {
+    type: 'tool',
+    tool: 'Read',
+    callID: 'read',
+    state: {
+      status: 'running',
+      input: { nested: { path: 'fixture', _meta: { trace: 'omit' }, frame_id: 'opaque', password: 'sample' } },
+    },
+  })
+  assert.deepEqual(f.read().messages[0]?.blocks, [
+    {
+      type: 'call',
+      name: 'Read',
+      callID: 'read',
+      input: { nested: { path: 'fixture', frame_id: '[REDACTED]', password: '[REDACTED]' } },
+    },
+  ])
+})
+
+test('artifact IDs and session names must be valid even for matching files on disk', (t) => {
+  const { home, artifacts } = paths(t)
+  const hidden = '.hidden'
+  const other = join(home, 'cli', 'artifacts', hidden)
+  mkdirSync(other)
+  writeFileSync(join(artifacts, 'tool-result-ok.txt'), url)
+  writeFileSync(join(artifacts, 'tool-result-bad.id.txt'), url)
+  writeFileSync(join(other, 'tool-result-ok.txt'), url)
+  const load = artifactLoader(home, session)
+  assert.equal(load('image/png', `zcode-artifact://${session}/tool-result-ok`)?.type, 'image')
+  assert.equal(load('image/png', `zcode-artifact://${session}/tool-result-bad.id`), undefined)
+  assert.equal(artifactLoader(home, hidden)('image/png', `zcode-artifact://${hidden}/tool-result-ok`), undefined)
+})
+
+test('artifact references longer than 1024 characters are rejected before URI decoding', (t) => {
+  const load = artifactLoader(paths(t).home, session)
+  // Both IDs fail the later shape check. Observe the early work bound separately.
+  const decode = t.mock.method(globalThis, 'decodeURIComponent')
+  assert.equal(load('image/png', ref.padEnd(1025, 'a')), undefined)
+  assert.equal(decode.mock.callCount(), 0)
+  assert.equal(load('image/png', ref.padEnd(1024, 'a')), undefined)
+  assert.ok(decode.mock.callCount() > 0)
+})

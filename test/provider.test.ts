@@ -790,3 +790,48 @@ test('thinking-only and empty protocol responses throw empty_response with usage
   assert.equal(fallbackEffort(provider, model, 'max', { provider: 'p', model: 'reviewer', effort: 'medium' }), 'low')
   assert.equal(fallbackEffort(provider, model, undefined, { provider: 'other', model: 'm' }), null)
 })
+
+test('negative, fractional and unsafe usage counts are ignored, but a reported zero counts', async (t) => {
+  const wire = transport(t)
+  wire.reply = {
+    ...ok,
+    usage: { prompt_tokens: -1, completion_tokens: 1.5, cached_tokens: Number.MAX_SAFE_INTEGER + 1 },
+  }
+  const invalid = await call('chat')
+  assert.deepEqual(invalid.usage, { input: 0, output: 0, cached: 0 })
+  assert.equal(invalid.usageReported, false)
+  wire.reply = { ...ok, usage: { prompt_tokens: 0 } }
+  assert.equal((await call('chat')).usageReported, true)
+})
+
+test('provider rejects multiline credentials before resolving the destination', async (t) => {
+  const wire = transport(t)
+  for (const separator of ['\r', '\n']) {
+    wire.key = 'first' + separator + 'second'
+    await assert.rejects(call('chat', { key: wire.key }), /unavailable/)
+  }
+  assert.equal(wire.lookups, 0)
+  assert.equal(wire.requests, 0)
+})
+
+test('provider rejects whitespace in the API path before URL normalization', async (t) => {
+  const wire = transport(t)
+  await assert.rejects(call('chat', { baseURL: base + 'invalid path' }), /unavailable/)
+  assert.equal(wire.lookups, 0)
+  assert.equal(wire.requests, 0)
+})
+
+test('auto-thinking Claude models accept effort without an explicit thinking switch', async (t) => {
+  const wire = transport(t)
+  wire.reply = { content: [{ type: 'text', text: 'answer' }] }
+  await call('anthropic', { model: { id: 'claude-opus-5' }, effort: 'high' })
+  assert.deepEqual(wire.body.output_config, { effort: 'high' })
+  assert.ok(!Object.hasOwn(wire.body, 'thinking'))
+})
+
+test('Gemini retains one configured HIGH alias when high itself is absent', () => {
+  assert.deepEqual(capabilities('gemini', { ...model, efforts: ['low', 'xhigh', 'max'] }), {
+    kind: 'tiers',
+    levels: ['low', 'xhigh'],
+  })
+})

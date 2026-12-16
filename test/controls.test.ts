@@ -90,6 +90,26 @@ function fixture(t: TestContext, compact = false, view = sample(), handler?: Cal
   return { window, tree, root, get, button, change, calls, view, ...controls }
 }
 
+test('the final review warning is session state, independent of configuration and action messages', async (t) => {
+  for (const compact of [true, false]) {
+    const { refresh, view, get } = fixture(t, compact)
+    view.finalNotice = 'rate_limited'
+    await refresh()
+    const notice = get('.review-notice')
+    assert.equal(notice.hidden, false)
+    assert.match(notice.textContent!, /终审未完成.*限流/)
+    view.finalNotice = undefined
+    view.reviewCooldownUntil = Date.now() + 60_000
+    await refresh()
+    assert.match(notice.textContent!, /自动评审超时/)
+    assert.doesNotMatch(notice.textContent!, /终审未完成/)
+    view.reviewCooldownUntil = Date.now() - 1
+    await refresh()
+    assert.equal(notice.hidden, true)
+    assert.equal(notice.textContent, '')
+  }
+})
+
 test('shared shadow controls select exact provider/model, filter effort levels and change review settings', async (t) => {
   const { root, get, change, calls, refresh, button } = fixture(t, true)
   await refresh()

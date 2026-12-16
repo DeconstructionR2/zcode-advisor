@@ -109,6 +109,9 @@ export async function act(
     history: store.history(id, before),
     busy: !!(state.busy || state.testing),
     source: state.source,
+    finalNotice: state.finalNotice,
+    reviewCooldownUntil: state.reviewCooldown && state.reviewCooldown.until > Date.now()
+      ? state.reviewCooldown.until : undefined,
     steps: state.steps,
     message,
   }

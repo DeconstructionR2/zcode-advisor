@@ -467,3 +467,28 @@ test('CONNECT rejection or abort never replays the POST directly', async (t) => 
   })
   assert.equal(calls, 2)
 })
+
+test('provider responses accept 4 MiB and reject the first byte beyond it', async (t) => {
+  env(t)
+  const limit = 4 * 1024 * 1024
+  const body = Buffer.alloc(limit, 65)
+  const base = await listen(t, http.createServer((req, res) => {
+    res.write(body)
+    res.end(req.url === '/over' ? 'x' : '')
+  }))
+  const read = async (path: string) =>
+    (await post(new URL(path, base), {}, '{}', AbortSignal.timeout(5000), base)).body.length
+  assert.equal(await read('/exact'), limit)
+  await assert.rejects(read('/over'), { message: 'failed' })
+})
+
+test('even a configured loopback gateway rejects queries, fragments and port zero before transport', async (t) => {
+  env(t)
+  const attempt = t.mock.method(http, 'request', () => {
+    throw Error('unexpected transport request')
+  })
+  for (const base of ['http://127.0.0.1/v1?q=1', 'http://127.0.0.1/v1#section', 'http://127.0.0.1:0/v1']) {
+    await assert.rejects(post(new URL(base), {}, '{}', AbortSignal.timeout(1000), base), /unavailable/)
+  }
+  assert.equal(attempt.mock.callCount(), 0)
+})

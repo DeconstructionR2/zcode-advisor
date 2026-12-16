@@ -108,6 +108,8 @@ export function select(store: Store, id: string, patch: Partial<Selection>) {
         state.consecutiveToolConsults = 0
         state.consecutiveToolFailures = 0
       }
+      if (changed || old.mode !== next.mode || old.timeoutMs !== next.timeoutMs) delete state.reviewCooldown
+      if (state.busy && old.timeoutMs !== next.timeoutMs) state.busy.settingsChanged = true
       if (revokeTest) delete state.testing
       c.sessionOverrides[id] = next
       // The panel can disable and re-enable the tool between two hook events.
@@ -126,6 +128,39 @@ export function resolveKey(value?: string) {
   const env = value?.match(/^\$\{([A-Za-z_]\w*)\}$/)
   return env ? process.env[env[1]] : value
 }
+// A corrected provider can be used again even if the session selection did
+// not change. Display names and edits to unrelated models do not affect retries.
+export type ProviderChanges = Map<string, 'all' | Set<string>>
+function changedModels(prev: Provider, next: Provider, keyChanged: boolean) {
+  if (keyChanged || prev.protocol !== next.protocol || prev.baseURL !== next.baseURL) return 'all' as const
+  const settings = ({ name, ...model }: Provider['models'][number]) => JSON.stringify(model)
+  const previous = new Map(prev.models.map((model) => [model.id, settings(model)]))
+  const changed = new Set(previous.keys())
+  for (const model of next.models) {
+    if (previous.get(model.id) === settings(model)) changed.delete(model.id)
+    else changed.add(model.id)
+  }
+  return changed
+}
+// Each import can change multiple providers. Scan retry state once per transaction.
+export function resetProviderFailures(store: Store, c: Config, changes: ProviderChanges) {
+  if (!changes.size) return
+  const candidates = store.db.prepare(`SELECT id, state FROM sessions
+    WHERE json_extract(state,'$.consecutiveToolFailures') > 0
+       OR json_type(state,'$.reviewCooldown') IS NOT NULL OR json_type(state,'$.busy') IS NOT NULL`)
+  const reset = store.db.prepare('UPDATE sessions SET state=? WHERE id=?')
+  for (const { id, state } of candidates.all()) {
+    const selected = current(c, String(id))
+    const models = changes.get(selected.provider ?? '')
+    if (models !== 'all' && !models?.has(selected.model ?? '')) continue
+    const session: State = JSON.parse(String(state))
+    if (session.consecutiveToolFailures) session.consecutiveToolFailures = 0
+    delete session.reviewCooldown
+    // A late failure from the previous settings must not pause the repaired provider.
+    if (session.busy) session.busy.settingsChanged = true
+    reset.run(JSON.stringify(session), id)
+  }
+}
 // Never rebind a saved credential to a newly edited origin.
 export function saveProvider(store: Store, input: Provider, credential?: string, clearCredential = false) {
   const p = providerSchema.parse(input)
@@ -136,8 +171,7 @@ export function saveProvider(store: Store, input: Provider, credential?: string,
       const keys = secrets(store)
       const prev = c.providers.find((x) => x.id === p.id)
       if (keys[p.id] && prev?.baseURL !== p.baseURL) throw Error('Use a new provider ID for another endpoint')
-      if (prev) Object.assign(prev, p)
-      else c.providers.push(p)
+      const priorKey = keys[p.id]
       let secretsChanged = false
       if (credential?.trim()) {
         keys[p.id] = z
@@ -150,6 +184,11 @@ export function saveProvider(store: Store, input: Provider, credential?: string,
         delete keys[p.id]
         secretsChanged = true
       }
+      if (prev) {
+        const changed = changedModels(prev, p, priorKey !== keys[p.id])
+        if (changed === 'all' || changed.size) resetProviderFailures(store, c, new Map([[p.id, changed]]))
+        Object.assign(prev, p)
+      } else c.providers.push(p)
       // The catalog goes first: an interrupted save can leave a provider without
       // its credential, which the user re-enters, but never a credential without
       // its provider. Deletion reverses this order for the same reason.
@@ -194,6 +233,7 @@ export function deleteProvider(store: Store, providerId: string, activeSession?:
         if (state.busy || state.testing) state.rev = (state.rev ?? 0) + 1
         releaseReview(state)
         delete state.testing
+        delete state.reviewCooldown
         state.guidanceInjected = false
         store.db.prepare('INSERT OR REPLACE INTO sessions VALUES (?,?)').run(sid, JSON.stringify(state))
       }

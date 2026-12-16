@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { config, saveProvider, secrets, select } from '../src/core/config.ts'
+import { config, deleteProvider, saveProvider, secrets, select } from '../src/core/config.ts'
 import { importProviders } from '../src/core/importer.ts'
 import { capabilities, reasoning } from '../src/core/reasoning.ts'
 import { Store } from '../src/core/state-ledger.ts'
@@ -529,4 +529,161 @@ test('absent, malformed, unsupported and private storage errors are safe and non
   }
   assert.match(run(), /^导入失败，请检查配置文件和读写权限。$/)
   assert.ok(!existsSync(store.file('secrets.json')))
+})
+
+test('importing a missing provider credential restores retries without spending success budget', (t) => {
+  const { store, modern, run } = fixture(t)
+  modern([rule('review')])
+  run()
+  const provider = config(store).providers[0]
+  select(store, 'a', { mode: 'tool', provider: provider.id, model: provider.models[0].id })
+  store.update('a', (state) => {
+    state.consecutiveToolFailures = 3
+    state.toolConsults = 1
+  })
+  run()
+  assert.equal(store.state('a').consecutiveToolFailures, 3)
+  modern([rule('review', { access: auth('synthetic-import') })])
+  run()
+  assert.equal(store.state('a').consecutiveToolFailures, 0)
+  assert.equal(store.state('a').toolConsults, 1)
+})
+
+test('batch resync scans failed sessions once and resets only affected selections', (t) => {
+  const { store, modern, run } = fixture(t)
+  const models = { personalModelIds: ['first', 'second'] }
+  const cooldown = { streak: 2, until: Date.now() + 60_000 }
+  modern([rule('one', models), rule('two', models), rule('other')])
+  assert.match(run(), /新增 3 个供应商/)
+  const sessions = [
+    ['a', 'one', 'first', 0],
+    ['b', 'one', 'second', 0],
+    ['c', 'two', 'first', 0],
+    ['d', 'two', 'second', 3],
+    ['e', 'other', 'first', 3],
+  ] as const
+  for (const [id, provider, model] of sessions) {
+    select(store, id, { mode: 'tool', provider, model })
+    store.update(id, (state) => {
+      if (id !== 'b') state.consecutiveToolFailures = 3
+      state.reviewCooldown = cooldown
+      state.finalNotice = 'Previous review'
+      state.toolConsults = 2
+      state.consecutiveToolConsults = 1
+    })
+  }
+  modern([rule('one', { ...models, access: auth('synthetic-import') }), rule('two', models), rule('other')], {
+    providerModelRules: [
+      { providerId: 'two', modelId: 'first', config: { optionSpecs: { reasoningLevel: { values: ['high'] } } } },
+    ],
+  })
+  const prepare = t.mock.method(store.db, 'prepare')
+  const scans = () =>
+    prepare.mock.calls.filter(({ arguments: [sql] }) => /SELECT.*FROM sessions/is.test(sql)).length
+  assert.match(run(), /1 个推理档位/)
+  assert.equal(scans(), 1)
+  prepare.mock.resetCalls()
+  assert.doesNotMatch(run(), /推理档位|失败/)
+  assert.equal(scans(), 0)
+  for (const [id, , , failures] of sessions) {
+    const state = store.state(id)
+    assert.equal(state.consecutiveToolFailures ?? 0, failures, id)
+    assert.deepEqual(state.reviewCooldown, failures ? cooldown : undefined, id)
+    assert.equal(state.finalNotice, 'Previous review', id)
+    assert.equal(state.toolConsults, 2, id)
+    assert.equal(state.consecutiveToolConsults, 1, id)
+  }
+})
+
+test('manual edits clear review cooldown only for changed targets or review settings', (t) => {
+  const { store, modern, run } = fixture(t)
+  modern([rule('one', { personalModelIds: ['first', 'second'] }), rule('two')])
+  assert.match(run(), /新增 2 个供应商/)
+  const [one] = config(store).providers
+  const cooldown = { streak: 2, until: Date.now() + 60_000 }
+  function pause(id: string) {
+    store.update(id, (state) => {
+      state.reviewCooldown = cooldown
+      state.toolConsults = 2
+      state.finalNotice = 'Previous review'
+    })
+  }
+  for (const [id, provider, model] of [['a', 'one', 'first'], ['b', 'one', 'second'], ['c', 'two', 'first']]) {
+    select(store, id, { mode: 'hybrid', provider, model })
+    pause(id)
+  }
+  saveProvider(store, { ...one, name: 'New display name' })
+  assert.deepEqual(store.state('a').reviewCooldown, cooldown)
+  one.models[0].efforts = ['high']
+  saveProvider(store, one)
+  assert.equal(store.state('a').reviewCooldown, undefined)
+  assert.deepEqual(store.state('b').reviewCooldown, cooldown)
+  for (const patch of [
+    { mode: 'tool' },
+    { timeoutMs: 45000 },
+    { effort: 'high' },
+    { model: 'second' },
+    { model: 'first' },
+    { provider: 'two' },
+  ] as const) {
+    pause('a')
+    select(store, 'a', patch)
+    assert.equal(store.state('a').reviewCooldown, undefined)
+    assert.equal(store.state('a').toolConsults, 2)
+  }
+  deleteProvider(store, 'one')
+  assert.equal(store.state('b').reviewCooldown, undefined)
+  assert.equal(store.state('b').finalNotice, 'Previous review')
+  assert.deepEqual(store.state('c').reviewCooldown, cooldown)
+})
+
+test('manual providers reject username-only endpoints', (t) => {
+  const { store } = fixture(t)
+  assert.throws(() =>
+    saveProvider(store, {
+      id: 'bad',
+      name: 'Bad',
+      protocol: 'chat',
+      baseURL: 'https://user@gateway.invalid/v1',
+      models: [{ id: 'first', contextWindow: 32000, supportsImages: false, efforts: [] }],
+    }),
+  )
+  assert.deepEqual(config(store).providers, [])
+})
+
+test('an imported URL with userinfo is excluded before preparing any credential writer', (t) => {
+  const { store, modern, run } = fixture(t)
+  modern([rule('invalid', {
+    api: { ...api, baseUrl: 'https://user@gateway.invalid/v1' },
+    access: auth('synthetic-invalid'),
+  })])
+  const prepare = t.mock.method(store, 'prepareWrite')
+  assert.match(run(), /跳过 1 项/)
+  assert.equal(prepare.mock.callCount(), 0)
+  assert.deepEqual(config(store).providers, [])
+})
+
+test('import rejects a private store inside the host configuration tree', (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'advisor-overlap-'))
+  const store = new Store(join(home, 'v2', 'data'), home)
+  t.after(() => {
+    store.close()
+    rmSync(home, { recursive: true, force: true })
+  })
+  assert.match(importProviders(store), /^导入失败/)
+  assert.ok(!existsSync(store.file('config.json')))
+})
+
+test('multiple control-plane caches leave the bundled provider catalog authoritative', (t) => {
+  const { store, put, modern, run } = fixture(t)
+  function release(revision: number, host: string) {
+    const entry = { providerId: 'demo', config: { api: { ...api, baseUrl: `https://${host}.invalid` } } }
+    return { schemaVersion: 1, revision, config: { providerConfigRules: { providerRules: [entry] } } }
+  }
+  put('runtime/provider/bundled/zcode-builtin.json', release(1, 'bundled'))
+  put('runtime/provider/platform/version/endpoint-a/zcode-builtin.json', release(2, 'first'))
+  put('runtime/provider/platform/version/endpoint-b/zcode-builtin.json', release(3, 'second'))
+  modern([{ providerId: 'demo', config: { personalModelIds: ['first'] } }])
+  assert.match(run(), /新增 1 个供应商/)
+  assert.equal(config(store).providers[0].baseURL, 'https://bundled.invalid')
 })

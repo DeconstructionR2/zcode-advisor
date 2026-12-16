@@ -696,3 +696,171 @@ test('oversized tool_result truncation is deterministic, post-redaction, surroga
   const withThink = serialize(session(task, thinking), { ...options, contextWindow: 200_000, redact })
   assert.ok(body(withThink).includes('R'.repeat(130_000)))
 })
+
+test('runtime tag spacing and closing slashes survive quoting in examples', () => {
+  for (const tag of ['<advice>', '< advisor-review >', '< / system-reminder >', '</advice>', '<ADVICE id="a">']) {
+    const sample = 'Example: ' + tag
+    const out = body(serialize(session(task, reply('example', sample)), options))
+    assert.ok(out.includes(tag.replace('<', '&lt;').replace('>', '&gt;')), tag)
+    assert.ok(reviewContext(sample, 'final').includes('<\\' + tag.slice(1)), tag)
+  }
+  for (const tag of ['<adviceNotes>', '<review>', '<advisor-reviews>']) {
+    assert.ok(body(serialize(session(task, reply('example', tag)), options)).includes(tag))
+    assert.ok(reviewContext(tag, 'final').includes(tag))
+  }
+  // The serializer accepts a word boundary, reviewContext requires a tag delimiter.
+  assert.ok(body(serialize(session(task, reply('example', '<advice.md>')), options)).includes('&lt;advice.md&gt;'))
+  assert.ok(reviewContext('<advice.md>', 'final').includes('<advice.md>'))
+})
+
+test('foreignProse skips adjacent quotations and keeps unquoted prose on each line', () => {
+  for (const pair of ['“”', '「」', '『』', '《》', '""', '``']) {
+    const title = pair[0] + '使用说明' + pair[1]
+    assert.equal(foreignProse(title + title), false, title)
+    assert.equal(foreignProse('请阅读' + title + '。'), true, title)
+  }
+  assert.equal(foreignProse('“甲”「乙」『丙』《丁》'), false)
+  const paragraph = '请核对配置。'.repeat(40)
+  assert.equal(foreignProse('a'.repeat(99) + paragraph), true)
+  assert.equal(foreignProse('a'.repeat(100) + paragraph), false)
+  assert.equal(foreignProse('“「中文」'), false)
+  assert.equal(foreignProse('“第一行\n第二行”'), true)
+  assert.equal(foreignProse('“\n“下一行”'), false)
+  assert.equal(foreignProse('“第一段\r第二段”'), false)
+})
+
+test('short all-clear reviews stay silent while qualifications and cut-off answers stay visible', () => {
+  for (const raw of ['No concerns found.', 'No issues found.', 'None.', 'Nothing to flag.', '✅ NO_CONCERNS', 'NO-CONCERNS']) {
+    assert.equal(reviewText(raw), '', raw)
+    assert.equal(reviewContext(raw, 'final'), '', raw)
+    assert.equal(adviseText(raw), raw)
+  }
+  for (const raw of [
+    'NO_CONCERNS but verify this.',
+    'No concerns except line 42.',
+    'No issues found.\nVerify the migration.',
+    'None. Check the logs.',
+    'Nothing to flag yet.',
+  ]) assert.equal(reviewText(raw), raw)
+  assert.ok(reviewText('No concerns found.', true).includes(fallback('truncated')))
+})
+
+test('an explicit all-verified confirmation stays silent only as a complete review', () => {
+  for (const raw of [
+    'NO_CONCERNS. All verified.',
+    'NO_CONCERNS.\nAll verified.',
+    '**NO_CONCERNS**\r\n\r\nAll verified!',
+    '```text\nNO_CONCERNS\nAll verified.\n```',
+  ]) {
+    assert.equal(reviewText(raw), '', raw)
+    assert.equal(reviewContext(raw, 'final'), '', raw)
+    assert.equal(adviseText(raw), raw)
+    const partial = reviewText(raw, true)
+    assert.ok(partial.endsWith(fallback('truncated')))
+    assert.ok(reviewContext(partial, 'final').includes(partial))
+  }
+  for (const raw of [
+    'NO_CONCERNS. All verified except the migration.',
+    'NO_CONCERNS.\nAll verified.\nRecheck the release build.',
+    'NO_CONCERNS. Verify the migration.',
+  ]) assert.equal(reviewText(raw), raw)
+})
+
+test('a conversational dash may introduce a progress promise or substantive advice', () => {
+  assert.equal(isIntentStub("Alright — I'll dig into `src/core/consultation.ts` and report back."), true)
+  assert.equal(isIntentStub('Okay – I’ll review the diff and report back.'), true)
+  for (const raw of [
+    "Alright — I'll dig into `src/core/consultation.ts` and report back. Keep the early return.",
+    "Alright — I'll review the diff, but fix the build first.",
+    "Alright — I'll check the file and report back once you add tests.",
+    'Let me check the diff — the migration drops active user rows.',
+  ]) assert.equal(isIntentStub(raw), false, raw)
+})
+
+test('isIntentStub distinguishes progress updates from concrete advice about the user', () => {
+  for (const line of [
+    'Let me look at your file first.',
+    'Let me quickly check this for you.',
+    "I'll start by examining what you've done.",
+    'Checking the file now.',
+    'Going to read the file now.',
+    'Reviewing the results first.',
+  ]) assert.equal(isIntentStub(line), true, line)
+  for (const line of [
+    'Let me be direct: nothing is wrong.',
+    'No blockers.',
+    'You should add a test for the empty input.',
+    'Let me check whether you should use a lock.',
+    'Let me check if your code has a missing guard first.',
+    'Let me check the diff, but save your work first.',
+    'Let me review the changes and back up your file first.',
+    'Let me check this, but the fix may not work for you.',
+    'Checking the file now prevents data loss.',
+    'Going to production now will break the build.',
+    'Going to read the file now, but you must fix the tests.',
+  ]) assert.equal(isIntentStub(line), false, line)
+})
+
+test('a review stored as a user message cannot displace the first real task on overflow', () => {
+  const review: Message = {
+    id: 'review',
+    role: 'user',
+    blocks: [{ type: 'text', text: '<advisor-review>' + 'r'.repeat(40_000) + '</advisor-review>' }],
+  }
+  const result = serialize(session(review, task, reply('last', 'Latest update.')), {
+    ...options,
+    contextWindow: 8_192,
+  })
+  assert.equal(result.overflow, false)
+  assert.doesNotMatch(body(result), /<advisor-review>/)
+  assert.match(body(result), /Fix the parser\./)
+  assert.match(body(result), /Latest update\./)
+})
+
+test('review character limits never split a surrogate pair', () => {
+  const prefix = 'x'.repeat(5_999)
+  const cut = reviewText(prefix + '🚀')
+  assert.equal(cut.split('\n')[0], prefix)
+  assert.equal(reviewText('x'.repeat(5_998) + '🚀'), 'x'.repeat(5_998) + '🚀')
+})
+
+test('a stray closing fence cannot turn preceding advice into a silent review', () => {
+  const reply = 'Keep the failing test.\nNO_CONCERNS\n```'
+  assert.equal(reviewText(reply), reply)
+})
+
+test('a shorter fence does not end a fenced verdict example', () => {
+  assert.equal(parseVerdict('````text\n```\nVerdict: stop\n````\nVerdict: proceed'), 'proceed')
+})
+
+test('parseVerdict separates Markdown list and quote examples from review prose', () => {
+  for (const example of [
+    '- ```text\n  Verdict: stop\n  ```',
+    '  * ~~~\n    Verdict: stop\n    ~~~',
+    '1. ```\n   Verdict: stop\n   ```',
+    '> ```\n> Verdict: stop\n> ```',
+    '> - ~~~\n>   Verdict: stop\n>   ~~~',
+    '- ```\nVerdict: stop\n```',
+    '> ```\nVerdict: stop\n> ```',
+  ]) {
+    assert.equal(parseVerdict(example), 'unknown', example)
+    assert.equal(parseVerdict(example + '\nVerdict: proceed'), 'proceed', example)
+    assert.equal(parseVerdict('Verdict: proceed\n' + example + '\nVerdict: stop'), 'unknown', example)
+  }
+  assert.equal(parseVerdict('- ```inline```\nVerdict: proceed'), 'proceed')
+  assert.equal(parseVerdict('> ```inline```\nVerdict: proceed'), 'proceed')
+  assert.equal(parseVerdict('```md\n> ```\nVerdict: stop\n```\nVerdict: proceed'), 'proceed')
+})
+
+test('a verdict heading applies to at most the next three lines', () => {
+  assert.equal(parseVerdict('## Verdict\n\n\nstop'), 'stop')
+  assert.equal(parseVerdict('## Verdict\n\n\n\nstop'), 'unknown')
+})
+
+test('parseVerdict reconciles a heading followed by a labeled verdict', () => {
+  for (const [heading, label] of [['proceed', 'stop'], ['stop', 'proceed']]) {
+    const prefix = '## Verdict\n' + heading + '\n\nReview notes.\nVerdict: '
+    assert.equal(parseVerdict(prefix + label), 'unknown')
+    assert.equal(parseVerdict(prefix + heading), heading)
+  }
+})

@@ -1,6 +1,6 @@
 import { lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { basename, isAbsolute, join, relative, sep } from 'node:path'
-import { config, providerSchema, resolveKey, secrets } from './config.ts'
+import { config, providerSchema, resetProviderFailures, resolveKey, secrets, type ProviderChanges } from './config.ts'
 import { debug } from './debug.ts'
 import type { Store } from './state-ledger.ts'
 import type { Effort, Model, Protocol, Provider } from './types.ts'
@@ -478,6 +478,7 @@ export function importProviders(store: Store): string {
           const resolved = resolveKey(key)
           if (resolved) privateValues.add(resolved)
         }
+        const changes: ProviderChanges = new Map()
         let added = 0,
           models = 0,
           newLevels = 0,
@@ -507,11 +508,13 @@ export function importProviders(store: Store): string {
             added++
             models += p.models.length
           } else {
+            const changed = new Set<string>()
             const saved = new Map(prev.models.map((m) => [m.id, m]))
             for (const model of p.models) {
               const current = saved.get(model.id)
               if (!current) {
                 prev.models.push(model)
+                changed.add(model.id)
                 models++
                 continue
               }
@@ -522,6 +525,7 @@ export function importProviders(store: Store): string {
               if (model.mapping === 'switch' || current.mapping === 'switch') {
                 if (model.mapping === 'switch' && current.mapping === 'switch' && !current.efforts.length && model.efforts.length) {
                   current.efforts.push(model.efforts[0])
+                  changed.add(model.id)
                   newSwitches++
                 }
                 continue
@@ -530,9 +534,11 @@ export function importProviders(store: Store): string {
               if (fresh.length) {
                 current.efforts.push(...fresh)
                 current.efforts.sort((a, b) => levels.indexOf(a) - levels.indexOf(b))
+                changed.add(model.id)
                 newLevels += fresh.length
               }
             }
+            if (changed.size) changes.set(p.id, changed)
           }
           if (!keys[p.id] && entry.credential) {
             const value = resolveKey(entry.credential)
@@ -544,11 +550,13 @@ export function importProviders(store: Store): string {
             })
             if (!reused) {
               keys[p.id] = entry.credential
+              if (prev) changes.set(p.id, 'all')
               filled++
             }
           }
           if (!resolveKey(keys[p.id])?.trim()) missing++
         }
+        resetProviderFailures(store, c, changes)
         // Publish the catalog first: an interrupted import can leave a missing credential, never an unbound one.
         if (models || newLevels || newSwitches) store.write('config.json', c)
         if (filled) store.write('secrets.json', keys, secretsWrite)

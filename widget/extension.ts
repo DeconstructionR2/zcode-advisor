@@ -1,5 +1,6 @@
 import { observe, owner } from './anchors.ts'
 import { mount, selectionInfo } from '../src/ui/controls.ts'
+import { reviewWarning } from '../src/ui/ledger.ts'
 import type { Call, View } from '../src/ui/contract.ts'
 
 const css = `
@@ -237,14 +238,19 @@ export function install({ port, token }: Descriptor, version: string) {
         else button.style.removeProperty('--label-max')
       }
     }
+    let cooldownTimer: ReturnType<typeof setTimeout> | undefined
     function paint(view: View) {
+      clearTimeout(cooldownTimer)
+      const remaining = (view.reviewCooldownUntil ?? 0) - Date.now()
+      if (remaining > 0) cooldownTimer = setTimeout(() => void controls.refresh(), remaining + 1)
       const { mode } = view.selection
       const { model, effective, eligibility } = selectionInfo(view)
       const enabled = mode !== 'off'
       const ready = enabled && eligibility === 'ready'
       const issue = enabled && !ready
+      const notice = reviewWarning(view)
       button.classList.toggle('active', ready)
-      button.classList.toggle('issue', issue)
+      button.classList.toggle('issue', issue || !!notice)
       button.classList.toggle('busy', view.busy)
       const name = model?.id ?? view.selection.model
       const modeLabel = mode[0].toUpperCase() + mode.slice(1)
@@ -263,6 +269,7 @@ export function install({ port, token }: Descriptor, version: string) {
         nextTitle = `Advisor: ${[name, effective].filter(Boolean).join(' · ')} (${modeLabel})`
       }
       if (view.busy) nextTitle += ' · Reviewing…'
+      if (notice) nextTitle += ' · ' + notice
       closedLabel = nextLabel
       currentTitle = nextTitle
       if (!tipVisible) button.title = nextTitle
@@ -363,6 +370,7 @@ export function install({ port, token }: Descriptor, version: string) {
       host,
       dispose: () => {
         disposed = true
+        clearTimeout(cooldownTimer)
         clearRoll()
         hideTooltip()
         resizer?.disconnect()

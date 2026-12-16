@@ -7,6 +7,7 @@ import { randomBytes } from 'node:crypto'
 import { setTimeout as wait } from 'node:timers/promises'
 import { defaults } from '../src/core/config.ts'
 import { toolName } from '../src/hooks/dispatch.ts'
+import { hookEvents } from '../src/hooks/events.ts'
 import { install } from '../widget/extension.ts'
 
 const root = 'dist/marketplace'
@@ -35,6 +36,7 @@ test('distribution: metadata, discoverable commands/hooks, exact official matche
     'Stop',
     'UserPromptSubmit',
   ])
+  assert.deepEqual(Object.keys(hooks).sort(), [...hookEvents].sort())
   assert.equal(hooks.PreToolUse[0].matcher, `^${toolName}$`)
   for (const name of Object.keys(hooks)) {
     const h = hooks[name][0].hooks[0]
@@ -71,6 +73,7 @@ test('extension installs once, calls scoped API and updates busy/active UI on st
   const bridge = { port: 34343, token: randomBytes(32).toString('hex') }
   const calls: string[] = []
   let busy = false
+  let finalNotice: string | undefined
   let frames!: ReadableStreamDefaultController<Uint8Array>
   const stream = new ReadableStream<Uint8Array>({
     start(c) {
@@ -102,6 +105,7 @@ test('extension installs once, calls scoped API and updates busy/active UI on st
       history: [],
       steps: 0,
       busy,
+      finalNotice,
     })
   })
   t.after(() => {
@@ -125,9 +129,13 @@ test('extension installs once, calls scoped API and updates busy/active UI on st
   await wait(25)
   assert.ok(signal.classList.contains('busy'))
   busy = false
+  finalNotice = 'rate_limited'
   frames.enqueue(new TextEncoder().encode('event: consultation_finished\ndata: {"sessionId":"first"}\n\n'))
   await wait(25)
   assert.ok(!signal.classList.contains('busy'))
+  assert.ok(signal.classList.contains('issue'))
+  assert.match(signal.title, /终审未完成.*限流/)
+  finalNotice = undefined
   win.document.querySelector('main')!.dataset.sessionId = 'second'
   await wait(25)
   assert.equal(calls.at(-1), 'second')

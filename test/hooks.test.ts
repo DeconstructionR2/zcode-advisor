@@ -1885,6 +1885,16 @@ test('CLI hook fails open on runtime storage errors while keeping strict session
     timeout: 5000,
   })
   assert.equal(mismatch.status, 1)
+  for (const event of [{ hook_event_name: 'Other', session_id: 's-1' }, { hook_event_name: 'Stop' }]) {
+    const invalid = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', hookScript], {
+      encoding: 'utf8',
+      env: { ...baseEnv, ZCODE_SESSION_ID: '', ZCODE_PLUGIN_DATA: 'relative/not-absolute' },
+      input: JSON.stringify(event),
+      timeout: 5000,
+    })
+    assert.equal(invalid.status, 1)
+    assert.equal(invalid.stdout, '')
+  }
 
   // 2. Runtime store initialization failure after valid hook auth fails open with {} and exit 0.
   const runtimeErr = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', hookScript], {
@@ -1912,27 +1922,45 @@ test('CLI hook fails open on runtime storage errors while keeping strict session
         '}',
       ].join('\n'),
     )
-    const closeErr = spawnSync(
-      process.execPath,
-      ['--disable-warning=ExperimentalWarning', '--import', pathToFileURL(patchFile).href, hookScript],
-      {
-        encoding: 'utf8',
-        env: { ...baseEnv, ZCODE_PLUGIN_DATA: dataDir },
-        input: JSON.stringify({
-          hook_event_name: 'PostToolUse',
-          session_id: 's-1',
-          tool_use_id: 'call-close-1',
-          tool_name: 'Read',
-          tool_input: {},
-          tool_response: 'ok',
-        }),
-        timeout: 5000,
-      },
-    )
+    const runWithCloseError = (event: Record<string, unknown>) =>
+      spawnSync(
+        process.execPath,
+        ['--disable-warning=ExperimentalWarning', '--import', pathToFileURL(patchFile).href, hookScript],
+        {
+          encoding: 'utf8',
+          env: { ...baseEnv, ZCODE_PLUGIN_DATA: dataDir },
+          input: JSON.stringify({ session_id: 's-1', ...event }),
+          timeout: 5000,
+        },
+      )
+    const closeErr = runWithCloseError({
+      hook_event_name: 'PostToolUse',
+      tool_use_id: 'call-close-1',
+      tool_name: 'Read',
+      tool_input: {},
+      tool_response: 'ok',
+    })
     assert.equal(closeErr.status, 0)
     assert.equal(closeErr.stdout, '{}')
     assert.deepEqual(JSON.parse(closeErr.stdout), {})
     assert.match(closeErr.stderr, /store close failed/)
+
+    // A successful non-empty response must survive cleanup, without a second JSON document.
+    const bound = runWithCloseError({
+      hook_event_name: 'PreToolUse',
+      tool_use_id: 'call-close-2',
+      tool_name: toolName,
+      tool_input: { question: 'Check the change.' },
+    })
+    assert.equal(bound.status, 0)
+    assert.deepEqual(JSON.parse(bound.stdout), {
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'allow',
+        updatedInput: { _session_id: 's-1', question: 'Check the change.' },
+      },
+    })
+    assert.match(bound.stderr, /store close failed/)
   } finally {
     rmSync(scratch, { recursive: true, force: true })
   }
@@ -2107,11 +2135,379 @@ test('consult() overflow rescue tightens tool_result cap to OVERFLOW_TOOL_RESULT
   captured = ''
   const pass2 = await consult(engine, 'p2', 'tool')
   assert.equal(pass2.outcome, 'advice')
-  // Proves the 750k head task (~250k tokens > 200k default cap) survived, confirming Pass 2 ran.
+  // The full window preserved the task. Both overflow passes can do this.
   assert.ok(captured.includes('TASK-750K-' + 'M'.repeat(1000)))
   assert.ok(captured.includes('PASS2-HEAD-'))
   assert.ok(captured.includes('-PASS2-TAIL'))
   assert.ok(captured.includes('[REDACTED]'))
   assert.equal(captured.includes(key.slice(0, 12)), false)
   assert.equal(captured.includes(key.slice(-12)), false)
+})
+
+test('audit history, totals and original advice are scoped to the selected session', (t) => {
+  const { store } = setup(t)
+  store.atomic(() => {
+    for (const id of ['a', 'b'])
+      store.appendAudit(id, {
+        at: 1, kind: 'tool', duration: 1, outcome: 'advice', text: id, original: 'full ' + id,
+      })
+  })
+  const [first] = store.history('a')
+  const [second] = store.history('b')
+  assert.equal(store.history('a').length, 1)
+  assert.equal(store.history('b').length, 1)
+  assert.equal(store.summary('a').totals.calls, 1)
+  assert.equal(store.original('a', first.seq), 'full a')
+  assert.equal(store.original('b', second.seq), 'full b')
+  assert.throws(() => store.original('b', first.seq), /Original unavailable/)
+})
+
+test('expired review reservations restore work once within the same turn', (t) => {
+  const { store } = setup(t, 'proactive')
+  store.update('a', (state) => {
+    state.steps = 3
+    state.busy = { owner: 'review', until: Date.now() - 1, turn: state.turn, reserved: 2, compacted: true }
+  })
+  store.update('a', (state) => {
+    assert.equal(state.busy, undefined)
+    assert.equal(state.compacted, true)
+    assert.equal(state.steps, 5)
+  })
+  assert.equal(store.state('a').steps, 5)
+})
+
+test('tool consultations respect off and proactive modes without sending', async (t) => {
+  for (const mode of ['off', 'proactive'] as const) {
+    const { engine, user, calls } = setup(t, mode)
+    await user()
+    const result = await consult(engine, 'a', 'tool')
+    assert.equal(result.outcome, mode)
+    assert.ok(result.text)
+    assert.equal(calls.length, 0)
+  }
+})
+
+test('the full context window preserves mid-size tool results before tighter truncation', async (t) => {
+  const { store, run, engine, calls } = setup(t)
+  const provider = config(store).providers[0]
+  saveProvider(store, {
+    ...provider,
+    models: [{ ...provider.models[0], contextWindow: 1_000_000 }],
+  })
+  // The mandatory first message alone exceeds the default 200k token window.
+  await run('UserPromptSubmit', { prompt: 'Review the report. ' + 'Report section. '.repeat(47_000) })
+  // Only the second pass keeps this result intact. The third cuts it to 32k.
+  const report = 'Start. ' + 'first '.repeat(4_000) + 'Middle of report. ' + 'second '.repeat(3_500) + 'End.'
+  await run('PostToolUse', {
+    tool_name: 'Read', tool_use_id: 'report', tool_input: {}, tool_response: report,
+  })
+  assert.equal((await consult(engine, 'a', 'tool')).outcome, 'advice')
+  assert.equal(calls.length, 1)
+  assert.ok(calls[0].includes('Review the report.'))
+  assert.ok(calls[0].includes(report))
+})
+
+test('preflight failures pause tool retries until the missing credential is supplied', async (t) => {
+  const { engine, user, calls, store, key } = setup(t)
+  await user()
+  const provider = config(store).providers[0]
+  saveProvider(store, provider, undefined, true)
+  for (let i = 0; i < MAX_CONSECUTIVE_TOOL_FAILURES; i++)
+    assert.equal((await consult(engine, 'a', 'tool')).outcome, 'model_unavailable')
+  saveProvider(store, { ...provider, name: 'Renamed' })
+  assert.equal((await consult(engine, 'a', 'tool')).outcome, 'consult_limit')
+  assert.equal(calls.length, 0)
+  assert.equal(store.state('a').toolConsults, 0)
+  saveProvider(store, provider, key)
+  assert.equal((await consult(engine, 'a', 'tool')).outcome, 'advice')
+  assert.equal(calls.length, 1)
+})
+
+test('preflight overflow counts once per consultation and resets on real tool work', async (t) => {
+  const { engine, user, post, calls, store } = setup(t)
+  await user('Report section. '.repeat(25_000))
+  const outcomes = []
+  for (let i = 0; i < 4; i++) outcomes.push((await consult(engine, 'a', 'tool')).outcome)
+  assert.deepEqual(outcomes, ['context_overflow', 'context_overflow', 'context_overflow', 'consult_limit'])
+  assert.equal(store.history('a').length, 3)
+  await post()
+  assert.equal((await consult(engine, 'a', 'tool')).outcome, 'context_overflow')
+  assert.equal(store.state('a').consecutiveToolFailures, 1)
+  assert.equal(calls.length, 0)
+})
+
+test('provider edits reset only affected failure streaks and preserve successful call counts', (t) => {
+  const { store } = setup(t)
+  const provider = config(store).providers[0]
+  const [model] = provider.models
+  const other = { ...model, id: 'second' }
+  saveProvider(store, { ...provider, models: [model, other] })
+  select(store, 'b', { model: other.id })
+  select(store, 'a', { model: model.id })
+  for (const id of ['a', 'b']) {
+    store.update(id, (state) => {
+      state.consecutiveToolFailures = 3
+      state.toolConsults = 1
+    })
+  }
+  saveProvider(store, { ...provider, models: [{ ...model, contextWindow: 128000 }, { ...other, name: 'Second' }] })
+  assert.equal(store.state('a').consecutiveToolFailures, 0)
+  assert.equal(store.state('a').toolConsults, 1)
+  assert.equal(store.state('b').consecutiveToolFailures, 3)
+})
+
+test('final reviews ignore complete all-clear replies and retain any follow-up advice', async (t) => {
+  const { engine, post, stop, user, store } = setup(t, 'proactive')
+  await user()
+  for (const text of ['No issues found.', 'No issues found. Verify the migration.']) {
+    engine.send = async () => ({ text, usage: { input: 10, output: 3, cached: 0 } })
+    await post()
+    const result = await stop()
+    if (text === 'No issues found.') {
+      assert.deepEqual(result, {})
+      assert.equal(store.history('a')[0].outcome, 'no_concerns')
+    } else {
+      assert.equal(result.decision, 'block')
+      assert.ok(result.reason.includes(text))
+    }
+  }
+})
+
+test('Stop accepts complete confirmations and retries a progress-only promise without hiding advice', async (t) => {
+  const { engine, user, post, stop, store } = setup(t, 'hybrid')
+  await user()
+  for (const [text, outcome, attempts] of [
+    ['NO_CONCERNS. All verified.', 'no_concerns', 1],
+    ["Alright — I'll dig into `src/core/consultation.ts` and report back.", 'empty_response', 2],
+    ['NO_CONCERNS. All verified except the migration.', 'advice', 1],
+  ] as const) {
+    let calls = 0
+    engine.send = async () => {
+      calls++
+      return { text, usage: { input: 5, output: 3, cached: 0 } }
+    }
+    await post()
+    const result = await stop()
+    assert.equal(result.decision, outcome === 'advice' ? 'block' : undefined)
+    assert.equal(store.history('a')[0].outcome, outcome)
+    assert.equal(calls, attempts)
+  }
+})
+
+test('ledger session identifiers exclude inherited object names', (t) => {
+  const { store } = setup(t)
+  for (const id of ['toString', 'constructor']) {
+    assert.throws(() => store.state(id), /Invalid session/)
+  }
+  assert.equal(store.state('constructor-2').turn, 0)
+})
+
+test('committed and discarded writes cannot publish a second value', (t) => {
+  const { store } = setup(t)
+  const original = config(store)
+  const committed = store.prepareWrite('config.json')
+  committed.commit(original)
+  assert.throws(() => committed.commit({}), /no longer usable/)
+  const discarded = store.prepareWrite('config.json')
+  discarded.discard()
+  assert.throws(() => discarded.commit({}), /no longer usable/)
+  assert.deepEqual(config(store), original)
+})
+
+test('draft prompt hooks leave the template without turn state or a transcript', async (t) => {
+  const { store, run } = setup(t)
+  assert.deepEqual(await run('UserPromptSubmit', { prompt: 'draft prompt' }, 'draft'), {})
+  assert.equal(store.state('draft').turn, 0)
+  assert.ok(!existsSync(store.log('draft')))
+})
+
+test('app-only tool events never count as work or enter the sidecar', async (t) => {
+  const { store, run } = setup(t, 'hybrid')
+  for (const event of ['PostToolUse', 'PostToolUseFailure']) {
+    await run(event, { tool_name: `${toolName}_save`, tool_use_id: randomUUID(), tool_input: { name: 'panel' } })
+  }
+  assert.equal(store.state('a').steps, 0)
+  assert.ok(!existsSync(store.log('a')))
+})
+
+test('successful consultations remember the final transcript boundary exactly once', async (t) => {
+  const { store, engine, user } = setup(t)
+  await user('task')
+  const latest = readTranscript(store.home, 'a', store.log('a')).messages.at(-1)!
+  for (let i = 0; i < 2; i++) {
+    assert.equal((await consult(engine, 'a', 'tool')).outcome, 'advice')
+    assert.deepEqual(store.state('a').boundaries, [latest.id])
+  }
+})
+
+test('finalization gives up after six lock retries', async (t) => {
+  const { store, engine, user } = setup(t)
+  await user()
+  const update = store.update.bind(store)
+  let finalizing = false
+  let attempts = 0
+  engine.send = async () => {
+    finalizing = true
+    return { text: 'Advice.', usage: { input: 1, output: 1, cached: 0 } }
+  }
+  t.mock.method(store, 'update', (id: string, fn: Parameters<typeof update>[1]) => {
+    if (finalizing && ++attempts <= 7) throw Object.assign(Error('database busy'), { errcode: 5 })
+    return update(id, fn)
+  })
+  await assert.rejects(consult(engine, 'a', 'tool'), /database busy/)
+  assert.equal(attempts, 7)
+  assert.equal(store.history('a').length, 0)
+})
+
+test('a connection test cannot displace the latest advice in the ledger summary', (t) => {
+  const { store } = setup(t)
+  store.atomic(() => {
+    store.appendAudit('a', { at: 1, kind: 'tool', duration: 1, outcome: 'advice', text: 'review' })
+    store.appendAudit('a', { at: 2, kind: 'test', duration: 1, outcome: 'advice', text: 'diagnostic' })
+  })
+  assert.equal(store.summary('a').latestAdvice, 'review')
+  assert.equal(store.summary('a').totals.calls, 2)
+})
+
+test('binding a new call prunes stale pending rows across sessions', async (t) => {
+  const { store, run } = setup(t)
+  const bindCall = (id: string) =>
+    run('PreToolUse', { tool_name: toolName, tool_use_id: randomUUID(), tool_input: {} }, id)
+  await bindCall('a')
+  assert.equal(store.db.prepare('UPDATE pending SET ts=?').run(Date.now() - 31000).changes, 1)
+  await bindCall('b')
+  assert.deepEqual(store.db.prepare('SELECT id FROM pending').all().map((row) => row.id), ['b'])
+})
+
+test('a stale connection-test lease expires independently of an active review', (t) => {
+  const { store } = setup(t)
+  store.update('a', (state) => {
+    state.testing = { owner: 'stale', turn: state.turn, until: Date.now() - 1 }
+    state.busy = { owner: 'live', turn: state.turn, until: Date.now() + 60000 }
+  })
+  const state = store.state('a')
+  assert.equal(state.testing, undefined)
+  assert.equal(state.busy?.owner, 'live')
+})
+
+test('a missed final review is visible to the panel and announced on just the next real turn', async (t) => {
+  const { engine, user, post, stop, store } = setup(t, 'hybrid')
+  const panel = () => act(engine, 'a', 'state', {}, new AbortController().signal)
+  await user()
+  await stop()
+  assert.equal(store.state('a').finalNotice, undefined)
+  await post()
+  engine.send = async () => { throw Error('rate_limited') }
+  assert.deepEqual(await stop(), {})
+  assert.equal((await panel()).finalNotice, 'rate_limited')
+  assert.equal(store.history('a').length, 1)
+  const control = await user('/advisor status')
+  assert.doesNotMatch(control.hookSpecificOutput.additionalContext, /previous final advisor review/)
+  assert.equal((await panel()).finalNotice, 'rate_limited')
+  assert.match((await user()).hookSpecificOutput.additionalContext, /^The previous final advisor review did not complete/)
+  assert.equal((await panel()).finalNotice, undefined)
+  assert.deepEqual(await user(), {})
+  assert.equal(store.history('a').length, 1)
+})
+
+test('busy final review preserves pending steps and a successful retry clears the notice', async (t) => {
+  const { user, post, stop, store, calls } = setup(t, 'hybrid')
+  await user()
+  await post()
+  store.update('a', (s) => {
+    s.busy = { owner: 'active', turn: s.turn, kind: 'proactive', until: Date.now() + 30_000 }
+  })
+  assert.deepEqual(await stop(), {})
+  assert.equal(store.state('a').steps, 1)
+  assert.equal(store.state('a').finalNotice, 'busy')
+  assert.equal(store.history('a').length, 0)
+  assert.equal(calls.length, 0)
+  store.update('a', (s) => { delete s.busy })
+  assert.deepEqual(await stop(), {})
+  assert.equal(store.state('a').finalNotice, undefined)
+  assert.equal(store.history('a')[0].outcome, 'no_concerns')
+  assert.deepEqual(await user(), {})
+})
+
+test('Stop reports a pending mid-turn review even while all steps are reserved', async (t) => {
+  const { engine, store, user, post, stop, run } = setup(t, 'proactive')
+  select(store, 'a', { reviewEverySteps: 1 })
+  const entered = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  engine.send = async () => {
+    entered.resolve()
+    await resume.promise
+    return { text: 'NO_CONCERNS', usage: { input: 3, output: 1, cached: 0 } }
+  }
+  await user()
+  const review = post()
+  await entered.promise
+  try {
+    assert.equal(store.state('a').steps, 0)
+    await run('Stop', { is_interrupt: true })
+    assert.equal(store.state('a').finalNotice, undefined)
+    assert.deepEqual(await stop(), {})
+    assert.equal(store.state('a').finalNotice, 'busy')
+  } finally {
+    resume.resolve()
+    await review
+  }
+  assert.deepEqual(store.history('a').map((e) => e.kind), ['proactive'])
+  t.mock.method(store, 'append', () => { throw Error('write failed') })
+  assert.match((await user()).hookSpecificOutput.additionalContext, /previous final advisor review/)
+  assert.equal(store.state('a').finalNotice, undefined)
+})
+
+test('late failures cannot restore a cooldown or failure counter after a settings repair', async (t) => {
+  const { engine, user, post, stop, store } = setup(t, 'hybrid')
+  await user()
+  for (const repair of ['timeout', 'provider', 'tool']) {
+    await post()
+    engine.send = async () => {
+      if (repair === 'timeout') select(store, 'a', { timeoutMs: 60_000 })
+      else saveProvider(store, config(store).providers[0], randomUUID())
+      throw Error('timeout')
+    }
+    if (repair === 'tool') await consult(engine, 'a', 'tool')
+    else await stop()
+    assert.equal(store.history('a')[0].outcome, 'timed_out')
+    assert.equal(store.state('a').reviewCooldown, undefined)
+    assert.equal(store.state('a').consecutiveToolFailures, 0)
+  }
+})
+
+test('automatic timeouts back off across turns, without charging skipped reviews or delaying tools', async (t) => {
+  const { engine, store, user, post, stop } = setup(t, 'hybrid')
+  const ok = engine.send!
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  let sends = 0
+  engine.send = async () => { sends++; throw Error('timeout') }
+  select(store, 'a', { midTurn: true, reviewEverySteps: 1 })
+  for (const minutes of [3, 10, 30, 30]) {
+    await user()
+    const count = sends
+    await post()
+    assert.equal(sends, count + 1)
+    const until = now + minutes * 60_000
+    assert.equal(store.state('a').reviewCooldown?.until, until)
+    assert.equal(store.state('a').finalNotice, undefined)
+    await user()
+    await post()
+    assert.deepEqual(await stop(), {})
+    assert.equal(store.state('a').steps, 1)
+    assert.equal(store.state('a').finalNotice, 'review_cooldown')
+    assert.equal(store.history('a').length, count + 1)
+    assert.equal(sends, count + 1)
+    now = until
+  }
+  // A final review may also enter cooldown. It must not suppress a manual consultation.
+  await stop()
+  assert.equal(store.state('a').finalNotice, 'timed_out')
+  assert.equal(store.state('a').reviewCooldown?.until, now + 30 * 60_000)
+  engine.send = ok
+  assert.equal((await consult(engine, 'a', 'tool')).outcome, 'advice')
+  assert.equal(store.state('a').reviewCooldown, undefined)
+  await post()
+  assert.equal(store.history('a')[0].outcome, 'no_concerns')
 })
