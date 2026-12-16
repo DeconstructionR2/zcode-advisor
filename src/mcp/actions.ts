@@ -110,6 +110,7 @@ export async function act(
     busy: !!(state.busy || state.testing),
     source: state.source,
     finalNotice: state.finalNotice,
+    reviewHalt: state.reviewHalt,
     reviewCooldownUntil: state.reviewCooldown && state.reviewCooldown.until > Date.now()
       ? state.reviewCooldown.until : undefined,
     steps: state.steps,

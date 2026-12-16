@@ -62,7 +62,7 @@ export function command(engine: Engine, id: string, prompt: string): CommandResu
     const status = eligibilityOf(store, id, config(store), next, state)
     const note = cmd === 'mid' && next.mode !== 'hybrid'
       ? ' This preference applies only to Hybrid. Proactive always runs mid-turn reviews.' : ''
-    return { feedback: `Advisor: ${JSON.stringify({ ...next, status, steps: state.steps })}${note}` }
+    return { feedback: `Advisor: ${JSON.stringify({ ...next, status, steps: state.steps, reviewHalt: state.reviewHalt })}${note}` }
   } catch {
     return { feedback: `Advisor: invalid or unavailable selection. ${help.feedback}` }
   }

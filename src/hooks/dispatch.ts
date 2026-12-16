@@ -96,6 +96,11 @@ export async function dispatch(engine: Engine, h: Hook, signal?: AbortSignal) {
           delete state.pendingFinal
           if (state.finalNotice) {
             notice = 'The previous final advisor review did not complete. Do not report that it passed.'
+            if (state.finalNotice === 'review_halted') {
+              notice = state.reviewHalt
+                ? `Automatic advisor reviews are paused after HTTP ${state.reviewHalt}. Check the provider and model settings in the Advisor panel. Do not report that the review passed.`
+                : 'The previous automatic advisor review did not complete. Do not report that it passed.'
+            }
             delete state.finalNotice
           }
           state.steps = 0

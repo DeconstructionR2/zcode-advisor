@@ -4,7 +4,7 @@ import { config, current, resolveKey, secrets, redact, redactor } from './config
 import { debug } from './debug.ts'
 import { readMain, readTranscript } from './transcript-reader.ts'
 import { OVERFLOW_TOOL_RESULT_CHARS, serialize } from './transcript-serializer.ts'
-import { request, type RequestOptions } from './provider-client.ts'
+import { request, unavailableStatus, type RequestOptions } from './provider-client.ts'
 import { canAdvise, fallbackEffort, isAutoThinking, plannedMaxTokens, supportsEffort } from './reasoning.ts'
 import {
   fallback,
@@ -189,6 +189,10 @@ export async function consult(
     }
     if (!allowed(s, kind, state)) return { denied: unavailable(kind === 'tool') }
     // Leave pending work intact. A skipped review is neither a paid call nor a pass.
+    if ((kind === 'proactive' || kind === 'final') && state.reviewHalt) {
+      // The original HTTP failure already queued one notice for the user.
+      return { denied: { outcome: 'review_halted', text: '' } }
+    }
     if ((kind === 'proactive' || kind === 'final') && state.reviewCooldown && state.reviewCooldown.until > at) {
       if (kind === 'final') state.finalNotice = 'review_cooldown'
       return { denied: { outcome: 'review_cooldown', text: '' }, missedFinal: kind === 'final' }
@@ -256,6 +260,7 @@ export async function consult(
   let boundary: string | undefined
   let main = admission.main
   let preflightReason: PreFlightReason | undefined
+  let halt: State['reviewHalt']
   let stubOriginal: string | undefined
   try {
     notify?.(id, 'consultation_started')
@@ -413,6 +418,8 @@ export async function consult(
             : Object.hasOwn(failures, reason)
               ? failures[reason]
               : 'provider_error'
+    if (audit.outcome === 'model_unavailable' && err instanceof Error && 'httpStatus' in err &&
+        unavailableStatus(err.httpStatus)) halt = err.httpStatus
     if (audit.outcome === 'empty_response' && stubOriginal) audit.original = stubOriginal
     audit.text = formatFallback(
       audit.outcome,
@@ -447,12 +454,19 @@ export async function consult(
             const interrupted = ['cancelled', 'steered', 'superseded'].includes(audit.outcome)
             if (reviewed || (kind === 'final' && !interrupted)) delete state.pendingFinal
             else if (kind === 'proactive' && !interrupted) state.pendingFinal = true
-            if (reviewed) delete state.reviewCooldown
+            if (reviewed) {
+              delete state.reviewCooldown
+              delete state.reviewHalt
+            }
             if (!settingsChanged && (kind === 'proactive' || kind === 'final') && audit.outcome === 'timed_out') {
               const streak = Math.min((state.reviewCooldown?.streak ?? 0) + 1, REVIEW_BACKOFF_MINUTES.length)
               state.reviewCooldown = { streak, until: Date.now() + REVIEW_BACKOFF_MINUTES[streak - 1] * 60_000 }
             }
-            if (kind === 'final') {
+            if (!settingsChanged && halt && kind !== 'tool') {
+              state.reviewHalt = halt
+              delete state.reviewCooldown
+              state.finalNotice = 'review_halted'
+            } else if (kind === 'final') {
               if (reviewed) delete state.finalNotice
               else if (!interrupted) state.finalNotice = audit.outcome
             }

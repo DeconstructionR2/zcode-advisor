@@ -33,9 +33,14 @@ const outcomes = new Map(
 )
 
 export function reviewWarning(view: View) {
-  const { finalNotice, reviewCooldownUntil } = view
+  const { finalNotice, reviewHalt, reviewCooldownUntil } = view
   const warnings: string[] = []
-  if (finalNotice) warnings.push(`上次终审未完成（${outcomes.get(finalNotice) ?? '请查看账本'}）。`)
+  if (reviewHalt) {
+    const check = reviewHalt === 404 ? '模型名称和服务地址' : '供应商凭据和访问权限'
+    warnings.push(`自动评审已暂停（HTTP ${reviewHalt}）。请检查${check}，修正配置或成功手动咨询后恢复。`)
+  } else if (finalNotice === 'review_halted') {
+    warnings.push('上次自动评审未完成。')
+  } else if (finalNotice) warnings.push(`上次终审未完成（${outcomes.get(finalNotice) ?? '请查看账本'}）。`)
   if (reviewCooldownUntil && reviewCooldownUntil > Date.now()) {
     const resume = new Date(reviewCooldownUntil).toLocaleTimeString('zh-CN')
     warnings.push(`自动评审超时，${resume} 后可再次巡检或终审。`)

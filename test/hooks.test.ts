@@ -2458,6 +2458,60 @@ test('failed mid-turn review is satisfied by a successful manual or automatic re
   }
 })
 
+test('automatic HTTP review halt survives turns, warns once and allows manual recovery', async (t) => {
+  const { store, user, post, stop, engine } = setup(t, 'hybrid')
+  select(store, 'a', { midTurn: true, reviewEverySteps: 1 })
+  const ok = engine.send!
+  let sends = 0
+  engine.send = async () => {
+    sends++
+    throw Object.assign(Error('unavailable'), { httpStatus: 401 })
+  }
+  await user()
+  await post()
+  assert.equal(store.state('a').reviewHalt, 401)
+  await stop()
+  assert.equal(store.state('a').finalNotice, 'review_halted')
+  assert.equal((await act(engine, 'a', 'state', {}, new AbortController().signal)).reviewHalt, 401)
+  assert.match((await user('/advisor status')).hookSpecificOutput.additionalContext, /"reviewHalt":401/)
+  assert.match((await user()).hookSpecificOutput.additionalContext, /paused.*401/)
+  await post()
+  await stop()
+  assert.deepEqual(await user(), {})
+  assert.equal(sends, 1)
+  assert.equal(store.history('a').length, 1)
+  engine.send = ok
+  assert.equal((await consult(engine, 'a', 'tool')).outcome, 'advice')
+  assert.equal(store.state('a').reviewHalt, undefined)
+  await post()
+  assert.equal(store.history('a')[0].kind, 'proactive')
+})
+
+test('automatic HTTP review halt only follows a current, confirmed upstream status', async (t) => {
+  const { store, user, post, stop, engine } = setup(t, 'hybrid')
+  for (const status of [403, 404, undefined, 429]) {
+    await user()
+    engine.send = async () => { throw Object.assign(Error('unavailable'), { httpStatus: status }) }
+    await post()
+    await stop()
+    assert.equal(store.state('a').reviewHalt, status === 403 || status === 404 ? status : undefined)
+    saveProvider(store, config(store).providers[0], randomUUID())
+    assert.equal(store.state('a').reviewHalt, undefined)
+  }
+  await user()
+  engine.send = async () => {
+    saveProvider(store, config(store).providers[0], randomUUID())
+    throw Object.assign(Error('unavailable'), { httpStatus: 401 })
+  }
+  await post()
+  await stop()
+  assert.equal(store.state('a').reviewHalt, undefined)
+  assert.equal(store.state('a').finalNotice, 'model_unavailable')
+  engine.send = async () => { throw Object.assign(Error('unavailable'), { httpStatus: 403 }) }
+  assert.equal((await consult(engine, 'a', 'tool')).outcome, 'model_unavailable')
+  assert.equal(store.state('a').reviewHalt, undefined)
+})
+
 test('a missed final review is visible to the panel and announced on just the next real turn', async (t) => {
   const { engine, user, post, stop, store } = setup(t, 'hybrid')
   const panel = () => act(engine, 'a', 'state', {}, new AbortController().signal)

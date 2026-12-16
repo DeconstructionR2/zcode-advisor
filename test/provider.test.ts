@@ -467,6 +467,30 @@ test('mixed DNS, empty DNS and private IPv6 answers cannot reach the wire; publi
   assert.equal(w.host, '[2606:4700:4700::1111]:8080')
 })
 
+test('access and model HTTP errors retain the numeric status without the provider response', async (t) => {
+  const w = transport(t)
+  for (const status of [401, 403, 404]) {
+    w.status = status
+    w.reply = status === 403 ? 'Private response text' : { error: { message: 'Private response text' } }
+    await assert.rejects(call('chat'), (err: unknown) => {
+      assert.ok(err instanceof Error)
+      assert.equal(err.message, 'unavailable')
+      assert.deepEqual({ ...err }, { httpStatus: status })
+      assert.equal(err.cause, undefined)
+      return true
+    })
+  }
+  // An application-level error in a successful HTTP response is not a 401.
+  w.status = 200
+  w.reply = { base_resp: { status_code: 1004 } }
+  await assert.rejects(call('chat'), (err: unknown) => {
+    assert.ok(err instanceof Error)
+    assert.equal(err.message, 'unavailable')
+    assert.ok(!('httpStatus' in err))
+    return true
+  })
+})
+
 test('redirects, API errors, partial and malformed replies return only normalized failures', async (t) => {
   const w = transport(t)
   const cases: [number, unknown, string][] = [

@@ -45,6 +45,7 @@ export type State = {
   consecutiveToolConsults?: number
   consecutiveToolFailures?: number
   reviewCooldown?: { streak: number; until: number }
+  reviewHalt?: 401 | 403 | 404
   pendingFinal?: boolean
   finalNotice?: string
   probe?: { first: string; count: number; marker: string }

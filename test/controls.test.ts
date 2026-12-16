@@ -107,6 +107,15 @@ test('the final review warning is session state, independent of configuration an
     await refresh()
     assert.equal(notice.hidden, true)
     assert.equal(notice.textContent, '')
+    view.reviewHalt = 401
+    await refresh()
+    assert.match(notice.textContent!, /已暂停.*401.*凭据.*恢复/)
+    view.reviewHalt = 404
+    await refresh()
+    assert.match(notice.textContent!, /已暂停.*404.*模型名称/)
+    view.reviewHalt = undefined
+    await refresh()
+    assert.equal(notice.hidden, true)
   }
 })
 
