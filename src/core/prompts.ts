@@ -409,7 +409,9 @@ function stripFencedLines(raw: string): string[] {
     const key = fence.marker[0]! + fence.depth
     const length = longest.get(key) ?? 0
     fence.hasCloser = length >= fence.marker.length
-    if (fence.canClose && !fence.hasCloser) longest.set(key, fence.marker.length)
+    // A fresh quote with a labelled opener owns its own closing marker.
+    if (!fence.canClose && i > 0 && source[i - 1]!.depth < fence.depth) longest.delete(key)
+    else if (fence.canClose && !fence.hasCloser) longest.set(key, fence.marker.length)
   }
 
   const lines: string[] = []
