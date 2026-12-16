@@ -18,6 +18,7 @@ const outcomes = new Map(
     model_unavailable: '模型不可用',
     busy: '当时已有评审在进行',
     review_cooldown: '当时处于超时冷却期',
+    final_capped: '已达终审打回上限',
     consult_limit: '已达咨询上限',
     provider_error: '供应商错误',
     timed_out: '超时',
@@ -33,9 +34,14 @@ const outcomes = new Map(
 )
 
 export function reviewWarning(view: View) {
-  const { finalNotice, reviewCooldownUntil } = view
+  const { finalNotice, reviewHalt, reviewCooldownUntil } = view
   const warnings: string[] = []
-  if (finalNotice) warnings.push(`上次终审未完成（${outcomes.get(finalNotice) ?? '请查看账本'}）。`)
+  if (reviewHalt) {
+    const check = reviewHalt === 404 ? '模型名称和服务地址' : '供应商凭据和访问权限'
+    warnings.push(`自动评审已暂停（HTTP ${reviewHalt}）。请检查${check}，修正配置或成功手动咨询后恢复。`)
+  } else if (finalNotice === 'review_halted') {
+    warnings.push('上次自动评审未完成。')
+  } else if (finalNotice) warnings.push(`上次终审未完成（${outcomes.get(finalNotice) ?? '请查看账本'}）。`)
   if (reviewCooldownUntil && reviewCooldownUntil > Date.now()) {
     const resume = new Date(reviewCooldownUntil).toLocaleTimeString('zh-CN')
     warnings.push(`自动评审超时，${resume} 后可再次巡检或终审。`)
@@ -123,11 +129,12 @@ export function ledger(ui: UI, compact: boolean, run: Run) {
     const { seq, at, kind, provider, model, effort, usage, outcome, verdict } = entry
     if (known.has(seq)) return
     const row = el('li')
+    const skipped = outcome === 'final_capped'
     const title = [
       kinds[kind],
       outcomes.get(outcome) ?? outcome,
       verdict ? (verdictLabels[verdict] ?? verdict) : '',
-      duration(entry.duration),
+      skipped ? '' : duration(entry.duration),
     ]
       .filter(Boolean)
       .join(' · ')
@@ -136,8 +143,8 @@ export function ledger(ui: UI, compact: boolean, run: Run) {
       .filter(Boolean)
       .join(' · ')
     details.firstElementChild!.append(el('span', 'hint', meta))
-    details.append(el('p', 'hint', `#${seq} · ${tokens(usage)}`))
-    advice(details, entry)
+    details.append(el('p', 'hint', `#${seq} · ${skipped ? '本次未调用顾问' : tokens(usage)}`))
+    if (!skipped) advice(details, entry)
     row.append(details)
     row.dataset.seq = String(seq)
     if (seq < oldest) {
@@ -151,6 +158,7 @@ export function ledger(ui: UI, compact: boolean, run: Run) {
     }
     known.add(seq)
     newest = Math.max(seq, newest)
+    if (skipped) return
     loaded.calls++
     loaded.duration += entry.duration
     if (verdict && verdict in loaded.verdicts) loaded.verdicts[verdict]++
@@ -169,7 +177,7 @@ export function ledger(ui: UI, compact: boolean, run: Run) {
     if (entries.length && (older || !overlaps)) cursor = Math.min(...entries.map((e) => e.seq))
     if (older && !entries.length) cursor = undefined
     for (const entry of entries) add(entry)
-    more.hidden = !cursor || cursor <= 1 || known.size === view.totals?.calls
+    more.hidden = !cursor || cursor <= 1 || known.size === (view.totals?.entries ?? view.totals?.calls)
     if (latestAdvice !== undefined || action === 'state')
       text(preview, latestAdvice?.trim() ? `最近建议 · ${latestAdvice}` : '')
     if (!view.totals && (older || action === 'original') && sessionTotals) return

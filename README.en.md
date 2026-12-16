@@ -16,6 +16,7 @@ Built entirely on ZCode's official extension APIs (Hooks + MCP Server + MCP Apps
 - **Multi-provider & protocol-aware reasoning**: Supports OpenAI Chat/Responses, Anthropic Messages, MiniMax, Kimi, and Gemini, with one-click read-only import from ZCode's provider config and protocol-accurate reasoning controls (`none`, `default`, `switch`, or distinct `tiers`).
 - **Prompt Cache, structured verdicts & session ledger**: Splits transcripts along stable cache boundaries; `tool` mode responses start with a single `Verdict: proceed | proceed with changes | stop` line (with non-blocking `unknown` fallback); the sidebar ledger tracks verdict counts, duration, token usage, cache hit rate, and redacted full originals on demand.
 - **Guardrails, timeout backoff & fail-open reliability**: Enforces per-turn `tool` soft caps (4), consecutive zero-step guards (2), consecutive failure limits (3, including preflight failures), and intent-stub filtering; surfaces missed final review reasons in the panel/shortcut and notifies the main model once on the next user turn; backs off automatic reviews for 3 / 10 / 30 minutes across turns after timeouts (keeping manual consultations available, cleared on success or relevant settings changes); fails open (`{}` / exit 0) on unexpected post-auth hook runtime errors.
+- **Automatic review recovery** — A failed mid-turn check leaves work pending for the final review without changing the normal interval. HTTP 401, 403 or 404 pauses automatic reviews for that session. Check provider credentials, permissions, model and endpoint in the panel. Correct the affected settings, turn Advisor off and on, or complete a successful manual consultation to resume.
 - **Official sidebar + optional Composer button**: The sidebar panel and `/advisor` command work out of the box, with an optional decoupled inline button next to the main model picker.
 
 ---
@@ -104,7 +105,7 @@ The sidebar and `/advisor` command work without any frontend widget. To mount an
 Once a real provider is configured and tested:
 
 1. **Test Hybrid + anti-double-billing**: Switch to `hybrid` and ask: *"Read README.en.md, tell me the default mode, then call advisor once and answer without further tool calls."* Expect one `tool` entry in the ledger and no duplicate `final` review.
-2. **Test Proactive + Stop blocking**: Switch to `proactive` with `N = 2`, ask the model to read two files, and verify a mid-turn check fires after step 2. If the model drops a requirement or makes an unverified completion claim, `Stop` returns `decision: "block"` with English feedback (the host caps continuations, and the plugin lets retries through when there is no new work).
+2. **Test Proactive + Stop blocking**: Switch to `proactive` with `N = 2`, ask the model to read two files, and verify a mid-turn check fires after step 2. If the model drops a requirement or makes an unverified completion claim, `Stop` returns `decision: "block"` with English feedback. The plugin allows up to two blocks per turn, reserving one slot if another hook started the continuation. It skips reviews with no pending work and records when the limit prevents another call.
 
 ---
 

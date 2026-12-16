@@ -567,11 +567,17 @@ test('batch resync scans failed sessions once and resets only affected selection
     store.update(id, (state) => {
       if (id !== 'b') state.consecutiveToolFailures = 3
       state.reviewCooldown = cooldown
+      if (id !== 'b') state.reviewHalt = 401
       state.finalNotice = 'Previous review'
       state.toolConsults = 2
       state.consecutiveToolConsults = 1
     })
   }
+  // This session has no cooldown, in-flight request or tool failures.
+  select(store, 'halted', { mode: 'hybrid', provider: 'one', model: 'second' })
+  store.update('halted', (state) => {
+    state.reviewHalt = 403
+  })
   modern([rule('one', { ...models, access: auth('synthetic-import') }), rule('two', models), rule('other')], {
     providerModelRules: [
       { providerId: 'two', modelId: 'first', config: { optionSpecs: { reasoningLevel: { values: ['high'] } } } },
@@ -585,14 +591,80 @@ test('batch resync scans failed sessions once and resets only affected selection
   prepare.mock.resetCalls()
   assert.doesNotMatch(run(), /推理档位|失败/)
   assert.equal(scans(), 0)
+  assert.equal(store.state('halted').reviewHalt, undefined)
   for (const [id, , , failures] of sessions) {
     const state = store.state(id)
     assert.equal(state.consecutiveToolFailures ?? 0, failures, id)
     assert.deepEqual(state.reviewCooldown, failures ? cooldown : undefined, id)
+    assert.equal(state.reviewHalt, failures ? 401 : undefined, id)
     assert.equal(state.finalNotice, 'Previous review', id)
     assert.equal(state.toolConsults, 2, id)
     assert.equal(state.consecutiveToolConsults, 1, id)
   }
+})
+
+test('a review halt survives unrelated edits and clears when the target or credential is repaired', (t) => {
+  const { store, modern, run } = fixture(t)
+  modern([rule('one', { personalModelIds: ['first', 'second'] }), rule('two')])
+  assert.match(run(), /新增 2 个供应商/)
+  const [one] = config(store).providers
+  select(store, 'a', { mode: 'hybrid', provider: 'one', model: 'first' })
+  select(store, 'b', { mode: 'hybrid', provider: 'one', model: 'second' })
+  select(store, 'c', { mode: 'hybrid', provider: 'two', model: 'first' })
+  for (const id of ['a', 'b', 'c']) {
+    store.update(id, (state) => {
+      state.reviewHalt = 404
+      state.finalNotice = 'review_halted'
+    })
+  }
+  saveProvider(store, { ...one, name: 'Display only' })
+  select(store, 'a', { timeoutMs: 45000 })
+  assert.equal(store.state('a').reviewHalt, 404)
+  one.models[0].efforts = ['high']
+  saveProvider(store, one)
+  assert.equal(store.state('a').reviewHalt, undefined)
+  assert.equal(store.state('b').reviewHalt, 404)
+  store.update('a', (state) => {
+    state.busy = { owner: 'old', turn: state.turn, until: Date.now() + 60000, kind: 'tool' }
+  })
+  saveProvider(store, one, 'synthetic-repaired')
+  assert.equal(store.state('a').busy?.settingsChanged, true)
+  assert.equal(store.state('b').reviewHalt, undefined)
+  assert.equal(store.state('b').finalNotice, 'review_halted')
+  assert.equal(store.state('c').reviewHalt, 404)
+  deleteProvider(store, 'two')
+  assert.equal(store.state('c').reviewHalt, undefined)
+})
+
+test('changing the selected target or explicitly re-enabling reviews clears a review halt', (t) => {
+  const { store, modern, run } = fixture(t)
+  modern([rule('one', { personalModelIds: ['first', 'second'] }), rule('two')])
+  assert.match(run(), /新增 2 个供应商/)
+  const [one] = config(store).providers
+  one.models[0].efforts = ['high']
+  saveProvider(store, one)
+  select(store, 'a', { mode: 'hybrid', provider: 'one', model: 'first' })
+  for (const patch of [
+    { effort: 'high' },
+    { model: 'second' },
+    { model: 'first' },
+    { provider: 'two' },
+  ] as const) {
+    store.update('a', (state) => {
+      state.reviewHalt = 403
+    })
+    select(store, 'a', patch)
+    assert.equal(store.state('a').reviewHalt, undefined)
+  }
+  store.update('a', (state) => {
+    state.reviewHalt = 401
+  })
+  select(store, 'a', { mode: 'off' })
+  const previous = store.state('a')
+  assert.equal(previous.reviewHalt, 401)
+  select(store, 'a', { mode: 'hybrid' })
+  assert.equal(store.state('a').reviewHalt, undefined)
+  assert.equal(store.state('a').rev, (previous.rev ?? 0) + 1)
 })
 
 test('manual edits clear review cooldown only for changed targets or review settings', (t) => {

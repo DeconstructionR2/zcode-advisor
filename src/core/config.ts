@@ -98,7 +98,10 @@ export function select(store: Store, id: string, patch: Partial<Selection>) {
         old.mode !== next.mode ||
         (old.mode === 'hybrid' && old.midTurn && !next.midTurn && state.busy?.kind === 'proactive')
       const revokeTest = changed || next.mode === 'off'
-      if ((revokeReview && state.busy) || (revokeTest && state.testing)) state.rev = (state.rev ?? 0) + 1
+      const clearHalt =
+        state.reviewHalt !== undefined && (changed || (old.mode === 'off' && next.mode !== 'off'))
+      if (clearHalt || (revokeReview && state.busy) || (revokeTest && state.testing))
+        state.rev = (state.rev ?? 0) + 1
       if (revokeReview) {
         // Revoke the exact lease in the same critical section as selection. Even
         // an off/on round trip between two polls must invalidate the old call.
@@ -109,6 +112,7 @@ export function select(store: Store, id: string, patch: Partial<Selection>) {
         state.consecutiveToolFailures = 0
       }
       if (changed || old.mode !== next.mode || old.timeoutMs !== next.timeoutMs) delete state.reviewCooldown
+      if (clearHalt) delete state.reviewHalt
       if (state.busy && old.timeoutMs !== next.timeoutMs) state.busy.settingsChanged = true
       if (revokeTest) delete state.testing
       c.sessionOverrides[id] = next
@@ -147,7 +151,9 @@ export function resetProviderFailures(store: Store, c: Config, changes: Provider
   if (!changes.size) return
   const candidates = store.db.prepare(`SELECT id, state FROM sessions
     WHERE json_extract(state,'$.consecutiveToolFailures') > 0
-       OR json_type(state,'$.reviewCooldown') IS NOT NULL OR json_type(state,'$.busy') IS NOT NULL`)
+       OR json_type(state,'$.reviewCooldown') IS NOT NULL
+       OR json_type(state,'$.reviewHalt') IS NOT NULL
+       OR json_type(state,'$.busy') IS NOT NULL`)
   const reset = store.db.prepare('UPDATE sessions SET state=? WHERE id=?')
   for (const { id, state } of candidates.all()) {
     const selected = current(c, String(id))
@@ -156,6 +162,7 @@ export function resetProviderFailures(store: Store, c: Config, changes: Provider
     const session: State = JSON.parse(String(state))
     if (session.consecutiveToolFailures) session.consecutiveToolFailures = 0
     delete session.reviewCooldown
+    delete session.reviewHalt
     // A late failure from the previous settings must not pause the repaired provider.
     if (session.busy) session.busy.settingsChanged = true
     reset.run(JSON.stringify(session), id)
@@ -234,6 +241,7 @@ export function deleteProvider(store: Store, providerId: string, activeSession?:
         releaseReview(state)
         delete state.testing
         delete state.reviewCooldown
+        delete state.reviewHalt
         state.guidanceInjected = false
         store.db.prepare('INSERT OR REPLACE INTO sessions VALUES (?,?)').run(sid, JSON.stringify(state))
       }

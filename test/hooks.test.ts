@@ -2390,6 +2390,193 @@ test('a stale connection-test lease expires independently of an active review', 
   assert.equal(state.busy?.owner, 'live')
 })
 
+test('failed mid-turn review leaves work for Stop without accelerating the next review', async (t) => {
+  const { engine, store, user, post, stop } = setup(t, 'proactive')
+  select(store, 'a', { reviewEverySteps: 2 })
+  let sends = 0
+  engine.send = async () => {
+    sends++
+    throw Error('rate_limited')
+  }
+  await user()
+  await post()
+  await post()
+  assert.equal(store.state('a').steps, 0)
+  assert.deepEqual(await stop(), {})
+  assert.equal(sends, 2)
+  assert.equal(store.state('a').finalNotice, 'rate_limited')
+  assert.deepEqual(store.history('a').map((row) => row.kind), ['final', 'proactive'])
+  await stop()
+  assert.equal(sends, 2)
+  assert.match((await user()).hookSpecificOutput.additionalContext, /previous final advisor review/)
+  assert.deepEqual(await user(), {})
+  await post()
+  await post()
+  await post()
+  assert.equal(sends, 3)
+  assert.equal(store.state('a').steps, 1)
+  await post()
+  assert.equal(sends, 4)
+  await user()
+  await stop()
+  assert.equal(sends, 4)
+})
+
+test('failed mid-turn review during cooldown reports the skipped final once and keeps the work pending', async (t) => {
+  const { engine, store, user, post, stop } = setup(t, 'hybrid')
+  select(store, 'a', { midTurn: true, reviewEverySteps: 1 })
+  await user()
+  engine.send = async () => { throw Error('timeout') }
+  await post()
+  assert.equal(store.state('a').finalNotice, undefined)
+  await stop()
+  assert.equal(store.state('a').finalNotice, 'review_cooldown')
+  assert.deepEqual(store.history('a').map((row) => row.outcome), ['timed_out'])
+  assert.match((await user()).hookSpecificOutput.additionalContext, /previous final advisor review/)
+  assert.deepEqual(await user(), {})
+  await stop()
+  assert.equal(store.state('a').finalNotice, undefined)
+})
+
+test('failed mid-turn review is satisfied by a successful manual or automatic review', async (t) => {
+  const { engine, store, user, post, stop } = setup(t, 'hybrid')
+  select(store, 'a', { midTurn: true, reviewEverySteps: 1 })
+  const ok = engine.send
+  for (const recovery of ['tool', 'proactive', 'final']) {
+    await user()
+    engine.send = async () => { throw Error('failed') }
+    await post()
+    engine.send = ok
+    if (recovery === 'tool') await consult(engine, 'a', 'tool')
+    else if (recovery === 'proactive') await post()
+    else await stop()
+    const before = store.history('a')
+    assert.equal(before[0].kind, recovery)
+    await stop()
+    assert.equal(store.history('a').length, before.length)
+    assert.equal(store.state('a').finalNotice, undefined)
+  }
+})
+
+test('automatic HTTP review halt survives turns, warns once and allows manual recovery', async (t) => {
+  const { store, user, post, stop, engine } = setup(t, 'hybrid')
+  select(store, 'a', { midTurn: true, reviewEverySteps: 1 })
+  const ok = engine.send!
+  let sends = 0
+  engine.send = async () => {
+    sends++
+    throw Object.assign(Error('unavailable'), { httpStatus: 401 })
+  }
+  await user()
+  await post()
+  assert.equal(store.state('a').reviewHalt, 401)
+  await stop()
+  assert.equal(store.state('a').finalNotice, 'review_halted')
+  store.update('a', (state) => {
+    state.busy = { turn: state.turn, kind: 'tool', owner: 'manual', until: Date.now() + 30_000 }
+  })
+  await stop()
+  assert.equal(store.state('a').finalNotice, 'review_halted')
+  store.update('a', (state) => { delete state.busy })
+  assert.equal((await act(engine, 'a', 'state', {}, new AbortController().signal)).reviewHalt, 401)
+  assert.match((await user('/advisor status')).hookSpecificOutput.additionalContext, /"reviewHalt":401/)
+  assert.match((await user()).hookSpecificOutput.additionalContext, /paused.*401/)
+  await post()
+  await stop()
+  assert.deepEqual(await user(), {})
+  assert.equal(sends, 1)
+  assert.equal(store.history('a').length, 1)
+  engine.send = ok
+  assert.equal((await consult(engine, 'a', 'tool')).outcome, 'advice')
+  assert.equal(store.state('a').reviewHalt, undefined)
+  await post()
+  assert.equal(store.history('a')[0].kind, 'proactive')
+})
+
+test('automatic HTTP review halt only follows a current, confirmed upstream status', async (t) => {
+  const { store, user, post, stop, engine } = setup(t, 'hybrid')
+  for (const status of [403, 404, undefined, 429]) {
+    await user()
+    engine.send = async () => { throw Object.assign(Error('unavailable'), { httpStatus: status }) }
+    await post()
+    await stop()
+    assert.equal(store.state('a').reviewHalt, status === 403 || status === 404 ? status : undefined)
+    saveProvider(store, config(store).providers[0], randomUUID())
+    assert.equal(store.state('a').reviewHalt, undefined)
+  }
+  await user()
+  engine.send = async () => {
+    saveProvider(store, config(store).providers[0], randomUUID())
+    throw Object.assign(Error('unavailable'), { httpStatus: 401 })
+  }
+  await post()
+  await stop()
+  assert.equal(store.state('a').reviewHalt, undefined)
+  assert.equal(store.state('a').finalNotice, 'model_unavailable')
+  engine.send = async () => { throw Object.assign(Error('unavailable'), { httpStatus: 403 }) }
+  assert.equal((await consult(engine, 'a', 'tool')).outcome, 'model_unavailable')
+  assert.equal(store.state('a').reviewHalt, undefined)
+})
+
+test('Stop caps two blocks, records one skipped review and resets on the next real turn', async (t) => {
+  const { engine, store, user, post, stop, run } = setup(t, 'hybrid')
+  let sends = 0
+  engine.send = async () => {
+    sends++
+    return { text: 'Run the remaining checks.', truncated: sends === 2, usage: { input: 3, output: 2, cached: 1 } }
+  }
+  await user()
+  for (const step of [1, 2]) {
+    await post()
+    assert.equal((await stop()).decision, 'block')
+    assert.deepEqual(await stop(), {})
+    assert.equal(sends, step)
+  }
+  await post()
+  assert.deepEqual(await run('Stop', { is_interrupt: true }), {})
+  assert.equal(store.state('a').finalNotice, undefined)
+  assert.deepEqual(await stop(), {})
+  assert.deepEqual(await stop(), {})
+  assert.equal(sends, 2)
+  assert.equal(store.state('a').finalNotice, 'final_capped')
+  assert.deepEqual(store.history('a').map((r) => r.outcome), ['final_capped', 'truncated', 'advice'])
+  const { totals } = store.summary('a')
+  assert.equal(totals.calls, 2)
+  assert.equal(totals.reported, 2)
+  assert.equal(totals.input, 6)
+  await user('/advisor status')
+  assert.deepEqual(await stop(), {})
+  assert.match((await user()).hookSpecificOutput.additionalContext, /review limit/)
+  await post()
+  assert.equal((await stop()).decision, 'block')
+  assert.equal(sends, 3)
+  assert.deepEqual(await user(), {})
+})
+
+test('Stop respects both host continuation flags and skips only after actual blocks', async (t) => {
+  const { engine, store, user, post, run } = setup(t, 'hybrid')
+  await user()
+  const ok = engine.send
+  const block = async () => ({ text: 'Run the tests.', usage: { input: 2, output: 2, cached: 0 } })
+  for (const key of ['stop_hook_active', 'stopHookActive']) {
+    await user()
+    const invoke = async (active: boolean) => {
+      await post()
+      return run('Stop', { [key]: active, last_assistant_message: 'ready' })
+    }
+    engine.send = ok
+    assert.deepEqual(await invoke(true), {})
+    engine.send = async () => { throw Error('failed') }
+    assert.deepEqual(await invoke(true), {})
+    engine.send = block
+    assert.equal((await invoke(true)).decision, 'block')
+    assert.deepEqual(await invoke(true), {})
+    assert.equal(store.history('a')[0].outcome, 'final_capped')
+    assert.equal((await invoke(false)).decision, 'block')
+    assert.equal((await invoke(true)).decision, 'block')
+  }
+})
+
 test('a missed final review is visible to the panel and announced on just the next real turn', async (t) => {
   const { engine, user, post, stop, store } = setup(t, 'hybrid')
   const panel = () => act(engine, 'a', 'state', {}, new AbortController().signal)

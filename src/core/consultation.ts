@@ -4,7 +4,7 @@ import { config, current, resolveKey, secrets, redact, redactor } from './config
 import { debug } from './debug.ts'
 import { readMain, readTranscript } from './transcript-reader.ts'
 import { OVERFLOW_TOOL_RESULT_CHARS, serialize } from './transcript-serializer.ts'
-import { request, type RequestOptions } from './provider-client.ts'
+import { request, unavailableStatus, type RequestOptions } from './provider-client.ts'
 import { canAdvise, fallbackEffort, isAutoThinking, plannedMaxTokens, supportsEffort } from './reasoning.ts'
 import {
   fallback,
@@ -36,6 +36,7 @@ export const MAX_TOOL_CONSULTS_PER_TURN = 4
 export const MAX_CONSECUTIVE_TOOL_CONSULTS = 2
 export const MAX_CONSECUTIVE_TOOL_FAILURES = 3
 const REVIEW_BACKOFF_MINUTES = [3, 10, 30]
+const MAX_STOP_BLOCKS = 2
 
 export type Event = 'consultation_started' | 'consultation_finished' | 'changed'
 export type Notify = (id: string, event: Event) => void
@@ -52,8 +53,9 @@ export function midTurn(s: Selection) {
 function allowed(s: Selection, kind: Kind | 'test', state: State) {
   if (kind === 'test') return true
   if (kind === 'tool') return toolMode(s)
-  if (!reviewing(s) || (!state.steps && !state.compacted)) return false
-  return kind === 'final' || (midTurn(s) && (state.compacted || state.steps >= s.reviewEverySteps))
+  if (!reviewing(s)) return false
+  if (kind === 'final') return !!(state.steps || state.pendingFinal || state.compacted)
+  return midTurn(s) && (!!state.compacted || state.steps >= s.reviewEverySteps)
 }
 const failures: Record<string, string> = {
   unavailable: 'model_unavailable',
@@ -177,10 +179,15 @@ export async function consult(
     kind === 'tool' ? toolFallback(outcome, reason) : fallback(outcome)
   if (options.signal?.aborted) return { outcome: 'cancelled', text: formatFallback('cancelled') }
   const slot = kind === 'test' ? 'testing' : 'busy'
+  const stop = kind === 'final' && options.live?.hook_event_name === 'Stop' ? options.live : undefined
   const admission = store.update(id, (state) => {
     const c = config(store)
     const s = current(c, id)
     if (kind === 'tool' && !toolMode(s)) return { denied: { outcome: s.mode, text: formatFallback(s.mode) } }
+    // A manual recovery attempt must not replace the original pause notice with "busy".
+    if ((kind === 'proactive' || kind === 'final') && state.reviewHalt) {
+      return { denied: { outcome: 'review_halted', text: '' } }
+    }
     if (state[slot]) {
       const missedFinal = kind === 'final' && allowed(s, kind, state)
       if (missedFinal) state.finalNotice = 'busy'
@@ -188,6 +195,21 @@ export async function consult(
     }
     if (!allowed(s, kind, state)) return { denied: unavailable(kind === 'tool') }
     // Leave pending work intact. A skipped review is neither a paid call nor a pass.
+    if (stop) {
+      const active = stop.stop_hook_active ?? stop.stopHookActive
+      // A missing flag is not evidence of a new chain. A continuation that
+      // started elsewhere already used one slot, even on repeated callbacks.
+      if (active === false) delete state.stopBlocks
+      else if (active === true && !state.stopBlocks) state.stopBlocks = 1
+      if ((state.stopBlocks ?? 0) >= MAX_STOP_BLOCKS) {
+        const first = state.finalNotice !== 'final_capped'
+        if (first) {
+          state.finalNotice = 'final_capped'
+          store.appendAudit(id, { at, kind: 'final', outcome: 'final_capped', duration: 0, text: '' })
+        }
+        return { denied: { outcome: 'final_capped', text: '' }, missedFinal: first }
+      }
+    }
     if ((kind === 'proactive' || kind === 'final') && state.reviewCooldown && state.reviewCooldown.until > at) {
       if (kind === 'final') state.finalNotice = 'review_cooldown'
       return { denied: { outcome: 'review_cooldown', text: '' }, missedFinal: kind === 'final' }
@@ -255,6 +277,7 @@ export async function consult(
   let boundary: string | undefined
   let main = admission.main
   let preflightReason: PreFlightReason | undefined
+  let halt: State['reviewHalt']
   let stubOriginal: string | undefined
   try {
     notify?.(id, 'consultation_started')
@@ -412,6 +435,8 @@ export async function consult(
             : Object.hasOwn(failures, reason)
               ? failures[reason]
               : 'provider_error'
+    if (audit.outcome === 'model_unavailable' && err instanceof Error && 'httpStatus' in err &&
+        unavailableStatus(err.httpStatus)) halt = err.httpStatus
     if (audit.outcome === 'empty_response' && stubOriginal) audit.original = stubOriginal
     audit.text = formatFallback(
       audit.outcome,
@@ -441,21 +466,36 @@ export async function consult(
             // Only a current lease may change review status. Never count
             // an interrupted or superseded request as a failed review.
             const reviewed = ['advice', 'no_concerns', 'truncated'].includes(audit.outcome)
-            if (reviewed) delete state.reviewCooldown
+            // A failed mid-turn review leaves work for Stop, not for the next
+            // step counter. Only an actual final attempt consumes that obligation.
+            const interrupted = ['cancelled', 'steered', 'superseded'].includes(audit.outcome)
+            if (reviewed || (kind === 'final' && !interrupted)) delete state.pendingFinal
+            else if (kind === 'proactive' && !interrupted) state.pendingFinal = true
+            // Commit the block and its audit together, only for the owning Stop.
+            if (stop && (audit.outcome === 'advice' || audit.outcome === 'truncated'))
+              state.stopBlocks = (state.stopBlocks ?? 0) + 1
+            if (reviewed) {
+              delete state.reviewCooldown
+              delete state.reviewHalt
+            }
             if (!settingsChanged && (kind === 'proactive' || kind === 'final') && audit.outcome === 'timed_out') {
               const streak = Math.min((state.reviewCooldown?.streak ?? 0) + 1, REVIEW_BACKOFF_MINUTES.length)
               state.reviewCooldown = { streak, until: Date.now() + REVIEW_BACKOFF_MINUTES[streak - 1] * 60_000 }
             }
-            if (kind === 'final') {
+            if (!settingsChanged && halt && kind !== 'tool') {
+              state.reviewHalt = halt
+              delete state.reviewCooldown
+              state.finalNotice = 'review_halted'
+            } else if (kind === 'final') {
               if (reviewed) delete state.finalNotice
-              else if (!['cancelled', 'steered', 'superseded'].includes(audit.outcome)) state.finalNotice = audit.outcome
+              else if (!interrupted) state.finalNotice = audit.outcome
             }
             if (kind === 'tool' && state.turn === lease.turn) {
               if (['advice', 'truncated'].includes(audit.outcome)) {
                 state.toolConsults = (state.toolConsults ?? 0) + 1
                 state.consecutiveToolConsults = (state.consecutiveToolConsults ?? 0) + 1
                 state.consecutiveToolFailures = 0
-              } else if (!settingsChanged && !['cancelled', 'steered', 'superseded'].includes(audit.outcome)) {
+              } else if (!settingsChanged && !interrupted) {
                 // Repeating a failed preflight also repeats transcript preparation.
                 state.consecutiveToolFailures = (state.consecutiveToolFailures ?? 0) + 1
               }

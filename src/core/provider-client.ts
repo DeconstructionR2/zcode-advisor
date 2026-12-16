@@ -150,7 +150,12 @@ function errorDetail(data: Record<string, unknown>, raw: string): string {
   )
 }
 
+export function unavailableStatus(status: unknown): status is 401 | 403 | 404 {
+  return status === 401 || status === 403 || status === 404
+}
+
 function failure(status: number, data: Record<string, unknown>, raw: string): Failure | undefined {
+  if (unavailableStatus(status)) return 'unavailable'
   const base = record(data.base_resp)
   const code = typeof base.status_code === 'string' ? Number(base.status_code) : (base.status_code ?? 0)
   if (typeof code !== 'number') return 'failed'
@@ -164,8 +169,7 @@ function failure(status: number, data: Record<string, unknown>, raw: string): Fa
   )
     return
   const detail = errorDetail(data, raw)
-  if (status === 401 || status === 403 || status === 404 || [1004, 1008, 2049, 1400010161].includes(code))
-    return 'unavailable'
+  if ([1004, 1008, 2049, 1400010161].includes(code)) return 'unavailable'
   if (
     status === 429 ||
     [1002, 2056, 2067].includes(code) ||
@@ -232,6 +236,7 @@ function parse(protocol: Protocol, model: string, status: number, body: string):
   if (error) {
     debug(`provider.${protocol}`, error, { code: status })
     const err = new Error(error)
+    if (unavailableStatus(status)) Object.assign(err, { httpStatus: status })
     if (error === 'failed' && status === 400 && /max[_ ]?(?:output[_ ]?)?tokens/i.test(errorDetail(data, body))) {
       Object.assign(err, { retryableMaxTokens: true })
     }

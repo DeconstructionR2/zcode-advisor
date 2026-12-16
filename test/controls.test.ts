@@ -90,6 +90,24 @@ function fixture(t: TestContext, compact = false, view = sample(), handler?: Cal
   return { window, tree, root, get, button, change, calls, view, ...controls }
 }
 
+test('a capped final review is visible without inflating call totals or hiding earlier history', async (t) => {
+  const { view, root, refresh, button } = fixture(t)
+  view.finalNotice = 'final_capped'
+  view.history = [{ seq: 14, at: 100, kind: 'final', outcome: 'final_capped', text: '', duration: 0 }]
+  view.totals = { calls: 1, entries: 2, duration: 5, input: 10, output: 1, cached: 0, reported: 1 }
+  await refresh()
+  assert.match(root.querySelector('.review-notice')!.textContent!, /上限/)
+  assert.match(root.querySelector('ol')!.textContent!, /上限/)
+  assert.doesNotMatch(root.querySelector('ol')!.textContent!, /用量未知/)
+  assert.equal(button('加载更早记录').hidden, false)
+  view.history.push({ seq: 9, at: 90, kind: 'final', outcome: 'advice', text: 'Check the result.', duration: 5 })
+  await refresh()
+  assert.equal(button('加载更早记录').hidden, true)
+  delete view.totals
+  await refresh()
+  assert.match(root.querySelector('.totals')!.textContent!, /已加载 1 次/)
+})
+
 test('the final review warning is session state, independent of configuration and action messages', async (t) => {
   for (const compact of [true, false]) {
     const { refresh, view, get } = fixture(t, compact)
@@ -107,6 +125,15 @@ test('the final review warning is session state, independent of configuration an
     await refresh()
     assert.equal(notice.hidden, true)
     assert.equal(notice.textContent, '')
+    view.reviewHalt = 401
+    await refresh()
+    assert.match(notice.textContent!, /已暂停.*401.*凭据.*恢复/)
+    view.reviewHalt = 404
+    await refresh()
+    assert.match(notice.textContent!, /已暂停.*404.*模型名称/)
+    view.reviewHalt = undefined
+    await refresh()
+    assert.equal(notice.hidden, true)
   }
 })
 
