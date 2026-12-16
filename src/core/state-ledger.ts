@@ -44,9 +44,19 @@ export type State = {
   toolConsults?: number
   consecutiveToolConsults?: number
   consecutiveToolFailures?: number
+  reviewCooldown?: { streak: number; until: number }
+  finalNotice?: string
   probe?: { first: string; count: number; marker: string }
   controlTurn?: boolean
-  busy?: { owner: string; until: number; turn: number; kind?: Kind; reserved?: number; compacted?: boolean }
+  busy?: {
+    owner: string
+    until: number
+    turn: number
+    kind?: Kind
+    reserved?: number
+    compacted?: boolean
+    settingsChanged?: boolean
+  }
   testing?: { owner: string; until: number; turn: number }
   main?: { provider: string; model: string; effort?: string }
   source?: 'sqlite' | 'sidecar'

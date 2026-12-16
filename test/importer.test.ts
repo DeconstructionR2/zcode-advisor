@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { config, saveProvider, secrets, select } from '../src/core/config.ts'
+import { config, deleteProvider, saveProvider, secrets, select } from '../src/core/config.ts'
 import { importProviders } from '../src/core/importer.ts'
 import { capabilities, reasoning } from '../src/core/reasoning.ts'
 import { Store } from '../src/core/state-ledger.ts'
@@ -547,6 +547,94 @@ test('importing a missing provider credential restores retries without spending 
   run()
   assert.equal(store.state('a').consecutiveToolFailures, 0)
   assert.equal(store.state('a').toolConsults, 1)
+})
+
+test('batch resync scans failed sessions once and resets only affected selections', (t) => {
+  const { store, modern, run } = fixture(t)
+  const models = { personalModelIds: ['first', 'second'] }
+  const cooldown = { streak: 2, until: Date.now() + 60_000 }
+  modern([rule('one', models), rule('two', models), rule('other')])
+  assert.match(run(), /新增 3 个供应商/)
+  const sessions = [
+    ['a', 'one', 'first', 0],
+    ['b', 'one', 'second', 0],
+    ['c', 'two', 'first', 0],
+    ['d', 'two', 'second', 3],
+    ['e', 'other', 'first', 3],
+  ] as const
+  for (const [id, provider, model] of sessions) {
+    select(store, id, { mode: 'tool', provider, model })
+    store.update(id, (state) => {
+      if (id !== 'b') state.consecutiveToolFailures = 3
+      state.reviewCooldown = cooldown
+      state.finalNotice = 'Previous review'
+      state.toolConsults = 2
+      state.consecutiveToolConsults = 1
+    })
+  }
+  modern([rule('one', { ...models, access: auth('synthetic-import') }), rule('two', models), rule('other')], {
+    providerModelRules: [
+      { providerId: 'two', modelId: 'first', config: { optionSpecs: { reasoningLevel: { values: ['high'] } } } },
+    ],
+  })
+  const prepare = t.mock.method(store.db, 'prepare')
+  const scans = () =>
+    prepare.mock.calls.filter(({ arguments: [sql] }) => /SELECT.*FROM sessions/is.test(sql)).length
+  assert.match(run(), /1 个推理档位/)
+  assert.equal(scans(), 1)
+  prepare.mock.resetCalls()
+  assert.doesNotMatch(run(), /推理档位|失败/)
+  assert.equal(scans(), 0)
+  for (const [id, , , failures] of sessions) {
+    const state = store.state(id)
+    assert.equal(state.consecutiveToolFailures ?? 0, failures, id)
+    assert.deepEqual(state.reviewCooldown, failures ? cooldown : undefined, id)
+    assert.equal(state.finalNotice, 'Previous review', id)
+    assert.equal(state.toolConsults, 2, id)
+    assert.equal(state.consecutiveToolConsults, 1, id)
+  }
+})
+
+test('manual edits clear review cooldown only for changed targets or review settings', (t) => {
+  const { store, modern, run } = fixture(t)
+  modern([rule('one', { personalModelIds: ['first', 'second'] }), rule('two')])
+  assert.match(run(), /新增 2 个供应商/)
+  const [one] = config(store).providers
+  const cooldown = { streak: 2, until: Date.now() + 60_000 }
+  function pause(id: string) {
+    store.update(id, (state) => {
+      state.reviewCooldown = cooldown
+      state.toolConsults = 2
+      state.finalNotice = 'Previous review'
+    })
+  }
+  for (const [id, provider, model] of [['a', 'one', 'first'], ['b', 'one', 'second'], ['c', 'two', 'first']]) {
+    select(store, id, { mode: 'hybrid', provider, model })
+    pause(id)
+  }
+  saveProvider(store, { ...one, name: 'New display name' })
+  assert.deepEqual(store.state('a').reviewCooldown, cooldown)
+  one.models[0].efforts = ['high']
+  saveProvider(store, one)
+  assert.equal(store.state('a').reviewCooldown, undefined)
+  assert.deepEqual(store.state('b').reviewCooldown, cooldown)
+  for (const patch of [
+    { mode: 'tool' },
+    { timeoutMs: 45000 },
+    { effort: 'high' },
+    { model: 'second' },
+    { model: 'first' },
+    { provider: 'two' },
+  ] as const) {
+    pause('a')
+    select(store, 'a', patch)
+    assert.equal(store.state('a').reviewCooldown, undefined)
+    assert.equal(store.state('a').toolConsults, 2)
+  }
+  deleteProvider(store, 'one')
+  assert.equal(store.state('b').reviewCooldown, undefined)
+  assert.equal(store.state('b').finalNotice, 'Previous review')
+  assert.deepEqual(store.state('c').reviewCooldown, cooldown)
 })
 
 test('manual providers reject username-only endpoints', (t) => {
