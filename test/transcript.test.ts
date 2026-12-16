@@ -744,3 +744,24 @@ test('short all-clear reviews stay silent while qualifications and cut-off answe
   ]) assert.equal(reviewText(raw), raw)
   assert.ok(reviewText('No concerns found.', true).includes(fallback('truncated')))
 })
+
+test('isIntentStub distinguishes progress updates from concrete advice about the user', () => {
+  for (const line of [
+    'Let me look at your file first.',
+    'Let me quickly check this for you.',
+    "I'll start by examining what you've done.",
+    'Checking the file now.',
+    'Going to read the file now.',
+    'Reviewing the results first.',
+  ]) assert.equal(isIntentStub(line), true, line)
+  for (const line of [
+    'Let me be direct: nothing is wrong.',
+    'No blockers.',
+    'You should add a test for the empty input.',
+    'Let me check whether you should use a lock.',
+    'Let me check if your code has a missing guard first.',
+    'Checking the file now prevents data loss.',
+    'Going to production now will break the build.',
+    'Going to read the file now, but you must fix the tests.',
+  ]) assert.equal(isIntentStub(line), false, line)
+})
