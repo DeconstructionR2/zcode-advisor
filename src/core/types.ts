@@ -12,7 +12,12 @@ export type Message = {
   )[]
   synthetic?: boolean
 }
-export type Transcript = { system: string[]; messages: Message[]; askUser: boolean }
+export type Transcript = {
+  system: string[]
+  messages: Message[]
+  askUser: boolean
+  source?: 'sqlite' | 'sidecar'
+}
 export type Kind = 'tool' | 'proactive' | 'final'
 export type Hook = Record<string, any> & { hook_event_name: string; session_id: string }
 export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'

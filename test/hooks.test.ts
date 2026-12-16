@@ -1,12 +1,14 @@
 import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
+import { pathToFileURL } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Store, type State } from '../src/core/state-ledger.ts'
 import {
@@ -20,11 +22,19 @@ import {
   redact,
   redactor,
 } from '../src/core/config.ts'
-import { consult, DEFAULT_ADVISOR_CONTEXT_WINDOW, eligibilityOf, type Engine } from '../src/core/consultation.ts'
+import {
+  consult,
+  DEFAULT_ADVISOR_CONTEXT_WINDOW,
+  eligibilityOf,
+  MAX_CONSECUTIVE_TOOL_CONSULTS,
+  MAX_CONSECUTIVE_TOOL_FAILURES,
+  MAX_TOOL_CONSULTS_PER_TURN,
+  type Engine,
+} from '../src/core/consultation.ts'
 import { importProviders } from '../src/core/importer.ts'
 import { readTranscript } from '../src/core/transcript-reader.ts'
 import { act } from '../src/mcp/actions.ts'
-import { fallback, guidance } from '../src/core/prompts.ts'
+import { fallback, guidance, toolFallback } from '../src/core/prompts.ts'
 import { dispatch, toolName } from '../src/hooks/dispatch.ts'
 import { consume } from '../src/hooks/binding.ts'
 import type { Selection } from '../src/core/types.ts'
@@ -392,7 +402,7 @@ test('same model with omitted main effort accepts only explicit high, xhigh and 
 })
 
 test('same model blocks equivalent effort and permits distinct tiers, including token budgets', async (t) => {
-  const { user, engine, store, calls } = setup(t)
+  const { user, post, engine, store, calls } = setup(t)
   await user()
   const p = config(store).providers[0]
   for (const effort of ['high', 'HIGH', 'medium', 'default']) {
@@ -402,6 +412,7 @@ test('same model blocks equivalent effort and permits distinct tiers, including 
     const result = await consult(engine, 'a', 'tool')
     assert.equal(result.outcome, effort.toLowerCase() === 'high' ? 'model_unavailable' : 'advice')
   }
+  await post()
   saveProvider(store, { ...p, protocol: 'anthropic', models: [{ ...p.models[0], mapping: 'thinking' }] })
   assert.equal((await consult(engine, 'a', 'tool')).outcome, 'advice')
   saveProvider(store, { ...p, protocol: 'gemini' })
@@ -1485,7 +1496,7 @@ test('max_tokens thinking-only response retries without thinking and never falls
   const empty = await consult(liveEngine, 'a', 'tool')
   assert.equal(received.length, 2)
   assert.equal(empty.outcome, 'empty_response')
-  assert.equal(empty.text, fallback('empty_response'))
+  assert.equal(empty.text, toolFallback('empty_response'))
   assert.notEqual(empty.outcome, 'provider_error')
   assert.deepEqual(store.history('a')[0]?.usage, { input: 100000, output: 16384, cached: 0 })
 
@@ -1515,6 +1526,7 @@ test('max_tokens thinking-only response retries without thinking and never falls
 
   // 4. Same-model advisor downgrades effort to high instead of disabling thinking and violating distinctness.
   received.length = 0
+  await user('Verify retry behavior on same-model downgrade.')
   store.update('a', (s) => {
     s.main = { provider: 'minimax-local', model: 'deepseek-flash' }
   })
@@ -1597,7 +1609,7 @@ test('mixed structured Chinese+English advice passes while pure Chinese stays no
   })
   const rejected = await consult(engine, 'a', 'tool')
   assert.equal(rejected.outcome, 'non_english')
-  assert.equal(rejected.text, fallback('non_english'))
+  assert.equal(rejected.text, toolFallback('non_english'))
   assert.equal(store.history('a')[0]?.hasOriginal, true)
 })
 
@@ -1649,4 +1661,457 @@ test('optimistic 1M contextWindow trims large multi-turn transcripts to default 
   const fallbackBig = await consult(engine, 'b', 'tool')
   assert.equal(fallbackBig.outcome, 'advice')
   assert.ok(captured.includes('giant-'))
+})
+
+test('pre-flight eligibility reports actionable reasons and isolates LLM-only anti-lying wording from UI tests', async (t) => {
+  const { engine, store, user } = setup(t, 'tool')
+  await user('Check pre-flight errors.')
+
+  // busy slot -> dedicated outcome + actionable message
+  store.update('a', (state) => {
+    state.busy = { owner: 'other', turn: state.turn, until: Date.now() + 30_000 }
+  })
+  const busyRes = await consult(engine, 'a', 'tool')
+  assert.equal(busyRes.outcome, 'busy')
+  assert.equal(busyRes.text, toolFallback('busy', 'busy'))
+  store.update('a', (state) => {
+    delete state.busy
+  })
+
+  // same_model -> actionable message
+  store.update('a', (state) => {
+    state.main = { provider: 'review', model: 'strong', effort: 'high' }
+  })
+  const sameRes = await consult(engine, 'a', 'tool')
+  assert.equal(sameRes.outcome, 'model_unavailable')
+  assert.equal(sameRes.text, toolFallback('model_unavailable', 'same_model'))
+  store.update('a', (state) => {
+    delete state.main
+  })
+
+  // missing_key -> actionable message for tool, plain fallback (no LLM reminder) for UI test
+  const p = config(store).providers[0]!
+  saveProvider(store, p, undefined, true)
+  const keyTool = await consult(engine, 'a', 'tool')
+  assert.equal(keyTool.outcome, 'model_unavailable')
+  assert.equal(keyTool.text, toolFallback('model_unavailable', 'missing_key'))
+  const keyTest = await consult(engine, 'a', 'test')
+  assert.equal(keyTest.outcome, 'model_unavailable')
+  assert.equal(keyTest.text, fallback('model_unavailable'))
+  assert.doesNotMatch(keyTest.text, /Do not claim to the user/)
+
+  // When both key is missing and effort is unsupported, consult() agrees with eligibilityOf() on missing_key.
+  saveProvider(store, { ...p, models: [{ ...p.models[0]!, efforts: [] }] }, undefined, true)
+  assert.equal(eligibilityOf(store, 'a'), 'missing_key')
+  const bothBroken = await consult(engine, 'a', 'tool')
+  assert.equal(bothBroken.outcome, 'model_unavailable')
+  assert.equal(bothBroken.text, toolFallback('model_unavailable', 'missing_key'))
+})
+
+test('intent-only stub responses trigger empty_response downgrade or fail cleanly without blocking Stop', async (t) => {
+  const { engine, store, user, post, stop } = setup(t, 'hybrid')
+  const p = config(store).providers[0]!
+  saveProvider(store, {
+    ...p,
+    protocol: 'anthropic',
+    models: [{ ...p.models[0]!, efforts: ['medium', 'high'], mapping: 'effort' }],
+  })
+  await user('Review this patch.')
+
+  // 1. First attempt returns an intent-only stub; retryPlan downgrades effort and recovers real advice.
+  let attempt = 0
+  engine.send = async () => {
+    attempt++
+    if (attempt === 1) {
+      return {
+        text: "I'll start by inspecting src/core/consultation.ts to check the retry flow.",
+        usage: { input: 100, output: 15, cached: 0 },
+        usageReported: true,
+      }
+    }
+    return {
+      text: '1. Requirements\n- Checked.\n2. Risks\n- No blockers.',
+      usage: { input: 100, output: 20, cached: 80 },
+      usageReported: true,
+    }
+  }
+  const recovered = await consult(engine, 'a', 'tool')
+  assert.equal(attempt, 2)
+  assert.equal(recovered.outcome, 'advice')
+  assert.match(recovered.text, /No blockers/)
+  assert.deepEqual(store.history('a')[0]?.usage, { input: 200, output: 35, cached: 80 })
+
+  // 2. Persistent stub in Stop final review lands in empty_response and never blocks the user turn.
+  engine.send = async () => ({
+    text: 'Let me check the files first.',
+    usage: { input: 50, output: 8, cached: 0 },
+    usageReported: true,
+  })
+  await post()
+  assert.deepEqual(await stop(), {})
+  assert.equal(store.history('a')[0]?.outcome, 'empty_response')
+  assert.equal(store.history('a')[0]?.hasOriginal, true)
+
+  // 3. Real short Stop review opening with "Let me check..." is NOT misclassified as a stub and still blocks once.
+  let realCalls = 0
+  engine.send = async () => {
+    realCalls++
+    return {
+      text: 'Let me check this: you claimed all tests pass, but no test run appears in the transcript.',
+      usage: { input: 50, output: 18, cached: 0 },
+      usageReported: true,
+    }
+  }
+  await post()
+  const blocked = await stop()
+  assert.equal(realCalls, 1)
+  assert.equal(blocked.decision, 'block')
+  assert.match(blocked.reason, /no test run appears in the transcript/)
+
+  // 4. Fenced case-insensitive no_concerns stays silent in Stop final review.
+  engine.send = async () => ({
+    text: '```text\nno_concerns\n```',
+    usage: { input: 50, output: 5, cached: 0 },
+    usageReported: true,
+  })
+  await post()
+  assert.deepEqual(await stop(), {})
+  assert.equal(store.history('a')[0]?.outcome, 'no_concerns')
+})
+
+test('sidecar fallback transcript explicitly warns the advisor model', async (t) => {
+  const { engine, user } = setup(t, 'tool')
+  await user('Check sidecar warning.')
+  let sent = ''
+  engine.send = async (_p, _m, _e, _k, prompt) => {
+    sent = prompt.blocks.map((b) => (b.type === 'text' ? b.text : '')).join('')
+    return { text: 'No blockers.', usage: { input: 10, output: 3, cached: 0 }, usageReported: true }
+  }
+  const res = await consult(engine, 'a', 'tool')
+  assert.equal(res.outcome, 'advice')
+  assert.match(sent, /hook sidecar fallback/)
+})
+
+test('per-turn tool consult soft cap, consecutive zero-step guard, post-tool reset, and /advisor ask bypass', async (t) => {
+  const { engine, user, post, calls } = setup(t, 'tool')
+  assert.equal(MAX_TOOL_CONSULTS_PER_TURN, 4)
+  assert.equal(MAX_CONSECUTIVE_TOOL_CONSULTS, 2)
+
+  await user('Start task.')
+  // Consecutive zero-step consults: 1st & 2nd allowed (conflict re-consult), 3rd blocked without hitting send.
+  assert.equal((await consult(engine, 'a', 'tool')).outcome, 'advice')
+  assert.equal((await consult(engine, 'a', 'tool')).outcome, 'advice')
+  const loopBlocked = await consult(engine, 'a', 'tool')
+  assert.equal(loopBlocked.outcome, 'consult_limit')
+  assert.equal(loopBlocked.text, toolFallback('consult_limit', 'consecutive_consult_limit'))
+  assert.equal(calls.length, 2)
+
+  // A failed consultation must not burn the budget or advance consecutive count.
+  const origSend = engine.send
+  engine.send = async () => {
+    throw Error('failed')
+  }
+  await post()
+  assert.equal((await consult(engine, 'a', 'tool')).outcome, 'provider_error')
+  engine.send = origSend
+
+  // Non-advisor PostToolUse resets consecutive guard even in tool mode, allowing consults 3 & 4.
+  assert.equal((await consult(engine, 'a', 'tool')).outcome, 'advice')
+  await post()
+  assert.equal((await consult(engine, 'a', 'tool')).outcome, 'advice')
+  assert.equal(calls.length, 4)
+
+  // 5th consult in same turn hits per-turn soft cap even after a tool step.
+  await post()
+  const capBlocked = await consult(engine, 'a', 'tool')
+  assert.equal(capBlocked.outcome, 'consult_limit')
+  assert.equal(capBlocked.text, toolFallback('consult_limit', 'consult_limit'))
+  assert.equal(calls.length, 4)
+
+  // Explicit /advisor ask starts a fresh turn and succeeds immediately.
+  const askOut = await user('/advisor ask')
+  assert.match(askOut.hookSpecificOutput.additionalContext, /call advisor/)
+  assert.equal((await consult(engine, 'a', 'tool')).outcome, 'advice')
+  assert.equal(calls.length, 5)
+})
+
+test('consecutive zero-step upstream failures hit a bounded circuit breaker without burning success budget', async (t) => {
+  const { engine, user, post } = setup(t, 'tool')
+  assert.equal(MAX_CONSECUTIVE_TOOL_FAILURES, 3)
+  await user('Test failure loop guard.')
+
+  let sendCount = 0
+  engine.send = async () => {
+    sendCount++
+    throw Error('failed')
+  }
+  for (let i = 0; i < MAX_CONSECUTIVE_TOOL_FAILURES; i++) {
+    assert.equal((await consult(engine, 'a', 'tool')).outcome, 'provider_error')
+  }
+  assert.equal(sendCount, MAX_CONSECUTIVE_TOOL_FAILURES)
+
+  // 4th consecutive failure without intervening tool steps is blocked locally without calling send.
+  const paused = await consult(engine, 'a', 'tool')
+  assert.equal(paused.outcome, 'consult_limit')
+  assert.equal(paused.text, toolFallback('consult_limit', 'consecutive_failure_limit'))
+  assert.equal(sendCount, MAX_CONSECUTIVE_TOOL_FAILURES)
+
+  // A real tool step resets the failure streak and preserves the full 4-consult success budget for this turn.
+  await post()
+  engine.send = async () => ({
+    text: 'No blockers.',
+    usage: { input: 10, output: 3, cached: 0 },
+    usageReported: true,
+  })
+  for (let i = 0; i < MAX_TOOL_CONSULTS_PER_TURN; i++) {
+    if (i > 0) await post()
+    assert.equal((await consult(engine, 'a', 'tool')).outcome, 'advice')
+  }
+})
+
+test('CLI hook fails open on runtime storage errors while keeping strict session mismatch rejection', () => {
+  const hookScript = resolve('dist/hook.mjs')
+  assert.ok(existsSync(hookScript), 'Run `npm run build` before `npm test` (missing dist/hook.mjs)')
+  const baseEnv = {
+    PATH: process.env.PATH!,
+    SystemRoot: process.env.SystemRoot ?? '',
+    ZCODE_SESSION_ID: 's-1',
+  }
+  // 1. Mismatched session id stays fail-closed (exit 1).
+  const mismatch = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', hookScript], {
+    encoding: 'utf8',
+    env: { ...baseEnv, ZCODE_PLUGIN_DATA: tmpdir() },
+    input: JSON.stringify({ hook_event_name: 'PostToolUse', session_id: 's-2' }),
+    timeout: 5000,
+  })
+  assert.equal(mismatch.status, 1)
+
+  // 2. Runtime store initialization failure after valid hook auth fails open with {} and exit 0.
+  const runtimeErr = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', hookScript], {
+    encoding: 'utf8',
+    env: { ...baseEnv, ZCODE_PLUGIN_DATA: 'relative/not-absolute' },
+    input: JSON.stringify({ hook_event_name: 'PostToolUse', session_id: 's-1' }),
+    timeout: 5000,
+  })
+  assert.equal(runtimeErr.status, 0)
+  assert.equal(runtimeErr.stdout, '{}')
+  assert.match(runtimeErr.stderr, /continuing without advisor/)
+
+  // 3. Throwing inside store.close() after a successful dispatch must emit a single valid JSON object
+  //    (never `{}{}`), log a non-secret stderr diagnostic, and still exit 0.
+  const scratch = mkdtempSync(join(tmpdir(), 'advisor-cli-close-'))
+  try {
+    const dataDir = join(scratch, 'data')
+    const patchFile = join(scratch, 'patch-close.mjs')
+    writeFileSync(
+      patchFile,
+      [
+        "import { DatabaseSync } from 'node:sqlite'",
+        'DatabaseSync.prototype.close = function () {',
+        "  throw new Error('simulated close failure')",
+        '}',
+      ].join('\n'),
+    )
+    const closeErr = spawnSync(
+      process.execPath,
+      ['--disable-warning=ExperimentalWarning', '--import', pathToFileURL(patchFile).href, hookScript],
+      {
+        encoding: 'utf8',
+        env: { ...baseEnv, ZCODE_PLUGIN_DATA: dataDir },
+        input: JSON.stringify({
+          hook_event_name: 'PostToolUse',
+          session_id: 's-1',
+          tool_use_id: 'call-close-1',
+          tool_name: 'Read',
+          tool_input: {},
+          tool_response: 'ok',
+        }),
+        timeout: 5000,
+      },
+    )
+    assert.equal(closeErr.status, 0)
+    assert.equal(closeErr.stdout, '{}')
+    assert.deepEqual(JSON.parse(closeErr.stdout), {})
+    assert.match(closeErr.stderr, /store close failed/)
+  } finally {
+    rmSync(scratch, { recursive: true, force: true })
+  }
+})
+
+test('tool consultations record structured verdicts (including non-blocking unknown) and aggregate ledger counts', async (t) => {
+  const { engine, store, user, post, stop } = setup(t, 'hybrid')
+  await user('Audit all verdict paths.')
+
+  const replies = [
+    'Verdict: proceed\n1. Requirements\n- Met.',
+    'Verdict: proceed with changes\n1. Requirements\n- Fix edge case.',
+    'Verdict: stop\n1. Requirements\n- Redesign schema first.',
+    '1. Requirements\n- Unstructured advice without a verdict header.',
+  ]
+  let idx = 0
+  engine.send = async () => ({
+    text: replies[idx++]!,
+    usage: { input: 100, output: 20, cached: 50 },
+    usageReported: true,
+  })
+  for (let i = 0; i < replies.length; i++) {
+    if (i > 0) await post()
+    const res = await consult(engine, 'a', 'tool')
+    assert.equal(res.outcome, 'advice')
+  }
+
+  const summary = store.summary('a')
+  assert.deepEqual(summary.totals.verdicts, {
+    proceed: 1,
+    proceed_with_changes: 1,
+    stop: 1,
+    unknown: 1,
+  })
+  assert.deepEqual(
+    store
+      .history('a')
+      .map((entry) => entry.verdict)
+      .reverse(),
+    ['proceed', 'proceed_with_changes', 'stop', 'unknown'],
+  )
+
+  // Review mode (Stop) must not attach tool-mode verdict fields.
+  engine.send = async () => ({
+    text: 'Check missing test coverage.',
+    usage: { input: 50, output: 10, cached: 0 },
+    usageReported: true,
+  })
+  await post()
+  const blocked = await stop()
+  assert.equal(blocked.decision, 'block')
+  assert.equal(store.history('a')[0]?.kind, 'final')
+  assert.equal(store.history('a')[0]?.verdict, undefined)
+})
+
+test('oversized tool_result in consult() redacts boundary secrets before head+tail truncation', async (t) => {
+  const { engine, store, user, key } = setup(t, 'tool')
+  await user('Inspect huge build log.')
+  // Place the 36-char key straddling BOTH the 16k head cut (18 chars inside head, 18 in omitted middle)
+  // AND the 16k tail cut (18 chars in omitted middle, 18 inside tail). Without pre-truncation redaction,
+  // 18 raw chars of key leak into head/tail and break post-serialize replaceAll matching.
+  const headPrefix = 'LOG-START-' + 'a'.repeat(16_000 - 10 - 18)
+  const tailSuffix = 'c'.repeat(16_000 - 8 - 18) + '-LOG-END'
+  const hugeLog = headPrefix + key + 'b'.repeat(200_000) + key + tailSuffix
+  store.append(
+    'a',
+    JSON.stringify({
+      hook_event_name: 'PostToolUse',
+      session_id: 'a',
+      tool_name: 'Bash',
+      tool_use_id: 'huge-log-1',
+      tool_input: { command: 'npm run build' },
+      tool_response: hugeLog,
+    }),
+  )
+  let captured = ''
+  engine.send = async (_p, _m, _e, _k, prompt) => {
+    captured = prompt.blocks.map((b) => (b.type === 'text' ? b.text : '')).join('')
+    return {
+      text: 'Verdict: proceed\n1. Requirements\n- Checked.',
+      usage: { input: 500, output: 20, cached: 0 },
+      usageReported: true,
+    }
+  }
+  const res = await consult(engine, 'a', 'tool')
+  assert.equal(res.outcome, 'advice')
+  assert.ok(captured.includes('LOG-START-'))
+  assert.ok(captured.includes('-LOG-END'))
+  assert.match(captured, /\[\.\.\. omitted \d+ chars from oversized tool result; head and tail preserved \.\.\.\]/)
+  assert.ok(captured.includes('[REDACTED]'))
+  assert.equal(captured.includes(key), false)
+  assert.equal(captured.includes(key.slice(0, 12)), false)
+  assert.equal(captured.includes(key.slice(-12)), false)
+})
+
+test('consult() overflow rescue tightens tool_result cap to OVERFLOW_TOOL_RESULT_CHARS with redaction and preserves true overflow', async (t) => {
+  const { engine, store, run, user, key } = setup(t, 'tool')
+  const p = config(store).providers[0]!
+  // 32k contextWindow -> ~24k usable tokens (~72k bytes). A 100k tool_result is <= 128k (passes Pass 1
+  // untruncated and overflows 32k), forcing Pass 3 (OVERFLOW_TOOL_RESULT_CHARS = 32k) to rescue it.
+  saveProvider(store, {
+    ...p,
+    models: [{ ...p.models[0]!, contextWindow: 32_000 }],
+  })
+  await user('Inspect medium-large output on small context window.')
+  const headPrefix = 'RESCUE-HEAD-' + 'x'.repeat(16_000 - 12 - 18)
+  const tailSuffix = 'y'.repeat(16_000 - 12 - 18) + '-RESCUE-TAIL'
+  const mediumHuge = headPrefix + key + 'm'.repeat(68_000) + key + tailSuffix
+  assert.ok(mediumHuge.length > 90_000 && mediumHuge.length < 128_000)
+  store.append(
+    'a',
+    JSON.stringify({
+      hook_event_name: 'PostToolUse',
+      session_id: 'a',
+      tool_name: 'Read',
+      tool_use_id: 'rescue-1',
+      tool_input: {},
+      tool_response: mediumHuge,
+    }),
+  )
+  let captured = ''
+  engine.send = async (_p, _m, _e, _k, prompt) => {
+    captured = prompt.blocks.map((b) => (b.type === 'text' ? b.text : '')).join('')
+    return {
+      text: 'Verdict: proceed\n1. Requirements\n- Rescued cleanly.',
+      usage: { input: 1000, output: 20, cached: 0 },
+      usageReported: true,
+    }
+  }
+  const rescued = await consult(engine, 'a', 'tool')
+  assert.equal(rescued.outcome, 'advice')
+  assert.ok(captured.includes('RESCUE-HEAD-'))
+  assert.ok(captured.includes('-RESCUE-TAIL'))
+  assert.match(captured, /\[\.\.\. omitted \d+ chars from oversized tool result; head and tail preserved \.\.\.\]/)
+  assert.ok(captured.includes('[REDACTED]'))
+  assert.equal(captured.includes(key.slice(0, 12)), false)
+  assert.equal(captured.includes(key.slice(-12)), false)
+
+  // Unrecoverable overflow (massive user prompt exceeding 32k window) still reports context_overflow.
+  await user('U'.repeat(120_000))
+  const overflowed = await consult(engine, 'a', 'tool')
+  assert.equal(overflowed.outcome, 'context_overflow')
+
+  // Pass 2 (1M contextWindow fallback when mandatory head task > 200k default cap) must
+  // actually execute on a fresh session where the 750k prompt is the pinned first task message,
+  // and must redact secrets straddling the 16k tool_result cut boundaries BEFORE truncation.
+  saveProvider(store, {
+    ...p,
+    models: [{ ...p.models[0]!, contextWindow: 1_000_000 }],
+  })
+  select(store, 'p2', { mode: 'tool', provider: p.id, model: p.models[0]!.id, effort: 'high' })
+  await run('UserPromptSubmit', { prompt: 'TASK-750K-' + 'M'.repeat(750_000) }, 'p2')
+  const pass2Log =
+    'PASS2-HEAD-' +
+    'p'.repeat(16_000 - 11 - 18) +
+    key +
+    'q'.repeat(150_000) +
+    key +
+    'r'.repeat(16_000 - 11 - 18) +
+    '-PASS2-TAIL'
+  store.append(
+    'p2',
+    JSON.stringify({
+      hook_event_name: 'PostToolUse',
+      session_id: 'p2',
+      tool_name: 'Bash',
+      tool_use_id: 'pass2-secret-1',
+      tool_input: {},
+      tool_response: pass2Log,
+    }),
+  )
+  captured = ''
+  const pass2 = await consult(engine, 'p2', 'tool')
+  assert.equal(pass2.outcome, 'advice')
+  // Proves the 750k head task (~250k tokens > 200k default cap) survived, confirming Pass 2 ran.
+  assert.ok(captured.includes('TASK-750K-' + 'M'.repeat(1000)))
+  assert.ok(captured.includes('PASS2-HEAD-'))
+  assert.ok(captured.includes('-PASS2-TAIL'))
+  assert.ok(captured.includes('[REDACTED]'))
+  assert.equal(captured.includes(key.slice(0, 12)), false)
+  assert.equal(captured.includes(key.slice(-12)), false)
 })

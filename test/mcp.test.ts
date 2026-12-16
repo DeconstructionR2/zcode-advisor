@@ -9,7 +9,7 @@ import { spawnSync } from 'node:child_process'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { toolName } from '../src/hooks/dispatch.ts'
-import { fallback } from '../src/core/prompts.ts'
+import { toolFallback } from '../src/core/prompts.ts'
 import { act, tools } from '../src/mcp/actions.ts'
 import { actions } from '../src/ui/contract.ts'
 import { secrets } from '../src/core/config.ts'
@@ -204,7 +204,7 @@ test(
     await call('s-b')
     assert.equal(progress, 0)
     const result = await call('s-a')
-    assert.equal((result.content as any)[0].text, fallback('model_unavailable'))
+    assert.equal((result.content as any)[0].text, toolFallback('model_unavailable', 'missing_key'))
     assert.equal(progress, 1)
     await call('s-a')
     assert.equal(progress, 1)

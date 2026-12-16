@@ -93,6 +93,10 @@ export async function dispatch(engine: Engine, h: Hook, signal?: AbortSignal) {
           delete state.controlTurn
           state.steps = 0
           state.turn++
+          // New user turns (including /advisor ask) start with a fresh consult budget.
+          state.toolConsults = 0
+          state.consecutiveToolConsults = 0
+          state.consecutiveToolFailures = 0
           delete state.busy
           store.db.prepare('DELETE FROM seen WHERE id=?').run(id)
           store.db.prepare('DELETE FROM pending WHERE id=?').run(id)
@@ -129,7 +133,11 @@ export async function dispatch(engine: Engine, h: Hook, signal?: AbortSignal) {
     )
       return { shouldRecord: false, due: false }
     if (stop && state.controlTurn) return { shouldRecord: false, due: false }
-    if (!stop) delete state.controlTurn
+    if (!stop) {
+      delete state.controlTurn
+      state.consecutiveToolConsults = 0
+      state.consecutiveToolFailures = 0
+    }
     if (!reviewing(s)) return { shouldRecord: true, due: false }
     if (stop) return { shouldRecord: true, due: state.steps > 0 }
     updateProbe(state, sample)

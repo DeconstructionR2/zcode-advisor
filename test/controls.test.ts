@@ -900,3 +900,40 @@ test('effort slider renders ZCode-style gradient track, max bubbles, stop dots a
     ['false', 'false', 'false'],
   )
 })
+
+test('ledger displays per-entry verdict labels and aggregated session verdict counts', async (t) => {
+  const view = sample()
+  view.totals = {
+    calls: 4,
+    duration: 400,
+    input: 400,
+    output: 80,
+    cached: 200,
+    reported: 4,
+    verdicts: { proceed: 2, proceed_with_changes: 1, stop: 1, unknown: 0 },
+  }
+  view.history = [
+    { seq: 4, at: 4000, kind: 'tool', outcome: 'advice', verdict: 'stop', duration: 100, text: 'Verdict: stop' },
+    {
+      seq: 3,
+      at: 3000,
+      kind: 'tool',
+      outcome: 'advice',
+      verdict: 'proceed_with_changes',
+      duration: 100,
+      text: 'Verdict: proceed with changes',
+    },
+    { seq: 2, at: 2000, kind: 'tool', outcome: 'advice', verdict: 'proceed', duration: 100, text: 'Verdict: proceed' },
+    { seq: 1, at: 1000, kind: 'tool', outcome: 'advice', verdict: 'unknown', duration: 100, text: 'Freeform advice.' },
+  ]
+  const { root, refresh } = fixture(t, false, view)
+  await refresh()
+  const summaries = Array.from(root.querySelectorAll('ol summary')).map((el) => el.textContent ?? '')
+  assert.match(summaries[0]!, /暂停重审/)
+  assert.match(summaries[1]!, /修改后继续/)
+  assert.match(summaries[2]!, /可继续/)
+  assert.match(summaries[3]!, /结论未解析/)
+  const totalsText = root.querySelector('.totals')?.textContent ?? ''
+  assert.match(totalsText, /结论：可继续 2 \/ 修改后继续 1 \/ 暂停重审 1/)
+  assert.doesNotMatch(totalsText, /结论未解析 0/)
+})

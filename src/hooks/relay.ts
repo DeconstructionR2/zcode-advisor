@@ -5,6 +5,7 @@ import { createServer, type Socket } from 'node:net'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Engine } from '../core/consultation.ts'
+import { debug } from '../core/debug.ts'
 import { sessionId } from '../core/state-ledger.ts'
 import { MAX_RELAY_TIMEOUT_MS, type Hook } from '../core/types.ts'
 import { dispatch } from './dispatch.ts'
@@ -104,7 +105,14 @@ function serve(socket: Socket, engine: Engine, client: Buffer, proof: Buffer) {
               reply.write(json, 4)
               socket.end(reply)
             })
-            .catch(cancel)
+            .catch((err) => {
+              if (controller.signal.aborted) return cancel()
+              debug('relay', 'dispatch_failed', err)
+              const reply = Buffer.allocUnsafe(6)
+              reply.writeUInt32LE(2)
+              reply.write('{}', 4)
+              socket.end(reply)
+            })
         }
       }
     } catch {

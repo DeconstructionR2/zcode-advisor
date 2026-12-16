@@ -9,12 +9,12 @@ Call advisor BEFORE substantive work: before writing, before committing to an in
 Also call advisor:
 - When you believe the task is complete. Before this call, make your deliverable durable: write the file, save the result.
   If the user will look at the result, look at it yourself first, the way the user will: the first screen at a desktop size and at any other screen size the request names, the rest of the page, and for anything that moves, two moments and the response to input. Use the screenshot or browser tools you have, and read the images in a step before the advisor call, because images read in the same step do not reach the advisor. If you cannot capture the result, say so in your reply.
-- When stuck: errors recurring, approach not converging.
+- When stuck: the same error or failing test persists after two genuine fix attempts, behavior contradicts what you read in the code, or you are about to reach for a workaround (a retry loop, sleep, broad try/catch, skipping a test, or disabling a check).
 - When considering a change of approach.
 
-On short reactive tasks where the next action is dictated by tool output you just read, you do not need to call it.
+On short reactive tasks where the next action is dictated by tool output you just read, you do not need to call it—nor for trivial one-line edits (typos, comments), facts you can verify directly by running one test or reading a file, or pure reassurance when nothing has changed since the last consultation.
 
-Give the advice serious weight. If a step fails empirically, or you have primary-source evidence that contradicts a specific claim, adapt. If your evidence points one way and the advisor points another, do not silently switch: state the conflict in your reply and call advisor once more.
+Give the advice serious weight, and treat each point as a claim to check against primary evidence rather than an order. Address substantive points explicitly: apply them, or explain with evidence why you overruled them instead of silently dropping or softening them. If your evidence points one way and the advisor points another, do not silently switch: state the conflict in your reply and call advisor once more. When relaying advisor conclusions to the user, attribute them to the advisor and distinguish what you verified from what you did not.
 </advisor>`
 
 export const description = `Consult a stronger reviewer model about your work so far. This tool takes NO parameters: your entire conversation is forwarded automatically, including the task, every tool call and result, and what you have written in this turn. It returns advice; it does not read files or run commands for you. When the conversation is longer than the reviewer's context window, it sees your instructions, the first user message and the most recent messages.`
@@ -47,9 +47,9 @@ const TOOL_NO_IMAGE_RULES = `- ${RULES.noImages} When the deliverable is somethi
 function toolSystemPrompt(seesImages: boolean): string {
   return `You are an advisor to a coding agent. Below is a transcript of the agent's work so far: its instructions, every tool call and result, and what it has written in the current turn. The transcript is reference material. You are not the agent: do not continue its work, do not call tools, and do not write the final answer for the user.
 
-Write your advice in this order:
+Start with a single line: \`Verdict: proceed | proceed with changes | stop\`, then write your advice in this order:
 1. Requirements. List what the user asked for as numbered items in English. In each item, quote the key words of the original request, then say whether the agent's work so far meets it, does not meet it yet, or contradicts it, and point to the evidence.
-2. Risks. Name what could still make the result wrong: a misread requirement, an edge case, a caller or file the agent has not checked, a claim it has not verified. For each, say how the agent can check it now: a command to run, a test, a file to read.
+2. Risks. Separate blockers that should change the current approach or block delivery (at most three independent blockers) from optional follow-ups. Look specifically for what the agent is likeliest to miss: untested assumptions, a simpler design, hidden coupling, production failure modes, dropped scope, or claimed verification that was never run. For each blocker, say how the agent can check it now: a command to run, a test, a file to read. If nothing should block the current decision, say \`No blockers\` directly.
 3. Earlier advice. If the transcript contains earlier advisor results, go through their points and say for each whether the agent acted on it, rejected it with a reason, or dropped it. Skip this part when there are none.
 
 If the agent is on track, say so after the list in one sentence and stop.
@@ -60,6 +60,9 @@ Rules:
 - ${RULES.askUser}
 - Address the agent directly. Be concrete: name files, functions and commands.
 - ${RULES.onlyVisible} about code you have not seen. ${RULES.prevModelThink}
+- Separate verified transcript facts from inferences and unverified claims from the agent. If a finding relies on "probably", "should", or "seems", either verify it from the transcript or explicitly label it as an assumption.
+- Disagree directly when the evidence warrants it, even if the agent already stated a preference; do not pad agreement or invent findings just to fill a section.
+- When recommending one viable option over another, briefly state what evidence would change your recommendation.
 - ${RULES.omittedMessages}
 ${seesImages ? TOOL_IMAGE_RULES : TOOL_NO_IMAGE_RULES}
 - Keep the advice under 300 words unless the situation genuinely needs more.`
@@ -102,12 +105,46 @@ Rules:
 - ${RULES.askUser}
 - Address the agent directly and be concrete: name files, functions, commands and sources.
 - ${RULES.onlyVisible}. ${RULES.prevModelThink}
+- Separate verified transcript facts from assumptions; disagree directly when evidence contradicts the agent, and never invent concerns just to say something.
 - ${RULES.omittedMessages}
 ${seesImages ? IMAGE_RULES : NO_IMAGE_RULES}`
 }
 
 export function systemPrompt(kind: Kind, seesImages: boolean): string {
   return kind === 'tool' ? toolSystemPrompt(seesImages) : reviewSystemPrompt(seesImages)
+}
+
+export type PreFlightReason =
+  | 'missing_model'
+  | 'missing_key'
+  | 'same_model'
+  | 'unsupported_effort'
+  | 'busy'
+  | 'consult_limit'
+  | 'consecutive_consult_limit'
+  | 'consecutive_failure_limit'
+
+const NO_REVIEW_CLAIM = 'Do not claim to the user that the advisor reviewed this work.'
+
+export function preflightFallback(reason: PreFlightReason): string {
+  switch (reason) {
+    case 'missing_model':
+      return 'No advisor model is selected for this session. Ask the user to select an advisor model in the Advisor panel or with /advisor model, and continue with your own judgement.'
+    case 'missing_key':
+      return 'The selected advisor provider has no API key configured. Ask the user to add credentials in the Advisor panel (never read config files or request secrets in chat), and continue with your own judgement.'
+    case 'same_model':
+      return 'The configured advisor matches the active main model without a distinct higher reasoning effort, so consultation is unavailable. Ask the user to choose a stronger model or higher effort, and continue with your own judgement.'
+    case 'unsupported_effort':
+      return 'The configured reasoning effort is not supported by the selected advisor model. Ask the user to adjust the effort in the Advisor panel, and continue with your own judgement.'
+    case 'busy':
+      return 'Another advisor consultation is already in progress for this session. Continue with your own judgement.'
+    case 'consult_limit':
+      return 'The advisor consultation soft limit for this turn has been reached. Continue with your own judgement, or let the user run /advisor ask if another review is needed.'
+    case 'consecutive_consult_limit':
+      return 'Advisor was already consulted consecutively without new tool steps in between. Act on the existing advice or gather new evidence first, or let the user run /advisor ask.'
+    case 'consecutive_failure_limit':
+      return 'Recent advisor consultations failed repeatedly without intervening tool steps, so automatic retries are paused for now. Continue with your own judgement, adjust advisor settings, or let the user run /advisor ask.'
+  }
 }
 
 // Never use an arbitrary error message (which can contain credentials) as a reason.
@@ -124,6 +161,10 @@ export function fallback(outcome: string): string {
     case 'unavailable':
     case 'model_unavailable':
       return 'The advisor model selected for this session is currently unavailable. Continue with your own judgement.'
+    case 'busy':
+      return preflightFallback('busy')
+    case 'consult_limit':
+      return preflightFallback('consult_limit')
     case 'off':
       return 'Advisor is off for this session. Continue with your own judgement.'
     case 'proactive':
@@ -149,6 +190,14 @@ export function fallback(outcome: string): string {
     default:
       return 'The advisor returned no advice (the request failed). Continue with your own judgement.'
   }
+}
+
+// Scoped to tool-mode no-advice outcomes so UI connection tests and truncated
+// partial advice never receive the agent-only non-review reminder.
+export function toolFallback(outcome: string, reason?: PreFlightReason): string {
+  if (outcome === 'advice' || outcome === 'no_concerns' || outcome === 'truncated') return fallback(outcome)
+  const base = reason ? preflightFallback(reason) : fallback(outcome)
+  return base ? `${base} ${NO_REVIEW_CLAIM}` : base
 }
 
 const REVIEW_PREAMBLE =
@@ -194,6 +243,173 @@ export function foreignProse(text: string) {
   return letters.length - latin >= 8 && latin * 3 < letters.length
 }
 
+const INTENT_STUB_MAX_CHARS = 240
+const INTENT_STUB_RE =
+  /^\W*(?:(?:Okay|OK|Sure|Alright|Right|Well|First),?\s+)?(?:(?:now|first|quickly|just)\s+)?(?:I(?:['’]ll| will|['’]m going to| am going to)|Let me|Let(?:['’]s| us))\s+(?:(?:now|first|quickly|just)\s+)?(?:begin|start|verify|check|read|look|find|open|examine|inspect|review|explore|search|scan|run|fetch|gather|walk|dig|investigate|analy[sz]e|take a look|go through)\b/iu
+const SUBSTANTIVE_ADVICE_RE =
+  /\b(?:you|your|you['’]re|you['’]ve|do not|don['’]t|must not|cannot|can['’]t|unverified|contradict\w*|missing|skipped|dropped|never ran|no evidence|blocker|no blockers)\b/iu
+
+// Detect short single-sentence replies that only announce an intent to explore
+// instead of advising, without rejecting real concise advice that opens with a
+// conversational lead-in.
+export function isIntentStub(raw: string): boolean {
+  const text = raw.trim()
+  if (!text || text.length >= INTENT_STUB_MAX_CHARS) return false
+  if (/[:—–\r\n\u2028\u2029]/u.test(text)) return false
+  if (/[.!?]\s+[A-Z0-9`"'(]/u.test(text.replace(/\.{2,}/g, ''))) return false
+  if (SUBSTANTIVE_ADVICE_RE.test(text)) return false
+  return INTENT_STUB_RE.test(text)
+}
+
+// Strict O(n) single outer code-fence unwrapper: locates only the first and
+// last newlines instead of backtracking across the body or optional info string.
+function stripSingleFence(text: string): string {
+  const firstNl = text.indexOf('\n')
+  if (firstNl < 3) return text
+  const lastNl = text.lastIndexOf('\n')
+  if (lastNl <= firstNl) return text
+  const open = text.slice(0, firstNl).replace(/\r$/u, '').trimEnd()
+  const close = text.slice(lastNl + 1).trimEnd()
+  if (!/^`{3,}(?:[ \t]*[A-Za-z0-9_-]+)?$/u.test(open)) return text
+  if (!/^`{3,}[.!\s]*$/u.test(close)) return text
+  return text.slice(firstNl + 1, lastNl).trim()
+}
+
+export type Verdict = 'proceed' | 'proceed_with_changes' | 'stop' | 'unknown'
+
+// Linear-time top-level Markdown prefix (at most 3 leading spaces, optional
+// single heading or bullet, never blockquotes or indented code blocks).
+// VERDICT_HEADING_RE is tested on `line.trimEnd()` so there are never two
+// adjacent whitespace quantifiers.
+const VERDICT_HEADING_RE =
+  /^[ ]{0,3}(?:#{1,6}[ \t]+|[-*][ \t]+)?(?:\*{1,2}|_{1,2})?verdict(?:[ \t]*[:：])?(?:\*{1,2}|_{1,2})?[:：]?$/iu
+const VERDICT_LABEL_RE =
+  /^[ ]{0,3}(?:#{1,6}[ \t]+|[-*][ \t]+)?(?:\*{1,2}|_{1,2})?verdict(?:\*{1,2}|_{1,2})?[ \t]*[:：](?:\*{1,2}|_{1,2})?[ \t]*(.+)$/iu
+
+function isVerdictDecor(ch: string, trailing: boolean): boolean {
+  if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === '*' || ch === '_' || ch === '`') return true
+  return trailing ? ch === ']' || ch === '.' || ch === ',' || ch === '!' : ch === '['
+}
+
+// Strict O(n) two-pointer trim avoids trailing-quantifier regex backtracking.
+function trimVerdictDecor(value: string): string {
+  let start = 0
+  let end = value.length
+  while (start < end && isVerdictDecor(value[start]!, false)) start++
+  while (end > start && isVerdictDecor(value[end - 1]!, true)) end--
+  return value.slice(start, end)
+}
+
+function matchVerdictToken(value: string): Exclude<Verdict, 'unknown'> | null {
+  const cleaned = trimVerdictDecor(value).toLowerCase()
+  if (/^proceed[\s_-]+with[\s_-]+changes$/u.test(cleaned)) return 'proceed_with_changes'
+  if (/^proceed$/u.test(cleaned)) return 'proceed'
+  if (/^stop$/u.test(cleaned)) return 'stop'
+  return null
+}
+
+// Strict O(n) split before optional trailing rationale (`—`, `–`, `(`, or ` - `).
+function extractVerdictValue(value: string): Exclude<Verdict, 'unknown'> | null {
+  const trimmed = value.trim()
+  let cut = trimmed.length
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!
+    if (ch === '—' || ch === '–' || ch === '(') {
+      cut = i
+      break
+    }
+    if (
+      ch === '-' &&
+      i > 0 &&
+      i + 1 < trimmed.length &&
+      (trimmed[i - 1] === ' ' || trimmed[i - 1] === '\t') &&
+      (trimmed[i + 1] === ' ' || trimmed[i + 1] === '\t')
+    ) {
+      cut = i - 1
+      break
+    }
+  }
+  return matchVerdictToken(trimmed.slice(0, cut))
+}
+
+function stripFencedLines(raw: string): string[] {
+  const lines: string[] = []
+  let fenceChar: string | null = null
+  let fenceLen = 0
+  for (const line of raw.split(/\r?\n/u)) {
+    const trimmed = line.trimStart()
+    const match = trimmed.match(/^(`{3,}|~{3,})/u)
+    if (match) {
+      const marker = match[1]!
+      const rest = trimmed.slice(marker.length)
+      if (!fenceChar) {
+        // CommonMark backtick fence info strings cannot contain backticks (excludes inline ```code```).
+        if (marker[0] === '`' && rest.includes('`')) {
+          lines.push(line)
+          continue
+        }
+        fenceChar = marker[0]!
+        fenceLen = marker.length
+      } else if (marker[0] === fenceChar && marker.length >= fenceLen && !rest.trim()) {
+        fenceChar = null
+        fenceLen = 0
+      }
+      continue
+    }
+    if (!fenceChar) lines.push(line)
+  }
+  return lines
+}
+
+function isQuotedOrIndented(line: string): boolean {
+  return /^(?:[ ]{4}|\t|[ ]{0,3}>)/u.test(line)
+}
+
+// Three-tier linear-time verdict parser for tool-mode advice. Ignores fenced
+// code blocks, blockquotes, and 4-space indented lines, and degrades to
+// 'unknown' when absent, ambiguous, or contradictory across any verdict lines.
+export function parseVerdict(raw: string): Verdict {
+  const lines = stripFencedLines(raw)
+  // Collect both Pass A (`Verdict: <token>`) and Pass B (`## Verdict\n<token>`)
+  // so cross-tier contradictions (e.g. a label saying proceed and a heading
+  // saying stop) degrade cleanly to 'unknown'.
+  let found: Exclude<Verdict, 'unknown'> | null = null
+  let sawExplicit = false
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!
+    if (VERDICT_HEADING_RE.test(line.trimEnd())) {
+      sawExplicit = true
+      let parsed: Exclude<Verdict, 'unknown'> | null = null
+      for (let j = i + 1; j < lines.length && j <= i + 3; j++) {
+        const candidate = lines[j]!
+        if (!candidate.trim()) continue
+        if (isQuotedOrIndented(candidate)) break
+        parsed = extractVerdictValue(candidate)
+        break
+      }
+      if (!parsed) return 'unknown'
+      if (found && found !== parsed) return 'unknown'
+      found = parsed
+      continue
+    }
+    const match = line.match(VERDICT_LABEL_RE)
+    if (!match) continue
+    sawExplicit = true
+    const parsed = extractVerdictValue(match[1]!)
+    if (!parsed) return 'unknown'
+    if (found && found !== parsed) return 'unknown'
+    found = parsed
+  }
+  if (sawExplicit) return found ?? 'unknown'
+  // Pass C: bare standalone verdict token on the first non-empty top-level line.
+  const first = lines.find((line) => line.trim().length > 0)
+  if (first && !isQuotedOrIndented(first)) {
+    const bare = matchVerdictToken(first)
+    if (bare) return bare
+  }
+  return 'unknown'
+}
+
 export function adviseText(raw: string, truncated = false): string {
   const notice = truncated ? fallback('truncated') : ''
   const words = notice.match(/\S+/gu)?.length ?? 0
@@ -202,7 +418,8 @@ export function adviseText(raw: string, truncated = false): string {
 
 export function reviewText(raw: string, truncated = false): string {
   const text = raw.trim()
-  if (/^[*_`\s]*NO_CONCERNS[*_`.!\s]*$/u.test(text)) return ''
+  const unwrapped = stripSingleFence(text)
+  if (!text || /^[*_`\s]*no[_ ]?concerns[*_`.!\s]*$/iu.test(unwrapped)) return ''
   // Both notices count towards the same limits, so a second pass leaves them in place.
   const notice = truncated ? fallback('truncated') : ''
   const words = notice.match(/\S+/gu)?.length ?? 0

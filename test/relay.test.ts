@@ -192,3 +192,25 @@ test(
     assert.equal(icacls(blocker), before)
   },
 )
+
+test(
+  'relay fails open with {} and exit 0 on unexpected dispatch errors and stays healthy afterwards',
+  { skip, timeout: 10000 },
+  async (t) => {
+    const { store, post } = await setup(t)
+    const origUpdate = store.update.bind(store)
+    let inProcessCalls = 0
+    store.update = ((id: string, fn: any) => {
+      inProcessCalls++
+      if (inProcessCalls === 1) {
+        throw Error('transient storage failure')
+      }
+      return origUpdate(id, fn)
+    }) as typeof store.update
+    assert.deepEqual(await post().done, { code: 0, text: '{}' })
+    assert.equal(inProcessCalls, 1)
+    // Verify the second hook is still served by this live in-process relay, not sibling CLI fallback.
+    assert.deepEqual(await post().done, { code: 0, text: '{}' })
+    assert.equal(inProcessCalls, 2)
+  },
+)

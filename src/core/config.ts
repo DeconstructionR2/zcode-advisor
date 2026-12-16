@@ -104,6 +104,10 @@ export function select(store: Store, id: string, patch: Partial<Selection>) {
         // an off/on round trip between two polls must invalidate the old call.
         releaseReview(state)
       }
+      if (changed) {
+        state.consecutiveToolConsults = 0
+        state.consecutiveToolFailures = 0
+      }
       if (revokeTest) delete state.testing
       c.sessionOverrides[id] = next
       // The panel can disable and re-enable the tool between two hook events.

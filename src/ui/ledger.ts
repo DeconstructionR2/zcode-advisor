@@ -1,4 +1,5 @@
 import { count, duration, source, text, type Run, type UI } from './dom.ts'
+import type { VerdictCounts } from '../core/state-ledger.ts'
 import type { Action, View } from './contract.ts'
 
 export function tokens(usage?: { input: number; output: number; cached: number }) {
@@ -30,6 +31,8 @@ export function ledger(ui: UI, compact: boolean, run: Run) {
       connected: '已连接',
       truncated: '输出截断',
       model_unavailable: '模型不可用',
+      busy: '评审进行中',
+      consult_limit: '已达咨询上限',
       provider_error: '供应商错误',
       timed_out: '超时',
       cancelled: '已取消',
@@ -42,11 +45,32 @@ export function ledger(ui: UI, compact: boolean, run: Run) {
       withheld: '未返回内容',
     }),
   )
+  const verdictLabels: Record<keyof VerdictCounts, string> = {
+    proceed: '可继续',
+    proceed_with_changes: '修改后继续',
+    stop: '暂停重审',
+    unknown: '结论未解析',
+  }
+  function verdictSummary(counts?: VerdictCounts) {
+    if (!counts) return ''
+    const parts = (['proceed', 'proceed_with_changes', 'stop', 'unknown'] as const)
+      .filter((key) => counts[key] > 0)
+      .map((key) => `${verdictLabels[key]} ${count(counts[key])}`)
+    return parts.length ? ` · 结论：${parts.join(' / ')}` : ''
+  }
   type Entry = View['history'][number]
   const known = new Set<number>()
   let cursor: number | undefined
   let oldest = Infinity, newest = 0
-  const loaded = { calls: 0, duration: 0, input: 0, output: 0, cached: 0, reported: 0 }
+  const loaded = {
+    calls: 0,
+    duration: 0,
+    input: 0,
+    output: 0,
+    cached: 0,
+    reported: 0,
+    verdicts: { proceed: 0, proceed_with_changes: 0, stop: 0, unknown: 0 } as VerdictCounts,
+  }
   function advice(details: HTMLDetailsElement, entry: Entry) {
     const { seq, outcome, original } = entry
     const hasOriginal = entry.hasOriginal || (original && original !== entry.text)
@@ -83,12 +107,18 @@ export function ledger(ui: UI, compact: boolean, run: Run) {
     details.append(toggle, full)
   }
   function add(entry: Entry) {
-    const { seq, at, kind, provider, model, effort, usage, outcome } = entry
+    const { seq, at, kind, provider, model, effort, usage, outcome, verdict } = entry
     if (known.has(seq)) return
     const row = el('li')
-    const details = disclosure(
-      `${kinds[kind]} · ${outcomes.get(outcome) ?? outcome} · ${duration(entry.duration)}`,
-    )
+    const title = [
+      kinds[kind],
+      outcomes.get(outcome) ?? outcome,
+      verdict ? (verdictLabels[verdict] ?? verdict) : '',
+      duration(entry.duration),
+    ]
+      .filter(Boolean)
+      .join(' · ')
+    const details = disclosure(title)
     const meta = [new Date(at).toLocaleString('zh-CN'), provider, model, effort, source(entry.source)]
       .filter(Boolean)
       .join(' · ')
@@ -110,6 +140,7 @@ export function ledger(ui: UI, compact: boolean, run: Run) {
     newest = Math.max(seq, newest)
     loaded.calls++
     loaded.duration += entry.duration
+    if (verdict && verdict in loaded.verdicts) loaded.verdicts[verdict]++
     if (usage) {
       loaded.input += usage.input
       loaded.output += usage.output
@@ -134,10 +165,11 @@ export function ledger(ui: UI, compact: boolean, run: Run) {
     const scope = sessionTotals ? '本会话' : '已加载'
     const missing = sum.calls - sum.reported
     const coverage = missing ? ` · ${count(missing)} 次用量未知` : ''
+    const verdictStats = verdictSummary(sessionTotals?.verdicts ?? loaded.verdicts)
     text(
       totals,
       sum.calls
-        ? `${scope} ${count(sum.calls)} 次 · 总耗时 ${duration(sum.duration)}${coverage}\n` +
+        ? `${scope} ${count(sum.calls)} 次 · 总耗时 ${duration(sum.duration)}${coverage}${verdictStats}\n` +
           (sum.reported ? `${missing ? '已报告：' : ''}${tokens(sum)}` : '输入、输出和缓存命中率未知')
         : '本会话暂无顾问记录。',
     )

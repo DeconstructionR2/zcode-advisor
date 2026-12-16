@@ -30,3 +30,18 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+Additional prompt discipline, fallback and answer-floor patterns adapted from
+the following MIT-licensed projects:
+
+- oracle (https://github.com/martinthommesen/oracle, MIT): evidence/assumption
+  separation, blockers vs follow-up structure, anti-anchoring prompt rules.
+- faker-kit plugins/advisor (https://github.com/tsnanh/faker-kit, MIT):
+  concrete stuck triggers, six-category blind-spot checklist, per-turn consult
+  soft cap concept.
+- codex-skill (https://github.com/cathrynlavery/codex-skill, MIT): non-review
+  claim prohibition on failed consultations.
+- deliberation (https://github.com/antonbabenko/deliberation, MIT):
+  intent-only stub response detection pattern (core/answer-floor.js).

@@ -5,6 +5,7 @@ import { randomUUID, createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import type { Kind } from './types.ts'
+import type { Verdict } from './prompts.ts'
 import { CompactionReader } from './transcript-reader.ts'
 
 export const zcodeHome = join(homedir(), '.zcode')
@@ -40,6 +41,9 @@ export type State = {
   boundaries: string[]
   compacted?: boolean
   guidanceInjected?: boolean
+  toolConsults?: number
+  consecutiveToolConsults?: number
+  consecutiveToolFailures?: number
   probe?: { first: string; count: number; marker: string }
   controlTurn?: boolean
   busy?: { owner: string; until: number; turn: number; kind?: Kind; reserved?: number; compacted?: boolean }
@@ -60,6 +64,12 @@ export type PreparedWrite = {
   commit(value: unknown): void
   discard(): void
 }
+export type VerdictCounts = {
+  proceed: number
+  proceed_with_changes: number
+  stop: number
+  unknown: number
+}
 export type Audit = {
   at: number
   kind: Kind | 'test'
@@ -68,6 +78,7 @@ export type Audit = {
   effort?: string
   duration: number
   outcome: string
+  verdict?: Verdict
   text: string
   hasOriginal?: boolean
   original?: string
@@ -234,14 +245,31 @@ export class Store {
   summary(id: string) {
     const row = this.db.prepare(`SELECT count(*) calls, total(json_extract(entry,'$.duration')) duration,
         total(json_extract(entry,'$.usage.input')) input, total(json_extract(entry,'$.usage.output')) output,
-        total(json_extract(entry,'$.usage.cached')) cached, count(json_extract(entry,'$.usage')) reported
+        total(json_extract(entry,'$.usage.cached')) cached, count(json_extract(entry,'$.usage')) reported,
+        sum(CASE WHEN json_extract(entry,'$.verdict')='proceed' THEN 1 ELSE 0 END) proceed,
+        sum(CASE WHEN json_extract(entry,'$.verdict')='proceed_with_changes' THEN 1 ELSE 0 END) proceed_with_changes,
+        sum(CASE WHEN json_extract(entry,'$.verdict')='stop' THEN 1 ELSE 0 END) stop,
+        sum(CASE WHEN json_extract(entry,'$.verdict')='unknown' THEN 1 ELSE 0 END) unknown
         FROM audit WHERE id=?`).get(sessionId(id))!
     const latest = this.db.prepare(`SELECT json_extract(entry,'$.text') AS text FROM audit
         WHERE id=? AND json_extract(entry,'$.kind')!='test' AND json_extract(entry,'$.outcome') IN ('advice','truncated')
         AND length(trim(json_extract(entry,'$.text')))>0 ORDER BY seq DESC LIMIT 1`).get(id)
+    const verdicts: VerdictCounts = {
+      proceed: Number(row.proceed ?? 0),
+      proceed_with_changes: Number(row.proceed_with_changes ?? 0),
+      stop: Number(row.stop ?? 0),
+      unknown: Number(row.unknown ?? 0),
+    }
     return {
-      totals: { calls:Number(row.calls), duration:Number(row.duration), input:Number(row.input),
-        output:Number(row.output), cached:Number(row.cached), reported:Number(row.reported) },
+      totals: {
+        calls: Number(row.calls),
+        duration: Number(row.duration),
+        input: Number(row.input),
+        output: Number(row.output),
+        cached: Number(row.cached),
+        reported: Number(row.reported),
+        verdicts,
+      },
       latestAdvice: String(latest?.text ?? ''),
     }
   }

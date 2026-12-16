@@ -1,12 +1,21 @@
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
-import { config, current, target, resolveKey, secrets, redact, redactor } from './config.ts'
+import { config, current, resolveKey, secrets, redact, redactor } from './config.ts'
 import { debug } from './debug.ts'
 import { readMain, readTranscript } from './transcript-reader.ts'
-import { serialize } from './transcript-serializer.ts'
+import { OVERFLOW_TOOL_RESULT_CHARS, serialize } from './transcript-serializer.ts'
 import { request, type RequestOptions } from './provider-client.ts'
 import { canAdvise, fallbackEffort, isAutoThinking, plannedMaxTokens, supportsEffort } from './reasoning.ts'
-import { fallback, foreignProse, reviewText, adviseText } from './prompts.ts'
+import {
+  fallback,
+  foreignProse,
+  isIntentStub,
+  parseVerdict,
+  reviewText,
+  adviseText,
+  toolFallback,
+  type PreFlightReason,
+} from './prompts.ts'
 import type { Audit, State, Store } from './state-ledger.ts'
 import {
   MAX_HOOK_TIMEOUT_MS,
@@ -23,6 +32,9 @@ import {
 // a 1M+ window, falling back to model.contextWindow only when mandatory context
 // alone would overflow the cap.
 export const DEFAULT_ADVISOR_CONTEXT_WINDOW = 200_000
+export const MAX_TOOL_CONSULTS_PER_TURN = 4
+export const MAX_CONSECUTIVE_TOOL_CONSULTS = 2
+export const MAX_CONSECUTIVE_TOOL_FAILURES = 3
 
 export type Event = 'consultation_started' | 'consultation_finished' | 'changed'
 export type Notify = (id: string, event: Event) => void
@@ -144,8 +156,11 @@ export function eligibilityOf(
   if (selection.mode === 'off') return 'off'
   return 'ready'
 }
-export function unavailable() {
-  return { outcome: 'model_unavailable', text: fallback('model_unavailable') }
+export function unavailable(forTool = true) {
+  return {
+    outcome: 'model_unavailable',
+    text: forTool ? toolFallback('model_unavailable') : fallback('model_unavailable'),
+  }
 }
 
 export async function consult(
@@ -157,13 +172,34 @@ export async function consult(
   const { store, send = request, notify } = engine
   const at = Date.now()
   const owner = randomUUID()
-  if (options.signal?.aborted) return { outcome: 'cancelled', text: fallback('cancelled') }
+  const formatFallback = (outcome: string, reason?: PreFlightReason) =>
+    kind === 'tool' ? toolFallback(outcome, reason) : fallback(outcome)
+  if (options.signal?.aborted) return { outcome: 'cancelled', text: formatFallback('cancelled') }
   const slot = kind === 'test' ? 'testing' : 'busy'
   const admission = store.update(id, (state) => {
     const c = config(store)
     const s = current(c, id)
-    if (kind === 'tool' && !toolMode(s)) return { denied: { outcome: s.mode, text: fallback(s.mode) } }
-    if (!allowed(s, kind, state) || state[slot]) return { denied: unavailable() }
+    if (kind === 'tool' && !toolMode(s)) return { denied: { outcome: s.mode, text: formatFallback(s.mode) } }
+    if (state[slot]) return { denied: { outcome: 'busy', text: formatFallback('busy', 'busy') } }
+    if (!allowed(s, kind, state)) return { denied: unavailable(kind === 'tool') }
+    if (kind === 'tool') {
+      if ((state.toolConsults ?? 0) >= MAX_TOOL_CONSULTS_PER_TURN)
+        return { denied: { outcome: 'consult_limit', text: formatFallback('consult_limit', 'consult_limit') } }
+      if ((state.consecutiveToolConsults ?? 0) >= MAX_CONSECUTIVE_TOOL_CONSULTS)
+        return {
+          denied: {
+            outcome: 'consult_limit',
+            text: formatFallback('consult_limit', 'consecutive_consult_limit'),
+          },
+        }
+      if ((state.consecutiveToolFailures ?? 0) >= MAX_CONSECUTIVE_TOOL_FAILURES)
+        return {
+          denied: {
+            outcome: 'consult_limit',
+            text: formatFallback('consult_limit', 'consecutive_failure_limit'),
+          },
+        }
+    }
     const lease = { owner, until: at + s.timeoutMs + 5000, turn: state.turn }
     const rev = state.rev ?? 0
     const reserved = { steps: state.steps, compacted: !!state.compacted }
@@ -205,11 +241,26 @@ export async function consult(
   }, 250)
   let boundary: string | undefined
   let main = admission.main
+  let preflightReason: PreFlightReason | undefined
+  let stubOriginal: string | undefined
+  let attemptedSend = false
   try {
     notify?.(id, 'consultation_started')
-    const { provider, model } = target(c, s)
-    const key = resolveKey(secrets(store)[provider.id])
-    if (!key) throw Error('unavailable')
+    const provider = c.providers.find((p) => p.id === s.provider)
+    const model = provider?.models.find((m) => m.id === s.model)
+    if (!provider || !model) {
+      preflightReason = 'missing_model'
+      throw Error('unavailable')
+    }
+    const key = resolveKey(secrets(store)[provider.id])?.trim()
+    if (!key) {
+      preflightReason = 'missing_key'
+      throw Error('unavailable')
+    }
+    if (!supportsEffort(provider.protocol, model, s.effort)) {
+      preflightReason = 'unsupported_effort'
+      throw Error('unavailable')
+    }
     let prompt
     if (kind === 'test') {
       prompt = { system: 'Respond with OK.', blocks: [{ type: 'text' as const, text: 'Connection test.' }] }
@@ -217,10 +268,14 @@ export async function consult(
       const data = readTranscript(store.home, id, store.log(id), options.live)
       audit.source = data.source
       main = data.main ?? main
-      if (!canAdvise(provider, model, s.effort, main)) throw Error('unavailable')
+      if (!canAdvise(provider, model, s.effort, main)) {
+        preflightReason = 'same_model'
+        throw Error('unavailable')
+      }
       if (!data.messages.length) throw Error('unavailable')
       const maxOutputTokens = plannedMaxTokens(provider.protocol, model, s.effort)
       const cappedWindow = Math.min(model.contextWindow, DEFAULT_ADVISOR_CONTEXT_WINDOW)
+      const clean = redactor(store)
       let transcript = serialize(data, {
         kind,
         supportsImages: model.supportsImages,
@@ -228,6 +283,7 @@ export async function consult(
         maxOutputTokens,
         boundaries,
         question: options.question,
+        redact: clean,
       })
       if (transcript.overflow && cappedWindow < model.contextWindow) {
         transcript = serialize(data, {
@@ -237,11 +293,23 @@ export async function consult(
           maxOutputTokens,
           boundaries,
           question: options.question,
+          redact: clean,
+        })
+      }
+      if (transcript.overflow) {
+        transcript = serialize(data, {
+          kind,
+          supportsImages: model.supportsImages,
+          contextWindow: model.contextWindow,
+          maxOutputTokens,
+          boundaries,
+          question: options.question,
+          maxToolResultChars: OVERFLOW_TOOL_RESULT_CHARS,
+          redact: clean,
         })
       }
       if (transcript.overflow) throw Error('overflow')
       boundary = transcript.boundary
-      const clean = redactor(store)
       prompt = {
         system: transcript.system,
         blocks: [
@@ -258,9 +326,21 @@ export async function consult(
       }
     }
     signal.throwIfAborted()
+    const invoke = async (effort: Effort | undefined, requestOptions?: RequestOptions) => {
+      attemptedSend = true
+      const res = await send(provider, model, effort, key, prompt, signal, requestOptions)
+      if (kind !== 'test' && isIntentStub(res.text)) {
+        stubOriginal = redact(store, res.text)
+        debug('consultation', 'intent_stub')
+        const err = new Error('empty_response')
+        if (res.usageReported !== false && res.usage) Object.assign(err, { usage: res.usage })
+        throw err
+      }
+      return res
+    }
     let response
     try {
-      response = await send(provider, model, s.effort, key, prompt, signal)
+      response = await invoke(s.effort)
     } catch (err) {
       const meta = errorMeta(err)
       if (meta.usage) audit.usage = mergeUsage(audit.usage, meta.usage)
@@ -274,7 +354,7 @@ export async function consult(
       signal.throwIfAborted()
       debug('consultation', 'retry_downgraded')
       try {
-        response = await send(provider, model, retry.effort, key, prompt, signal, retry.options)
+        response = await invoke(retry.effort, retry.options)
       } catch (retryErr) {
         const retryMeta = errorMeta(retryErr)
         if (retryMeta.usage) audit.usage = mergeUsage(audit.usage, retryMeta.usage)
@@ -298,11 +378,14 @@ export async function consult(
       if (text && foreignProse(raw)) {
         audit.original = raw
         audit.outcome = 'non_english'
-        audit.text = fallback('non_english')
+        audit.text = formatFallback('non_english')
       } else {
         if (text) audit.original = raw
         audit.text = text
         audit.outcome = !text ? 'no_concerns' : truncated ? 'truncated' : 'advice'
+        if (kind === 'tool' && (audit.outcome === 'advice' || audit.outcome === 'truncated')) {
+          audit.verdict = parseVerdict(raw)
+        }
       }
     }
   } catch (err) {
@@ -318,7 +401,11 @@ export async function consult(
             : Object.hasOwn(failures, reason)
               ? failures[reason]
               : 'provider_error'
-    audit.text = fallback(audit.outcome)
+    if (audit.outcome === 'empty_response' && stubOriginal) audit.original = stubOriginal
+    audit.text = formatFallback(
+      audit.outcome,
+      audit.outcome === 'model_unavailable' ? preflightReason : undefined,
+    )
   } finally {
     clearInterval(watch)
     audit.duration = Date.now() - at
@@ -327,8 +414,9 @@ export async function consult(
         if (state[slot]?.owner !== owner) {
           const outcome = (state.rev ?? 0) !== rev ? 'superseded' : 'steered'
           audit.outcome = outcome
-          audit.text = fallback(outcome)
+          audit.text = formatFallback(outcome)
           delete audit.original
+          delete audit.verdict
         } else {
           delete state[slot]
           if (kind !== 'test') {
@@ -338,6 +426,15 @@ export async function consult(
             }
             if (audit.source) state.source = audit.source as State['source']
             state.main = main
+            if (kind === 'tool' && state.turn === lease.turn) {
+              if (['advice', 'truncated'].includes(audit.outcome)) {
+                state.toolConsults = (state.toolConsults ?? 0) + 1
+                state.consecutiveToolConsults = (state.consecutiveToolConsults ?? 0) + 1
+                state.consecutiveToolFailures = 0
+              } else if (attemptedSend && !['cancelled', 'steered', 'superseded'].includes(audit.outcome)) {
+                state.consecutiveToolFailures = (state.consecutiveToolFailures ?? 0) + 1
+              }
+            }
             if (
               boundary &&
               ['advice', 'no_concerns', 'truncated'].includes(audit.outcome) &&
