@@ -431,7 +431,7 @@ export function reviewContext(text: string, kind: 'proactive' | 'final'): string
   if (!advice) return ''
   const preamble = kind === 'final' ? FINAL_REVIEW_PREAMBLE : REVIEW_PREAMBLE
   const quoted = advice.replace(
-    /<(\s*\/?\s*(?:system-reminder|advisor-review|advice))(?=[\s/>]|$)/giu,
+    /<(\s*(?:\/\s*)?(?:system-reminder|advisor-review|advice))(?=[\s/>]|$)/giu,
     '<\\$1',
   )
   return `<advisor-review>\n${preamble}\n\n<advice>\n${quoted}\n</advice>\n</advisor-review>`

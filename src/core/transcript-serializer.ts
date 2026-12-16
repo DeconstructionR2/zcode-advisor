@@ -49,7 +49,8 @@ const SIDECAR_NOTE =
 // terminate a wrapper, even with whitespace, attributes or a nested '<'.
 const closingTag =
   /<\s*\/\s*(?:transcript|system_prompt|user|runtime_context|assistant|tool_call|tool_result|prev_model_think)\b(?:[^<>]*>)?/giu
-const runtimeTag = /<\s*\/?\s*(?:advisor-review|advice|system-reminder)\b(?:[^<>]*>)?/giu
+// Only a slash can introduce a second run of whitespace.
+const runtimeTag = /<\s*(?:\/\s*)?(?:advisor-review|advice|system-reminder)\b(?:[^<>]*>)?/giu
 const reminders = /<system-reminder\b[^>]*>[\s\S]*?<\/system-reminder>\s*/giuy
 const escapeTag = (tag: string) => '&lt;' + tag.slice(1).replace('>', '&gt;')
 function quote(text: string, preserveRuntime = false): string {

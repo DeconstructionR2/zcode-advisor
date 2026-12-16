@@ -696,3 +696,19 @@ test('oversized tool_result truncation is deterministic, post-redaction, surroga
   const withThink = serialize(session(task, thinking), { ...options, contextWindow: 200_000, redact })
   assert.ok(body(withThink).includes('R'.repeat(130_000)))
 })
+
+test('runtime tag spacing and closing slashes survive quoting in examples', () => {
+  for (const tag of ['<advice>', '< advisor-review >', '< / system-reminder >', '</advice>', '<ADVICE id="a">']) {
+    const sample = 'Example: ' + tag
+    const out = body(serialize(session(task, reply('example', sample)), options))
+    assert.ok(out.includes(tag.replace('<', '&lt;').replace('>', '&gt;')), tag)
+    assert.ok(reviewContext(sample, 'final').includes('<\\' + tag.slice(1)), tag)
+  }
+  for (const tag of ['<adviceNotes>', '<review>', '<advisor-reviews>']) {
+    assert.ok(body(serialize(session(task, reply('example', tag)), options)).includes(tag))
+    assert.ok(reviewContext(tag, 'final').includes(tag))
+  }
+  // The serializer accepts a word boundary, reviewContext requires a tag delimiter.
+  assert.ok(body(serialize(session(task, reply('example', '<advice.md>')), options)).includes('&lt;advice.md&gt;'))
+  assert.ok(reviewContext('<advice.md>', 'final').includes('<advice.md>'))
+})
