@@ -284,10 +284,10 @@ const INTENT_STUB_RE =
 // statements about the consequences of an action out of this form.
 const PROGRESS_RE =
   /^(?:checking|reading|reviewing|inspecting|examining|going to (?:check|read|review|inspect|examine))\s+(?:(?:the|this|these|your)\s+)?(?:files?|code|logs?|results?|diff|tests?|patch|report|configuration)\s+(?:now|first)[.!]?$/iu
-// Ignore only a trailing courtesy or object of inspection. Direct advice to
-// the user and ambiguous references such as "your test file" still count.
-const INCIDENTAL_USER_RE =
-  /\b(?:for you|what you['’]ve done)[.!]?$|\byour(?= [\w./-]+ (?:first|now)[.!]?$)/iu
+// These objects of inspection can mention the user. Match the entire phrase
+// after the opening verb so a second clause with advice remains visible.
+const INTENT_OBJECT_RE =
+  /^(?:(?:at )?your (?:files?|code|logs?|results?|diff|tests?|patch|report|configuration) (?:first|now)|(?:this|that|it) for you|(?:by (?:examining|checking|reviewing) )?what you['’]ve done)[.!]?$/iu
 const SUBSTANTIVE_ADVICE_RE =
   /\b(?:you|your|you['’]re|you['’]ve|do not|don['’]t|must not|cannot|can['’]t|unverified|contradict\w*|missing|skipped|dropped|never ran|no evidence|blocker|no blockers)\b/iu
 
@@ -299,8 +299,10 @@ export function isIntentStub(raw: string): boolean {
   if (!text || text.length >= INTENT_STUB_MAX_CHARS) return false
   if (/[:—–\r\n\u2028\u2029]/u.test(text)) return false
   if (/[.!?]\s+[A-Z0-9`"'(]/u.test(text.replace(/\.{2,}/g, ''))) return false
-  if (!INTENT_STUB_RE.test(text) && !PROGRESS_RE.test(text)) return false
-  return !SUBSTANTIVE_ADVICE_RE.test(text.replace(INCIDENTAL_USER_RE, ''))
+  if (PROGRESS_RE.test(text)) return true
+  const intent = INTENT_STUB_RE.exec(text)
+  if (!intent) return false
+  return !SUBSTANTIVE_ADVICE_RE.test(text) || INTENT_OBJECT_RE.test(text.slice(intent[0].length).trim())
 }
 
 // Strict O(n) single outer code-fence unwrapper: locates only the first and
