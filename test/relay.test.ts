@@ -4,7 +4,7 @@ import { execFileSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { createConnection } from 'node:net'
+import { createConnection, Server, Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -228,4 +228,18 @@ test('post-tool relay gives the review its full time budget', { skip, timeout: 1
   assert.match(result.text, /<advisor-review>/)
   assert.equal(store.history('test')[0].outcome, 'advice')
   assert.ok(timer.mock.calls.some(({ arguments: args }) => args[1] === MAX_RELAY_TIMEOUT_MS))
+})
+
+test('relay assigns connection and initial wait limits before accepting work', { skip }, async (t) => {
+  const listen = t.mock.method(Server.prototype, 'listen')
+  await setup(t)
+  const server = listen.mock.calls[0].this as Server
+  assert.equal(server.maxConnections, 64)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const socket = new Socket()
+  server.emit('connection', socket)
+  t.mock.timers.tick(4999)
+  assert.equal(socket.destroyed, false)
+  t.mock.timers.tick(1)
+  assert.equal(socket.destroyed, true)
 })

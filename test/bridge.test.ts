@@ -573,3 +573,37 @@ test('the bridge publishes a port bound to IPv4 loopback', async (t) => {
   assert.deepEqual(address.mock.calls.at(-1)?.result, { address: '127.0.0.1', family: 'IPv4', port })
   assert.equal(store.read('bridge.json', { port: 0 }).port, port)
 })
+
+test('loopback bridge caps JSON bodies at 512 KiB and concurrent event streams at 32', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'bridge-limits-'))
+  const store = new Store(root, join(root, 'isolated'))
+  const shutdown = new AbortController()
+  t.after(() => {
+    shutdown.abort()
+    store.close()
+    rmSync(root, { recursive: true, force: true })
+  })
+  const port = await bridge({ store }, shutdown.signal)
+  const base = `http://127.0.0.1:${port}`
+  const { token } = store.read('bridge.json', { token: '' })
+  const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }
+  const call = async (size: number) => {
+    const body = JSON.stringify({ id: 'draft', action: 'state' }).padEnd(size)
+    const res = await fetch(base + '/call', { method: 'POST', headers, body, signal: AbortSignal.timeout(5000) })
+    await res.text()
+    return res.status
+  }
+  assert.equal(await call(512 * 1024), 200)
+  assert.equal(await call(512 * 1024 + 1), 413)
+
+  const streams: Response[] = []
+  try {
+    for (let i = 0; i <= 32; i++) {
+      const res = await fetch(base + '/events', { headers, signal: AbortSignal.timeout(10000) })
+      streams.push(res)
+      assert.equal(res.status, i < 32 ? 200 : 429, `stream ${i + 1}`)
+    }
+  } finally {
+    await Promise.all(streams.map((res) => res.body?.cancel()))
+  }
+})

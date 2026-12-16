@@ -1159,3 +1159,92 @@ test('artifact loading supports both regular binary files and JSON image wrapper
     assert.deepEqual(artifactLoader(f.home, session)('image/png', ref), { type: 'image', mime: 'image/png', data: png })
   }
 })
+
+test('SQLite checks the 8 MiB byte limit on both session entries and individual parts', (t) => {
+  const f = fixture(t)
+  // The UTF-8 byte count crosses the limit while the JS string length does not.
+  const padding = 'é'.repeat(4 * 1024 * 1024)
+  f.entry('runtime/model_selection', { providerId: 'p', modelId: 'oversized', padding })
+  f.entry('runtime/prompt_snapshot', { model: { providerId: 'p', modelId: 'fallback' } })
+  f.message('u', 1, user)
+  f.part('u', 1, { type: 'text', text: 'oversized', padding })
+  f.part('u', 2, { type: 'text', text: 'visible' })
+  const data = f.read()
+  assert.equal(data.source, 'sqlite')
+  assert.equal(data.main?.model, 'fallback')
+  assert.deepEqual(data.messages[0]!.blocks, [
+    { type: 'text', text: '[Oversized part omitted]' },
+    { type: 'text', text: 'visible' },
+  ])
+})
+
+test('SQLite keeps recent parts when the history character budget fills', (t) => {
+  const f = fixture(t)
+  f.message('old', 1, user)
+  f.part('old', 1, { type: 'text', text: 'old' })
+  f.message('new', 2, user)
+  const part = { type: 'text', text: 'kept', padding: '' }
+  part.padding = 'x'.repeat(8 * 1024 * 1024 - JSON.stringify(part).length)
+  for (let i = 0; i < 6; i++) f.part('new', i, part)
+  const data = f.read()
+  assert.deepEqual(data.messages.map((m) => m.id), ['old', 'new'])
+  assert.deepEqual(data.messages[0]!.blocks, [{ type: 'text', text: '[Oversized part omitted]' }])
+  assert.deepEqual(data.messages[1]!.blocks, Array(6).fill({ type: 'text', text: 'kept' }))
+})
+
+test('sidecar replay keeps the last 16 MiB and skips complete lines over 8 MiB inside it', (t) => {
+  const f = paths(t)
+  const line = (prompt: string) => JSON.stringify(hook('UserPromptSubmit', { prompt }))
+  const limit = 8 * 1024 * 1024
+  // The tail starts inside the padding line, before the entire oversized event.
+  writeFileSync(f.sidecar, [line('old'), ' '.repeat(limit), line('large').padEnd(limit + 1), line('new')].join('\n'))
+  const data = readTranscript(f.home, session, f.sidecar)
+  assert.deepEqual(data.messages.flatMap((m) => m.blocks), [{ type: 'text', text: 'new' }])
+})
+
+test('tool output traversal stops beyond 16 levels or 4096 visited nodes', (t) => {
+  const f = paths(t)
+  const output = (value: unknown) => {
+    const live = hook('PostToolUse', { ...tool, tool_response: value })
+    const block = readTranscript(f.home, session, f.sidecar, live).messages.at(-1)?.blocks[0]
+    assert.ok(block?.type === 'result')
+    return block.output
+  }
+  let nested: unknown = 'visible'
+  for (let i = 0; i < 16; i++) nested = [nested]
+  assert.equal(output(nested), 'visible')
+  assert.equal(output([nested]), '[Content omitted]')
+  assert.equal(output([...Array(4095).fill(''), 'excess']), '[Content omitted]')
+})
+
+test('attachment lookup budgets include missing files', (t) => {
+  const load = artifactLoader(paths(t).home, session)
+  for (let i = 0; i < 255; i++) assert.equal(load('image/png', ref), undefined)
+  assert.equal(load('image/png', url)?.type, 'image')
+  assert.equal(load('image/png', url)?.type, undefined)
+})
+
+test('attachment inspection charges the wrapper size separately from decoded image bytes', (t) => {
+  const f = paths(t)
+  const wrapper = JSON.stringify({ type: 'mcp-image-artifact', dataUrl: url })
+  writeFileSync(join(f.artifacts, filename), wrapper.padEnd(4 * 1024 * 1024))
+  const load = artifactLoader(f.home, session)
+  for (let i = 0; i < 8; i++) assert.equal(load('image/png', ref)?.type, 'image')
+  assert.equal(load('image/png', url), undefined)
+})
+
+test('images must fit both the 5 MiB individual limit and 16 MiB decoded total', (t) => {
+  const f = paths(t)
+  const file = join(f.artifacts, filename)
+  const mib = 1024 * 1024
+  const load = artifactLoader(f.home, session)
+  writeFileSync(file, Buffer.from(png, 'base64'))
+  truncateSync(file, 5 * mib + 1)
+  assert.equal(load('image/png', ref)?.type, undefined)
+  truncateSync(file, 5 * mib)
+  for (let i = 0; i < 3; i++) assert.equal(load('image/png', ref)?.type, 'image')
+  assert.equal(load('image/png', ref)?.type, undefined)
+  truncateSync(file, mib)
+  assert.equal(load('image/png', ref)?.type, 'image')
+  assert.equal(load('image/png', url)?.type, undefined)
+})
