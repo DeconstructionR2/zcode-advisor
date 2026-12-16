@@ -93,6 +93,7 @@ export async function dispatch(engine: Engine, h: Hook, signal?: AbortSignal) {
         if (result && !result.ask) state.controlTurn = true
         else {
           delete state.controlTurn
+          delete state.pendingFinal
           if (state.finalNotice) {
             notice = 'The previous final advisor review did not complete. Do not report that it passed.'
             delete state.finalNotice
@@ -164,7 +165,7 @@ export async function dispatch(engine: Engine, h: Hook, signal?: AbortSignal) {
         state.finalNotice = 'busy'
         return { shouldRecord: true, due: false, missedFinal: true }
       }
-      return { shouldRecord: true, due: state.steps > 0 }
+      return { shouldRecord: true, due: state.steps > 0 || !!state.pendingFinal }
     }
     updateProbe(state, sample)
     state.steps++

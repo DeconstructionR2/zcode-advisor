@@ -52,8 +52,9 @@ export function midTurn(s: Selection) {
 function allowed(s: Selection, kind: Kind | 'test', state: State) {
   if (kind === 'test') return true
   if (kind === 'tool') return toolMode(s)
-  if (!reviewing(s) || (!state.steps && !state.compacted)) return false
-  return kind === 'final' || (midTurn(s) && (state.compacted || state.steps >= s.reviewEverySteps))
+  if (!reviewing(s)) return false
+  if (kind === 'final') return !!(state.steps || state.pendingFinal || state.compacted)
+  return midTurn(s) && (!!state.compacted || state.steps >= s.reviewEverySteps)
 }
 const failures: Record<string, string> = {
   unavailable: 'model_unavailable',
@@ -441,6 +442,11 @@ export async function consult(
             // Only a current lease may change review status. Never count
             // an interrupted or superseded request as a failed review.
             const reviewed = ['advice', 'no_concerns', 'truncated'].includes(audit.outcome)
+            // A failed mid-turn review leaves work for Stop, not for the next
+            // step counter. Only an actual final attempt consumes that obligation.
+            const interrupted = ['cancelled', 'steered', 'superseded'].includes(audit.outcome)
+            if (reviewed || (kind === 'final' && !interrupted)) delete state.pendingFinal
+            else if (kind === 'proactive' && !interrupted) state.pendingFinal = true
             if (reviewed) delete state.reviewCooldown
             if (!settingsChanged && (kind === 'proactive' || kind === 'final') && audit.outcome === 'timed_out') {
               const streak = Math.min((state.reviewCooldown?.streak ?? 0) + 1, REVIEW_BACKOFF_MINUTES.length)
@@ -448,14 +454,14 @@ export async function consult(
             }
             if (kind === 'final') {
               if (reviewed) delete state.finalNotice
-              else if (!['cancelled', 'steered', 'superseded'].includes(audit.outcome)) state.finalNotice = audit.outcome
+              else if (!interrupted) state.finalNotice = audit.outcome
             }
             if (kind === 'tool' && state.turn === lease.turn) {
               if (['advice', 'truncated'].includes(audit.outcome)) {
                 state.toolConsults = (state.toolConsults ?? 0) + 1
                 state.consecutiveToolConsults = (state.consecutiveToolConsults ?? 0) + 1
                 state.consecutiveToolFailures = 0
-              } else if (!settingsChanged && !['cancelled', 'steered', 'superseded'].includes(audit.outcome)) {
+              } else if (!settingsChanged && !interrupted) {
                 // Repeating a failed preflight also repeats transcript preparation.
                 state.consecutiveToolFailures = (state.consecutiveToolFailures ?? 0) + 1
               }

@@ -2390,6 +2390,74 @@ test('a stale connection-test lease expires independently of an active review', 
   assert.equal(state.busy?.owner, 'live')
 })
 
+test('failed mid-turn review leaves work for Stop without accelerating the next review', async (t) => {
+  const { engine, store, user, post, stop } = setup(t, 'proactive')
+  select(store, 'a', { reviewEverySteps: 2 })
+  let sends = 0
+  engine.send = async () => {
+    sends++
+    throw Error('rate_limited')
+  }
+  await user()
+  await post()
+  await post()
+  assert.equal(store.state('a').steps, 0)
+  assert.deepEqual(await stop(), {})
+  assert.equal(sends, 2)
+  assert.equal(store.state('a').finalNotice, 'rate_limited')
+  assert.deepEqual(store.history('a').map((row) => row.kind), ['final', 'proactive'])
+  await stop()
+  assert.equal(sends, 2)
+  assert.match((await user()).hookSpecificOutput.additionalContext, /previous final advisor review/)
+  assert.deepEqual(await user(), {})
+  await post()
+  await post()
+  await post()
+  assert.equal(sends, 3)
+  assert.equal(store.state('a').steps, 1)
+  await post()
+  assert.equal(sends, 4)
+  await user()
+  await stop()
+  assert.equal(sends, 4)
+})
+
+test('failed mid-turn review during cooldown reports the skipped final once and keeps the work pending', async (t) => {
+  const { engine, store, user, post, stop } = setup(t, 'hybrid')
+  select(store, 'a', { midTurn: true, reviewEverySteps: 1 })
+  await user()
+  engine.send = async () => { throw Error('timeout') }
+  await post()
+  assert.equal(store.state('a').finalNotice, undefined)
+  await stop()
+  assert.equal(store.state('a').finalNotice, 'review_cooldown')
+  assert.deepEqual(store.history('a').map((row) => row.outcome), ['timed_out'])
+  assert.match((await user()).hookSpecificOutput.additionalContext, /previous final advisor review/)
+  assert.deepEqual(await user(), {})
+  await stop()
+  assert.equal(store.state('a').finalNotice, undefined)
+})
+
+test('failed mid-turn review is satisfied by a successful manual or automatic review', async (t) => {
+  const { engine, store, user, post, stop } = setup(t, 'hybrid')
+  select(store, 'a', { midTurn: true, reviewEverySteps: 1 })
+  const ok = engine.send
+  for (const recovery of ['tool', 'proactive', 'final']) {
+    await user()
+    engine.send = async () => { throw Error('failed') }
+    await post()
+    engine.send = ok
+    if (recovery === 'tool') await consult(engine, 'a', 'tool')
+    else if (recovery === 'proactive') await post()
+    else await stop()
+    const before = store.history('a')
+    assert.equal(before[0].kind, recovery)
+    await stop()
+    assert.equal(store.history('a').length, before.length)
+    assert.equal(store.state('a').finalNotice, undefined)
+  }
+})
+
 test('a missed final review is visible to the panel and announced on just the next real turn', async (t) => {
   const { engine, user, post, stop, store } = setup(t, 'hybrid')
   const panel = () => act(engine, 'a', 'state', {}, new AbortController().signal)
