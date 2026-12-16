@@ -2107,7 +2107,7 @@ test('consult() overflow rescue tightens tool_result cap to OVERFLOW_TOOL_RESULT
   captured = ''
   const pass2 = await consult(engine, 'p2', 'tool')
   assert.equal(pass2.outcome, 'advice')
-  // Proves the 750k head task (~250k tokens > 200k default cap) survived, confirming Pass 2 ran.
+  // The full window preserved the task. Both overflow passes can do this.
   assert.ok(captured.includes('TASK-750K-' + 'M'.repeat(1000)))
   assert.ok(captured.includes('PASS2-HEAD-'))
   assert.ok(captured.includes('-PASS2-TAIL'))
@@ -2157,4 +2157,24 @@ test('tool consultations respect off and proactive modes without sending', async
     assert.ok(result.text)
     assert.equal(calls.length, 0)
   }
+})
+
+test('the full context window preserves mid-size tool results before tighter truncation', async (t) => {
+  const { store, run, engine, calls } = setup(t)
+  const provider = config(store).providers[0]
+  saveProvider(store, {
+    ...provider,
+    models: [{ ...provider.models[0], contextWindow: 1_000_000 }],
+  })
+  // The mandatory first message alone exceeds the default 200k token window.
+  await run('UserPromptSubmit', { prompt: 'Review the report. ' + 'Report section. '.repeat(47_000) })
+  // Only the second pass keeps this result intact. The third cuts it to 32k.
+  const report = 'Start. ' + 'first '.repeat(4_000) + 'Middle of report. ' + 'second '.repeat(3_500) + 'End.'
+  await run('PostToolUse', {
+    tool_name: 'Read', tool_use_id: 'report', tool_input: {}, tool_response: report,
+  })
+  assert.equal((await consult(engine, 'a', 'tool')).outcome, 'advice')
+  assert.equal(calls.length, 1)
+  assert.ok(calls[0].includes('Review the report.'))
+  assert.ok(calls[0].includes(report))
 })
