@@ -36,6 +36,7 @@ export const MAX_TOOL_CONSULTS_PER_TURN = 4
 export const MAX_CONSECUTIVE_TOOL_CONSULTS = 2
 export const MAX_CONSECUTIVE_TOOL_FAILURES = 3
 const REVIEW_BACKOFF_MINUTES = [3, 10, 30]
+const MAX_STOP_BLOCKS = 2
 
 export type Event = 'consultation_started' | 'consultation_finished' | 'changed'
 export type Notify = (id: string, event: Event) => void
@@ -178,10 +179,15 @@ export async function consult(
     kind === 'tool' ? toolFallback(outcome, reason) : fallback(outcome)
   if (options.signal?.aborted) return { outcome: 'cancelled', text: formatFallback('cancelled') }
   const slot = kind === 'test' ? 'testing' : 'busy'
+  const stop = kind === 'final' && options.live?.hook_event_name === 'Stop' ? options.live : undefined
   const admission = store.update(id, (state) => {
     const c = config(store)
     const s = current(c, id)
     if (kind === 'tool' && !toolMode(s)) return { denied: { outcome: s.mode, text: formatFallback(s.mode) } }
+    // A manual recovery attempt must not replace the original pause notice with "busy".
+    if ((kind === 'proactive' || kind === 'final') && state.reviewHalt) {
+      return { denied: { outcome: 'review_halted', text: '' } }
+    }
     if (state[slot]) {
       const missedFinal = kind === 'final' && allowed(s, kind, state)
       if (missedFinal) state.finalNotice = 'busy'
@@ -189,9 +195,20 @@ export async function consult(
     }
     if (!allowed(s, kind, state)) return { denied: unavailable(kind === 'tool') }
     // Leave pending work intact. A skipped review is neither a paid call nor a pass.
-    if ((kind === 'proactive' || kind === 'final') && state.reviewHalt) {
-      // The original HTTP failure already queued one notice for the user.
-      return { denied: { outcome: 'review_halted', text: '' } }
+    if (stop) {
+      const active = stop.stop_hook_active ?? stop.stopHookActive
+      // A missing flag is not evidence of a new chain. A continuation that
+      // started elsewhere already used one slot, even on repeated callbacks.
+      if (active === false) delete state.stopBlocks
+      else if (active === true && !state.stopBlocks) state.stopBlocks = 1
+      if ((state.stopBlocks ?? 0) >= MAX_STOP_BLOCKS) {
+        const first = state.finalNotice !== 'final_capped'
+        if (first) {
+          state.finalNotice = 'final_capped'
+          store.appendAudit(id, { at, kind: 'final', outcome: 'final_capped', duration: 0, text: '' })
+        }
+        return { denied: { outcome: 'final_capped', text: '' }, missedFinal: first }
+      }
     }
     if ((kind === 'proactive' || kind === 'final') && state.reviewCooldown && state.reviewCooldown.until > at) {
       if (kind === 'final') state.finalNotice = 'review_cooldown'
@@ -454,6 +471,9 @@ export async function consult(
             const interrupted = ['cancelled', 'steered', 'superseded'].includes(audit.outcome)
             if (reviewed || (kind === 'final' && !interrupted)) delete state.pendingFinal
             else if (kind === 'proactive' && !interrupted) state.pendingFinal = true
+            // Commit the block and its audit together, only for the owning Stop.
+            if (stop && (audit.outcome === 'advice' || audit.outcome === 'truncated'))
+              state.stopBlocks = (state.stopBlocks ?? 0) + 1
             if (reviewed) {
               delete state.reviewCooldown
               delete state.reviewHalt

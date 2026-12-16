@@ -47,6 +47,7 @@ export type State = {
   reviewCooldown?: { streak: number; until: number }
   reviewHalt?: 401 | 403 | 404
   pendingFinal?: boolean
+  stopBlocks?: number
   finalNotice?: string
   probe?: { first: string; count: number; marker: string }
   controlTurn?: boolean
@@ -255,7 +256,9 @@ export class Store {
     return row.text
   }
   summary(id: string) {
-    const row = this.db.prepare(`SELECT count(*) calls, total(json_extract(entry,'$.duration')) duration,
+    const row = this.db.prepare(`SELECT count(*) entries,
+        count(*) FILTER (WHERE json_extract(entry,'$.outcome') IS NOT 'final_capped') calls,
+        total(json_extract(entry,'$.duration')) duration,
         total(json_extract(entry,'$.usage.input')) input, total(json_extract(entry,'$.usage.output')) output,
         total(json_extract(entry,'$.usage.cached')) cached, count(json_extract(entry,'$.usage')) reported,
         sum(CASE WHEN json_extract(entry,'$.verdict')='proceed' THEN 1 ELSE 0 END) proceed,
@@ -274,6 +277,7 @@ export class Store {
     }
     return {
       totals: {
+        entries: Number(row.entries),
         calls: Number(row.calls),
         duration: Number(row.duration),
         input: Number(row.input),

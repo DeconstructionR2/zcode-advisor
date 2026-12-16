@@ -9,6 +9,7 @@ export type View = {
   history: (Audit & { seq: number })[]
   eligibility?: 'ready' | 'off' | 'missing_model' | 'missing_key' | 'same_model' | 'unsupported_effort'
   totals?: {
+    entries?: number
     calls: number
     duration: number
     input: number
