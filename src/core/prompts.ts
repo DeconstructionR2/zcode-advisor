@@ -229,18 +229,52 @@ function fit(text: string, maxWords: number, maxChars = Infinity): string {
 const ENGLISH_SECTION_HEADING =
   /^\s*(?:#{1,6}\s+(?:\*{1,2})?(?:\d+\.\s+)?(?:\*{1,2})?|\*{1,2}(?:\d+\.\s+)?|\d+\.\s+(?:\*{1,2})?)(?:Requirements|Risks|Earlier advice)\b/imu
 
+const quotePairs = new Map([
+  ['`', '`'], ['"', '"'], ['“', '”'], ['「', '」'], ['『', '』'], ['《', '》'],
+])
+
+function stripQuoted(text: string): string {
+  let start = 0
+  let out = ''
+  const missing = new Set<string>()
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (ch === '\n') {
+      missing.clear()
+      continue
+    }
+    const closer = quotePairs.get(ch)
+    if (!closer || missing.has(closer)) continue
+    let end = i + 1
+    while (end < text.length && text[end] !== closer && text[end] !== '\n') end++
+    if (text[end] !== closer) {
+      // Only one unsuccessful search per kind of quote per line.
+      missing.add(closer)
+      continue
+    }
+    out += text.slice(start, i) + ' '
+    start = end + 1
+    i = end
+  }
+  return start ? out + text.slice(start) : text
+}
+
 // Preserve quoted requirements, source identifiers and code. Allow mixed
 // structured advice (English section headings or substantial Latin prose) and
 // reject purely non-English prose without a second paid translation.
 export function foreignProse(text: string) {
   const unfenced = text.replace(/```[\s\S]*?```/gu, ' ')
-  const prose = unfenced.replace(/`[^`\n]*`|“[^”\n]*”|「[^」\n]*」|『[^』\n]*』|《[^》\n]*》|"[^"\n]*"/gu, ' ')
-  const letters = prose.match(/\p{L}/gu) ?? []
-  if (letters.length === 0) return false
-  const latin = prose.match(/\p{Script=Latin}/gu)?.length ?? 0
-  if (latin === 0) return true
-  if (ENGLISH_SECTION_HEADING.test(unfenced) || latin >= 100) return false
-  return letters.length - latin >= 8 && latin * 3 < letters.length
+  const prose = stripQuoted(unfenced)
+  // Stop counting as soon as the language decision is final.
+  const latinLetter = /\p{Script=Latin}/gu
+  let latin = 0
+  while (latinLetter.test(prose)) {
+    if (++latin >= 100) return false
+  }
+  if (!latin) return /\p{L}/u.test(prose)
+  if (ENGLISH_SECTION_HEADING.test(unfenced)) return false
+  const letters = prose.match(/\p{L}/gu)?.length ?? 0
+  return letters - latin >= 8 && latin * 3 < letters
 }
 
 const INTENT_STUB_MAX_CHARS = 240

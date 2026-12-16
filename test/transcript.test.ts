@@ -712,3 +712,19 @@ test('runtime tag spacing and closing slashes survive quoting in examples', () =
   assert.ok(body(serialize(session(task, reply('example', '<advice.md>')), options)).includes('&lt;advice.md&gt;'))
   assert.ok(reviewContext('<advice.md>', 'final').includes('<advice.md>'))
 })
+
+test('foreignProse skips adjacent quotations and keeps unquoted prose on each line', () => {
+  for (const pair of ['“”', '「」', '『』', '《》', '""', '``']) {
+    const title = pair[0] + '使用说明' + pair[1]
+    assert.equal(foreignProse(title + title), false, title)
+    assert.equal(foreignProse('请阅读' + title + '。'), true, title)
+  }
+  assert.equal(foreignProse('“甲”「乙」『丙』《丁》'), false)
+  const paragraph = '请核对配置。'.repeat(40)
+  assert.equal(foreignProse('a'.repeat(99) + paragraph), true)
+  assert.equal(foreignProse('a'.repeat(100) + paragraph), false)
+  assert.equal(foreignProse('“「中文」'), false)
+  assert.equal(foreignProse('“第一行\n第二行”'), true)
+  assert.equal(foreignProse('“\n“下一行”'), false)
+  assert.equal(foreignProse('“第一段\r第二段”'), false)
+})
