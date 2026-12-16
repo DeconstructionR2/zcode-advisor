@@ -530,3 +530,21 @@ test('absent, malformed, unsupported and private storage errors are safe and non
   assert.match(run(), /^导入失败，请检查配置文件和读写权限。$/)
   assert.ok(!existsSync(store.file('secrets.json')))
 })
+
+test('importing a missing provider credential restores retries without spending success budget', (t) => {
+  const { store, modern, run } = fixture(t)
+  modern([rule('review')])
+  run()
+  const provider = config(store).providers[0]
+  select(store, 'a', { mode: 'tool', provider: provider.id, model: provider.models[0].id })
+  store.update('a', (state) => {
+    state.consecutiveToolFailures = 3
+    state.toolConsults = 1
+  })
+  run()
+  assert.equal(store.state('a').consecutiveToolFailures, 3)
+  modern([rule('review', { access: auth('synthetic-import') })])
+  run()
+  assert.equal(store.state('a').consecutiveToolFailures, 0)
+  assert.equal(store.state('a').toolConsults, 1)
+})

@@ -243,7 +243,6 @@ export async function consult(
   let main = admission.main
   let preflightReason: PreFlightReason | undefined
   let stubOriginal: string | undefined
-  let attemptedSend = false
   try {
     notify?.(id, 'consultation_started')
     const provider = c.providers.find((p) => p.id === s.provider)
@@ -327,7 +326,6 @@ export async function consult(
     }
     signal.throwIfAborted()
     const invoke = async (effort: Effort | undefined, requestOptions?: RequestOptions) => {
-      attemptedSend = true
       const res = await send(provider, model, effort, key, prompt, signal, requestOptions)
       if (kind !== 'test' && isIntentStub(res.text)) {
         stubOriginal = redact(store, res.text)
@@ -431,7 +429,8 @@ export async function consult(
                 state.toolConsults = (state.toolConsults ?? 0) + 1
                 state.consecutiveToolConsults = (state.consecutiveToolConsults ?? 0) + 1
                 state.consecutiveToolFailures = 0
-              } else if (attemptedSend && !['cancelled', 'steered', 'superseded'].includes(audit.outcome)) {
+              } else if (!['cancelled', 'steered', 'superseded'].includes(audit.outcome)) {
+                // Repeating a failed preflight also repeats transcript preparation.
                 state.consecutiveToolFailures = (state.consecutiveToolFailures ?? 0) + 1
               }
             }

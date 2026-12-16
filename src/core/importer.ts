@@ -1,6 +1,6 @@
 import { lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { basename, isAbsolute, join, relative, sep } from 'node:path'
-import { config, providerSchema, resolveKey, secrets } from './config.ts'
+import { config, providerSchema, resetProviderFailures, resolveKey, secrets } from './config.ts'
 import { debug } from './debug.ts'
 import type { Store } from './state-ledger.ts'
 import type { Effort, Model, Protocol, Provider } from './types.ts'
@@ -502,6 +502,8 @@ export function importProviders(store: Store): string {
             skipped++
             continue
           }
+          const prior = prev && structuredClone(prev)
+          const priorKey = keys[p.id]
           if (!prev) {
             c.providers.push(p)
             added++
@@ -547,6 +549,7 @@ export function importProviders(store: Store): string {
               filled++
             }
           }
+          if (prior && prev) resetProviderFailures(store, c, prior, prev, priorKey !== keys[p.id])
           if (!resolveKey(keys[p.id])?.trim()) missing++
         }
         // Publish the catalog first: an interrupted import can leave a missing credential, never an unbound one.

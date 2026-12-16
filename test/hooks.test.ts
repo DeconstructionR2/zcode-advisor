@@ -2178,3 +2178,52 @@ test('the full context window preserves mid-size tool results before tighter tru
   assert.ok(calls[0].includes('Review the report.'))
   assert.ok(calls[0].includes(report))
 })
+
+test('preflight failures pause tool retries until the missing credential is supplied', async (t) => {
+  const { engine, user, calls, store, key } = setup(t)
+  await user()
+  const provider = config(store).providers[0]
+  saveProvider(store, provider, undefined, true)
+  for (let i = 0; i < MAX_CONSECUTIVE_TOOL_FAILURES; i++)
+    assert.equal((await consult(engine, 'a', 'tool')).outcome, 'model_unavailable')
+  saveProvider(store, { ...provider, name: 'Renamed' })
+  assert.equal((await consult(engine, 'a', 'tool')).outcome, 'consult_limit')
+  assert.equal(calls.length, 0)
+  assert.equal(store.state('a').toolConsults, 0)
+  saveProvider(store, provider, key)
+  assert.equal((await consult(engine, 'a', 'tool')).outcome, 'advice')
+  assert.equal(calls.length, 1)
+})
+
+test('preflight overflow counts once per consultation and resets on real tool work', async (t) => {
+  const { engine, user, post, calls, store } = setup(t)
+  await user('Report section. '.repeat(25_000))
+  const outcomes = []
+  for (let i = 0; i < 4; i++) outcomes.push((await consult(engine, 'a', 'tool')).outcome)
+  assert.deepEqual(outcomes, ['context_overflow', 'context_overflow', 'context_overflow', 'consult_limit'])
+  assert.equal(store.history('a').length, 3)
+  await post()
+  assert.equal((await consult(engine, 'a', 'tool')).outcome, 'context_overflow')
+  assert.equal(store.state('a').consecutiveToolFailures, 1)
+  assert.equal(calls.length, 0)
+})
+
+test('provider edits reset only affected failure streaks and preserve successful call counts', (t) => {
+  const { store } = setup(t)
+  const provider = config(store).providers[0]
+  const [model] = provider.models
+  const other = { ...model, id: 'second' }
+  saveProvider(store, { ...provider, models: [model, other] })
+  select(store, 'b', { model: other.id })
+  select(store, 'a', { model: model.id })
+  for (const id of ['a', 'b']) {
+    store.update(id, (state) => {
+      state.consecutiveToolFailures = 3
+      state.toolConsults = 1
+    })
+  }
+  saveProvider(store, { ...provider, models: [{ ...model, contextWindow: 128000 }, { ...other, name: 'Second' }] })
+  assert.equal(store.state('a').consecutiveToolFailures, 0)
+  assert.equal(store.state('a').toolConsults, 1)
+  assert.equal(store.state('b').consecutiveToolFailures, 3)
+})
