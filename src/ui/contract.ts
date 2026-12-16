@@ -21,6 +21,8 @@ export type View = {
   original?: string
   busy: boolean
   source?: string
+  finalNotice?: string
+  reviewCooldownUntil?: number
   steps: number
   message?: string
 }

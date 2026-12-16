@@ -1,7 +1,7 @@
 import { MAX_TIMEOUT_MS, type Effort, type Selection } from '../core/types.ts'
 import type { Action, Call, View } from './contract.ts'
 import { count, dom, source, text } from './dom.ts'
-import { ledger } from './ledger.ts'
+import { ledger, reviewWarning } from './ledger.ts'
 import { providerEditor } from './provider-editor.ts'
 import { selectionInfo } from './reasoning-ui.ts'
 import { css } from './styles.ts'
@@ -30,6 +30,9 @@ export function mount(
   status.setAttribute('role', 'status')
   const error = el('p', 'error')
   error.setAttribute('role', 'alert')
+  const reviewNotice = el('p', 'hint review-notice')
+  reviewNotice.setAttribute('aria-live', 'polite')
+  reviewNotice.hidden = true
   const header = box(
     'row split',
     box('row', el(compact ? 'h2' : 'h1', '', '顾问'), state),
@@ -37,7 +40,7 @@ export function mount(
   )
   const content = box('stack')
   content.hidden = true
-  app.append(header, error, content)
+  app.append(header, error, reviewNotice, content)
   root.replaceChildren(style, app)
 
   const modeGroup = el('fieldset', 'stack')
@@ -254,6 +257,10 @@ export function mount(
               : '已启用',
     )
     state.classList.toggle('busy', v.busy)
+    const notice = reviewWarning(v)
+    text(reviewNotice, notice)
+    reviewNotice.hidden = !notice
+    reviewNotice.classList.toggle('warning', !!notice)
     text(counters, `· 已执行 ${v.steps} 步`)
     sourceInfo.classList.toggle('warning', v.source === 'sidecar')
     text(

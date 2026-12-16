@@ -35,6 +35,7 @@ export const DEFAULT_ADVISOR_CONTEXT_WINDOW = 200_000
 export const MAX_TOOL_CONSULTS_PER_TURN = 4
 export const MAX_CONSECUTIVE_TOOL_CONSULTS = 2
 export const MAX_CONSECUTIVE_TOOL_FAILURES = 3
+const REVIEW_BACKOFF_MINUTES = [3, 10, 30]
 
 export type Event = 'consultation_started' | 'consultation_finished' | 'changed'
 export type Notify = (id: string, event: Event) => void
@@ -180,8 +181,17 @@ export async function consult(
     const c = config(store)
     const s = current(c, id)
     if (kind === 'tool' && !toolMode(s)) return { denied: { outcome: s.mode, text: formatFallback(s.mode) } }
-    if (state[slot]) return { denied: { outcome: 'busy', text: formatFallback('busy', 'busy') } }
+    if (state[slot]) {
+      const missedFinal = kind === 'final' && allowed(s, kind, state)
+      if (missedFinal) state.finalNotice = 'busy'
+      return { denied: { outcome: 'busy', text: formatFallback('busy', 'busy') }, missedFinal }
+    }
     if (!allowed(s, kind, state)) return { denied: unavailable(kind === 'tool') }
+    // Leave pending work intact. A skipped review is neither a paid call nor a pass.
+    if ((kind === 'proactive' || kind === 'final') && state.reviewCooldown && state.reviewCooldown.until > at) {
+      if (kind === 'final') state.finalNotice = 'review_cooldown'
+      return { denied: { outcome: 'review_cooldown', text: '' }, missedFinal: kind === 'final' }
+    }
     if (kind === 'tool') {
       if ((state.toolConsults ?? 0) >= MAX_TOOL_CONSULTS_PER_TURN)
         return { denied: { outcome: 'consult_limit', text: formatFallback('consult_limit', 'consult_limit') } }
@@ -214,7 +224,10 @@ export async function consult(
     }
     return { c, s, lease, rev, reserved, main: state.main, boundaries }
   })
-  if (admission.denied) return admission.denied
+  if (admission.denied) {
+    if (admission.missedFinal) notify?.(id, 'changed')
+    return admission.denied
+  }
   const { c, s, lease, rev, reserved, boundaries } = admission
   const audit: Audit = {
     at,
@@ -416,6 +429,7 @@ export async function consult(
           delete audit.original
           delete audit.verdict
         } else {
+          const settingsChanged = state.busy?.settingsChanged
           delete state[slot]
           if (kind !== 'test') {
             if (audit.outcome === 'cancelled') {
@@ -424,21 +438,29 @@ export async function consult(
             }
             if (audit.source) state.source = audit.source as State['source']
             state.main = main
+            // Only a current lease may change review status. Never count
+            // an interrupted or superseded request as a failed review.
+            const reviewed = ['advice', 'no_concerns', 'truncated'].includes(audit.outcome)
+            if (reviewed) delete state.reviewCooldown
+            if (!settingsChanged && (kind === 'proactive' || kind === 'final') && audit.outcome === 'timed_out') {
+              const streak = Math.min((state.reviewCooldown?.streak ?? 0) + 1, REVIEW_BACKOFF_MINUTES.length)
+              state.reviewCooldown = { streak, until: Date.now() + REVIEW_BACKOFF_MINUTES[streak - 1] * 60_000 }
+            }
+            if (kind === 'final') {
+              if (reviewed) delete state.finalNotice
+              else if (!['cancelled', 'steered', 'superseded'].includes(audit.outcome)) state.finalNotice = audit.outcome
+            }
             if (kind === 'tool' && state.turn === lease.turn) {
               if (['advice', 'truncated'].includes(audit.outcome)) {
                 state.toolConsults = (state.toolConsults ?? 0) + 1
                 state.consecutiveToolConsults = (state.consecutiveToolConsults ?? 0) + 1
                 state.consecutiveToolFailures = 0
-              } else if (!['cancelled', 'steered', 'superseded'].includes(audit.outcome)) {
+              } else if (!settingsChanged && !['cancelled', 'steered', 'superseded'].includes(audit.outcome)) {
                 // Repeating a failed preflight also repeats transcript preparation.
                 state.consecutiveToolFailures = (state.consecutiveToolFailures ?? 0) + 1
               }
             }
-            if (
-              boundary &&
-              ['advice', 'no_concerns', 'truncated'].includes(audit.outcome) &&
-              !state.boundaries.includes(boundary)
-            )
+            if (boundary && reviewed && !state.boundaries.includes(boundary))
               state.boundaries.push(boundary)
           }
         }

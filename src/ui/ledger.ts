@@ -9,6 +9,40 @@ export function tokens(usage?: { input: number; output: number; cached: number }
   return `输入 ${count(input)} · 输出 ${count(output)} · 缓存命中 ${count(cached)} tokens（命中率 ${rate}）`
 }
 
+const outcomes = new Map(
+  Object.entries({
+    advice: '有建议',
+    no_concerns: '未发现问题',
+    connected: '已连接',
+    truncated: '输出截断',
+    model_unavailable: '模型不可用',
+    busy: '当时已有评审在进行',
+    review_cooldown: '当时处于超时冷却期',
+    consult_limit: '已达咨询上限',
+    provider_error: '供应商错误',
+    timed_out: '超时',
+    cancelled: '已取消',
+    rate_limited: '限流',
+    context_overflow: '超出上下文',
+    steered: '已中断',
+    superseded: '已被新请求取代',
+    non_english: '非英文回复',
+    empty_response: '无可见正文',
+    withheld: '未返回内容',
+  }),
+)
+
+export function reviewWarning(view: View) {
+  const { finalNotice, reviewCooldownUntil } = view
+  const warnings: string[] = []
+  if (finalNotice) warnings.push(`上次终审未完成（${outcomes.get(finalNotice) ?? '请查看账本'}）。`)
+  if (reviewCooldownUntil && reviewCooldownUntil > Date.now()) {
+    const resume = new Date(reviewCooldownUntil).toLocaleTimeString('zh-CN')
+    warnings.push(`自动评审超时，${resume} 后可再次巡检或终审。`)
+  }
+  return warnings.join(' ')
+}
+
 export function ledger(ui: UI, compact: boolean, run: Run) {
   const { el, box, button, disclosure } = ui
   const section = disclosure(compact ? '打开完整账本与建议' : '本会话账本', !compact, 'section')
@@ -24,27 +58,6 @@ export function ledger(ui: UI, compact: boolean, run: Run) {
   if (!compact) section.append(summary)
   section.append(box('stack', list, more))
   const kinds = { tool: '按需咨询', proactive: '巡检', final: '终审', test: '连接测试' }
-  const outcomes = new Map(
-    Object.entries({
-      advice: '有建议',
-      no_concerns: '未发现问题',
-      connected: '已连接',
-      truncated: '输出截断',
-      model_unavailable: '模型不可用',
-      busy: '评审进行中',
-      consult_limit: '已达咨询上限',
-      provider_error: '供应商错误',
-      timed_out: '超时',
-      cancelled: '已取消',
-      rate_limited: '限流',
-      context_overflow: '超出上下文',
-      steered: '已中断',
-      superseded: '已被新请求取代',
-      non_english: '非英文回复',
-      empty_response: '无可见正文',
-      withheld: '未返回内容',
-    }),
-  )
   const verdictLabels: Record<keyof VerdictCounts, string> = {
     proceed: '可继续',
     proceed_with_changes: '修改后继续',

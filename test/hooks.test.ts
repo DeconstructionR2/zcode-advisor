@@ -2389,3 +2389,125 @@ test('a stale connection-test lease expires independently of an active review', 
   assert.equal(state.testing, undefined)
   assert.equal(state.busy?.owner, 'live')
 })
+
+test('a missed final review is visible to the panel and announced on just the next real turn', async (t) => {
+  const { engine, user, post, stop, store } = setup(t, 'hybrid')
+  const panel = () => act(engine, 'a', 'state', {}, new AbortController().signal)
+  await user()
+  await stop()
+  assert.equal(store.state('a').finalNotice, undefined)
+  await post()
+  engine.send = async () => { throw Error('rate_limited') }
+  assert.deepEqual(await stop(), {})
+  assert.equal((await panel()).finalNotice, 'rate_limited')
+  assert.equal(store.history('a').length, 1)
+  const control = await user('/advisor status')
+  assert.doesNotMatch(control.hookSpecificOutput.additionalContext, /previous final advisor review/)
+  assert.equal((await panel()).finalNotice, 'rate_limited')
+  assert.match((await user()).hookSpecificOutput.additionalContext, /^The previous final advisor review did not complete/)
+  assert.equal((await panel()).finalNotice, undefined)
+  assert.deepEqual(await user(), {})
+  assert.equal(store.history('a').length, 1)
+})
+
+test('busy final review preserves pending steps and a successful retry clears the notice', async (t) => {
+  const { user, post, stop, store, calls } = setup(t, 'hybrid')
+  await user()
+  await post()
+  store.update('a', (s) => {
+    s.busy = { owner: 'active', turn: s.turn, kind: 'proactive', until: Date.now() + 30_000 }
+  })
+  assert.deepEqual(await stop(), {})
+  assert.equal(store.state('a').steps, 1)
+  assert.equal(store.state('a').finalNotice, 'busy')
+  assert.equal(store.history('a').length, 0)
+  assert.equal(calls.length, 0)
+  store.update('a', (s) => { delete s.busy })
+  assert.deepEqual(await stop(), {})
+  assert.equal(store.state('a').finalNotice, undefined)
+  assert.equal(store.history('a')[0].outcome, 'no_concerns')
+  assert.deepEqual(await user(), {})
+})
+
+test('Stop reports a pending mid-turn review even while all steps are reserved', async (t) => {
+  const { engine, store, user, post, stop, run } = setup(t, 'proactive')
+  select(store, 'a', { reviewEverySteps: 1 })
+  const entered = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  engine.send = async () => {
+    entered.resolve()
+    await resume.promise
+    return { text: 'NO_CONCERNS', usage: { input: 3, output: 1, cached: 0 } }
+  }
+  await user()
+  const review = post()
+  await entered.promise
+  try {
+    assert.equal(store.state('a').steps, 0)
+    await run('Stop', { is_interrupt: true })
+    assert.equal(store.state('a').finalNotice, undefined)
+    assert.deepEqual(await stop(), {})
+    assert.equal(store.state('a').finalNotice, 'busy')
+  } finally {
+    resume.resolve()
+    await review
+  }
+  assert.deepEqual(store.history('a').map((e) => e.kind), ['proactive'])
+  t.mock.method(store, 'append', () => { throw Error('write failed') })
+  assert.match((await user()).hookSpecificOutput.additionalContext, /previous final advisor review/)
+  assert.equal(store.state('a').finalNotice, undefined)
+})
+
+test('late failures cannot restore a cooldown or failure counter after a settings repair', async (t) => {
+  const { engine, user, post, stop, store } = setup(t, 'hybrid')
+  await user()
+  for (const repair of ['timeout', 'provider', 'tool']) {
+    await post()
+    engine.send = async () => {
+      if (repair === 'timeout') select(store, 'a', { timeoutMs: 60_000 })
+      else saveProvider(store, config(store).providers[0], randomUUID())
+      throw Error('timeout')
+    }
+    if (repair === 'tool') await consult(engine, 'a', 'tool')
+    else await stop()
+    assert.equal(store.history('a')[0].outcome, 'timed_out')
+    assert.equal(store.state('a').reviewCooldown, undefined)
+    assert.equal(store.state('a').consecutiveToolFailures, 0)
+  }
+})
+
+test('automatic timeouts back off across turns, without charging skipped reviews or delaying tools', async (t) => {
+  const { engine, store, user, post, stop } = setup(t, 'hybrid')
+  const ok = engine.send!
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  let sends = 0
+  engine.send = async () => { sends++; throw Error('timeout') }
+  select(store, 'a', { midTurn: true, reviewEverySteps: 1 })
+  for (const minutes of [3, 10, 30, 30]) {
+    await user()
+    const count = sends
+    await post()
+    assert.equal(sends, count + 1)
+    const until = now + minutes * 60_000
+    assert.equal(store.state('a').reviewCooldown?.until, until)
+    assert.equal(store.state('a').finalNotice, undefined)
+    await user()
+    await post()
+    assert.deepEqual(await stop(), {})
+    assert.equal(store.state('a').steps, 1)
+    assert.equal(store.state('a').finalNotice, 'review_cooldown')
+    assert.equal(store.history('a').length, count + 1)
+    assert.equal(sends, count + 1)
+    now = until
+  }
+  // A final review may also enter cooldown. It must not suppress a manual consultation.
+  await stop()
+  assert.equal(store.state('a').finalNotice, 'timed_out')
+  assert.equal(store.state('a').reviewCooldown?.until, now + 30 * 60_000)
+  engine.send = ok
+  assert.equal((await consult(engine, 'a', 'tool')).outcome, 'advice')
+  assert.equal(store.state('a').reviewCooldown, undefined)
+  await post()
+  assert.equal(store.history('a')[0].outcome, 'no_concerns')
+})

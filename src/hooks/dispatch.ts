@@ -1,4 +1,5 @@
 import { config, current, freeze, redactor } from '../core/config.ts'
+import { debug } from '../core/debug.ts'
 import { digest, sessionId, type State, type Store } from '../core/state-ledger.ts'
 import { guidance, reviewContext } from '../core/prompts.ts'
 import { consult, toolMode, midTurn, reviewing, type Engine } from '../core/consultation.ts'
@@ -87,10 +88,15 @@ export async function dispatch(engine: Engine, h: Hook, signal?: AbortSignal) {
     case 'UserPromptSubmit': {
       const result = command(engine, id, h.prompt)
       let recorded = false
+      let notice: string | undefined
       const instruction = store.update(id, (state) => {
         if (result && !result.ask) state.controlTurn = true
         else {
           delete state.controlTurn
+          if (state.finalNotice) {
+            notice = 'The previous final advisor review did not complete. Do not report that it passed.'
+            delete state.finalNotice
+          }
           state.steps = 0
           state.turn++
           // New user turns (including /advisor ask) start with a fresh consult budget.
@@ -105,8 +111,17 @@ export async function dispatch(engine: Engine, h: Hook, signal?: AbortSignal) {
         return takeGuidance(store, h, state)
       })
       // The sidecar is a plain append. Keep it out of the write transaction.
-      if (recorded) record(store, h)
-      return context(h, [result?.feedback, instruction].filter(Boolean).join('\n'))
+      if (recorded) {
+        try {
+          record(store, h)
+        } catch (error) {
+          if (!notice) throw error
+          // The transaction already consumed this one-time notice.
+          debug('hooks', 'sidecar_write_failed', error)
+        }
+      }
+      if (notice) engine.notify?.(id, 'changed')
+      return context(h, [notice, result?.feedback, instruction].filter(Boolean).join('\n'))
     }
     case 'PostToolUse':
     case 'PostToolUseFailure':
@@ -125,7 +140,7 @@ export async function dispatch(engine: Engine, h: Hook, signal?: AbortSignal) {
   if (!stop && h.tool_name?.startsWith(`${toolName}_`)) return {}
   const s = current(config(store), id)
   const sample = !stop && midTurn(s) ? store.reader.sample(store.home, id) : undefined
-  const { shouldRecord, due } = store.update(id, (state) => {
+  const { shouldRecord, due, missedFinal } = store.update(id, (state) => {
     if (
       !stop &&
       h.tool_use_id &&
@@ -139,7 +154,18 @@ export async function dispatch(engine: Engine, h: Hook, signal?: AbortSignal) {
       state.consecutiveToolFailures = 0
     }
     if (!reviewing(s)) return { shouldRecord: true, due: false }
-    if (stop) return { shouldRecord: true, due: state.steps > 0 }
+    if (stop) {
+      // A running mid-turn review has reserved the steps but has not seen the final response.
+      const busy = state.busy
+      if (
+        !h.is_interrupt && !signal?.aborted && !state.steps &&
+        busy?.kind === 'proactive' && busy.turn === state.turn && busy.reserved
+      ) {
+        state.finalNotice = 'busy'
+        return { shouldRecord: true, due: false, missedFinal: true }
+      }
+      return { shouldRecord: true, due: state.steps > 0 }
+    }
     updateProbe(state, sample)
     state.steps++
     return { shouldRecord: true, due: midTurn(s) && (state.compacted || state.steps >= s.reviewEverySteps) }
@@ -147,6 +173,7 @@ export async function dispatch(engine: Engine, h: Hook, signal?: AbortSignal) {
   // The sidecar can be megabytes. Append it once the write lock is released and
   // before any consultation reads the transcript back.
   if (shouldRecord) record(store, h)
+  if (missedFinal) engine.notify?.(id, 'changed')
   if (!due || h.is_interrupt) return {}
   const kind = stop ? 'final' : 'proactive'
   const result = await consult(engine, id, kind, { live: h, signal })
