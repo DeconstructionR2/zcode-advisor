@@ -852,6 +852,15 @@ test('parseVerdict separates Markdown list and quote examples from review prose'
   assert.equal(parseVerdict('```md\n> ```\nVerdict: stop\n```\nVerdict: proceed'), 'proceed')
 })
 
+test('parseVerdict resumes at the end of a quote with an unclosed code fence', () => {
+  assert.equal(parseVerdict('> ```\n> quote\n\nVerdict: stop'), 'stop')
+  assert.equal(parseVerdict('> ```\n> quote\n\nVerdict: stop\n\n> ```\n> example\n> ```'), 'stop')
+  assert.equal(parseVerdict('> - ~~~text\n>   Verdict: stop\n## Verdict\nproceed'), 'proceed')
+  assert.equal(parseVerdict('Verdict: proceed\n> ```\n> quote\nVerdict: stop'), 'unknown')
+  assert.equal(parseVerdict('> ```\n> quote\n~~~\nVerdict: stop\n~~~\nVerdict: proceed'), 'proceed')
+  assert.equal(parseVerdict('```\nquote\n\nVerdict: stop'), 'unknown')
+})
+
 test('a verdict heading applies to at most the next three lines', () => {
   assert.equal(parseVerdict('## Verdict\n\n\nstop'), 'stop')
   assert.equal(parseVerdict('## Verdict\n\n\n\nstop'), 'unknown')

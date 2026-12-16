@@ -380,43 +380,48 @@ function extractVerdictValue(value: string): Exclude<Verdict, 'unknown'> | null 
   return matchVerdictToken(trimmed.slice(0, cut))
 }
 
+function readVerdictLine(line: string) {
+  // Keep the original line so quoted or indented prose never becomes a verdict.
+  const trimmed = line.trimStart()
+  const match = trimmed.match(/^((?:>[ \t]*|(?:[-+*]|\d{1,9}[.)])[ \t]+)*)(`{3,}|~{3,})?/u)!
+  const prefix = match[1]!
+  const depth = prefix.match(/>/gu)?.length ?? 0
+  const marker = match[2]
+  if (!marker) return { line, depth }
+  const rest = trimmed.slice(match[0].length)
+  // A backtick info string cannot contain backticks (excludes inline ```code```).
+  if (marker[0] === '`' && rest.includes('`')) return { line, depth }
+  const canClose = !/[^> \t]/u.test(prefix) && !rest.trim()
+  return { line, depth, fence: { marker, depth, canClose, hasCloser: false } }
+}
+
 function stripFencedLines(raw: string): string[] {
+  const source = raw.split(/\r?\n/u).map(readVerdictLine)
+  // Explicitly closed quote examples may omit '>' on body lines. Index the
+  // longest later closer at each depth so no opener needs to rescan the tail.
+  const longest = new Map<string, number>()
+  for (let i = source.length - 1; i >= 0; i--) {
+    const { line, fence } = source[i]!
+    // An unquoted blank line starts a new block. A separate example further
+    // down the page cannot close this quote's fence.
+    if (!line.trim()) longest.clear()
+    if (!fence?.depth) continue
+    const key = fence.marker[0]! + fence.depth
+    const length = longest.get(key) ?? 0
+    fence.hasCloser = length >= fence.marker.length
+    if (fence.canClose && !fence.hasCloser) longest.set(key, fence.marker.length)
+  }
+
   const lines: string[] = []
-  let fenceChar: string | null = null
-  let fenceLen = 0
-  let fenceDepth = 0
-  for (const line of raw.split(/\r?\n/u)) {
-    const trimmed = line.trimStart()
-    // Match container prefixes only for fence detection. Keep the original
-    // lines elsewhere so quoted or indented prose never becomes a verdict.
-    const match = trimmed.match(/^((?:>[ \t]*|(?:[-+*]|\d{1,9}[.)])[ \t]+)*)(`{3,}|~{3,})/u)
-    if (match) {
-      const prefix = match[1]!
-      const marker = match[2]!
-      const rest = trimmed.slice(match[0].length)
-      const depth = prefix.match(/>/gu)?.length ?? 0
-      if (!fenceChar) {
-        // CommonMark backtick fence info strings cannot contain backticks (excludes inline ```code```).
-        if (marker[0] === '`' && rest.includes('`')) {
-          lines.push(line)
-          continue
-        }
-        fenceChar = marker[0]!
-        fenceLen = marker.length
-        fenceDepth = depth
-      } else if (
-        marker[0] === fenceChar &&
-        marker.length >= fenceLen &&
-        depth === fenceDepth &&
-        !/[^> \t]/u.test(prefix) &&
-        !rest.trim()
-      ) {
-        fenceChar = null
-        fenceLen = 0
-      }
-      continue
+  let open: (typeof source)[number]['fence']
+  for (const { line, depth, fence } of source) {
+    if (open && !open.hasCloser && depth < open.depth) open = undefined
+    if (!open) {
+      if (fence) open = fence
+      else lines.push(line)
+    } else if (fence?.canClose && depth === open.depth && fence.marker.startsWith(open.marker)) {
+      open = undefined
     }
-    if (!fenceChar) lines.push(line)
   }
   return lines
 }
