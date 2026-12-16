@@ -745,6 +745,38 @@ test('short all-clear reviews stay silent while qualifications and cut-off answe
   assert.ok(reviewText('No concerns found.', true).includes(fallback('truncated')))
 })
 
+test('an explicit all-verified confirmation stays silent only as a complete review', () => {
+  for (const raw of [
+    'NO_CONCERNS. All verified.',
+    'NO_CONCERNS.\nAll verified.',
+    '**NO_CONCERNS**\r\n\r\nAll verified!',
+    '```text\nNO_CONCERNS\nAll verified.\n```',
+  ]) {
+    assert.equal(reviewText(raw), '', raw)
+    assert.equal(reviewContext(raw, 'final'), '', raw)
+    assert.equal(adviseText(raw), raw)
+    const partial = reviewText(raw, true)
+    assert.ok(partial.endsWith(fallback('truncated')))
+    assert.ok(reviewContext(partial, 'final').includes(partial))
+  }
+  for (const raw of [
+    'NO_CONCERNS. All verified except the migration.',
+    'NO_CONCERNS.\nAll verified.\nRecheck the release build.',
+    'NO_CONCERNS. Verify the migration.',
+  ]) assert.equal(reviewText(raw), raw)
+})
+
+test('a conversational dash may introduce a progress promise or substantive advice', () => {
+  assert.equal(isIntentStub("Alright — I'll dig into `src/core/consultation.ts` and report back."), true)
+  assert.equal(isIntentStub('Okay – I’ll review the diff and report back.'), true)
+  for (const raw of [
+    "Alright — I'll dig into `src/core/consultation.ts` and report back. Keep the early return.",
+    "Alright — I'll review the diff, but fix the build first.",
+    "Alright — I'll check the file and report back once you add tests.",
+    'Let me check the diff — the migration drops active user rows.',
+  ]) assert.equal(isIntentStub(raw), false, raw)
+})
+
 test('isIntentStub distinguishes progress updates from concrete advice about the user', () => {
   for (const line of [
     'Let me look at your file first.',
@@ -799,6 +831,25 @@ test('a stray closing fence cannot turn preceding advice into a silent review', 
 
 test('a shorter fence does not end a fenced verdict example', () => {
   assert.equal(parseVerdict('````text\n```\nVerdict: stop\n````\nVerdict: proceed'), 'proceed')
+})
+
+test('parseVerdict separates Markdown list and quote examples from review prose', () => {
+  for (const example of [
+    '- ```text\n  Verdict: stop\n  ```',
+    '  * ~~~\n    Verdict: stop\n    ~~~',
+    '1. ```\n   Verdict: stop\n   ```',
+    '> ```\n> Verdict: stop\n> ```',
+    '> - ~~~\n>   Verdict: stop\n>   ~~~',
+    '- ```\nVerdict: stop\n```',
+    '> ```\nVerdict: stop\n> ```',
+  ]) {
+    assert.equal(parseVerdict(example), 'unknown', example)
+    assert.equal(parseVerdict(example + '\nVerdict: proceed'), 'proceed', example)
+    assert.equal(parseVerdict('Verdict: proceed\n' + example + '\nVerdict: stop'), 'unknown', example)
+  }
+  assert.equal(parseVerdict('- ```inline```\nVerdict: proceed'), 'proceed')
+  assert.equal(parseVerdict('> ```inline```\nVerdict: proceed'), 'proceed')
+  assert.equal(parseVerdict('```md\n> ```\nVerdict: stop\n```\nVerdict: proceed'), 'proceed')
 })
 
 test('a verdict heading applies to at most the next three lines', () => {

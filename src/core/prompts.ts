@@ -284,6 +284,10 @@ const INTENT_STUB_RE =
 // statements about the consequences of an action out of this form.
 const PROGRESS_RE =
   /^(?:checking|reading|reviewing|inspecting|examining|going to (?:check|read|review|inspect|examine))\s+(?:(?:the|this|these|your)\s+)?(?:files?|code|logs?|results?|diff|tests?|patch|report|configuration)\s+(?:now|first)[.!]?$/iu
+// A dash after an acknowledgement can introduce a progress update. Require
+// one inspection target and a complete promise so actual advice stays visible.
+const REPORT_BACK_RE =
+  /^(?:okay|ok|sure|alright|right|well)[ \t]*[—–][ \t]*i(?:['’]ll| will) (?:dig into|inspect|check|review) (?:`[\w./-]+`|(?:the )?(?:files?|code|logs?|results?|diff|tests?|patch|report|configuration)) and report back[.!]?$/iu
 // These objects of inspection can mention the user. Match the entire phrase
 // after the opening verb so a second clause with advice remains visible.
 const INTENT_OBJECT_RE =
@@ -297,7 +301,7 @@ const SUBSTANTIVE_ADVICE_RE =
 export function isIntentStub(raw: string): boolean {
   const text = raw.trim()
   if (!text || text.length >= INTENT_STUB_MAX_CHARS) return false
-  if (/[:—–\r\n\u2028\u2029]/u.test(text)) return false
+  if (/[:—–\r\n\u2028\u2029]/u.test(text)) return REPORT_BACK_RE.test(text)
   if (/[.!?]\s+[A-Z0-9`"'(]/u.test(text.replace(/\.{2,}/g, ''))) return false
   if (PROGRESS_RE.test(text)) return true
   const intent = INTENT_STUB_RE.exec(text)
@@ -380,12 +384,17 @@ function stripFencedLines(raw: string): string[] {
   const lines: string[] = []
   let fenceChar: string | null = null
   let fenceLen = 0
+  let fenceDepth = 0
   for (const line of raw.split(/\r?\n/u)) {
     const trimmed = line.trimStart()
-    const match = trimmed.match(/^(`{3,}|~{3,})/u)
+    // Match container prefixes only for fence detection. Keep the original
+    // lines elsewhere so quoted or indented prose never becomes a verdict.
+    const match = trimmed.match(/^((?:>[ \t]*|(?:[-+*]|\d{1,9}[.)])[ \t]+)*)(`{3,}|~{3,})/u)
     if (match) {
-      const marker = match[1]!
-      const rest = trimmed.slice(marker.length)
+      const prefix = match[1]!
+      const marker = match[2]!
+      const rest = trimmed.slice(match[0].length)
+      const depth = prefix.match(/>/gu)?.length ?? 0
       if (!fenceChar) {
         // CommonMark backtick fence info strings cannot contain backticks (excludes inline ```code```).
         if (marker[0] === '`' && rest.includes('`')) {
@@ -394,7 +403,14 @@ function stripFencedLines(raw: string): string[] {
         }
         fenceChar = marker[0]!
         fenceLen = marker.length
-      } else if (marker[0] === fenceChar && marker.length >= fenceLen && !rest.trim()) {
+        fenceDepth = depth
+      } else if (
+        marker[0] === fenceChar &&
+        marker.length >= fenceLen &&
+        depth === fenceDepth &&
+        !/[^> \t]/u.test(prefix) &&
+        !rest.trim()
+      ) {
         fenceChar = null
         fenceLen = 0
       }
@@ -463,12 +479,13 @@ export function adviseText(raw: string, truncated = false): string {
 // Accept only complete standalone replies. A qualifying second sentence or
 // a truncation notice can change the meaning of an otherwise positive prefix.
 const CLEAR_REVIEW = /^(?:no (?:concerns|issues) found|none|nothing to flag|✅ no_concerns|no-concerns)[.!]?$/iu
+const VERIFIED_REVIEW = /^[*_`]*no[_ ]?concerns[*_`.!]*\s+all verified[.!]?$/iu
 
 export function reviewText(raw: string, truncated = false): string {
   const text = raw.trim()
   const unwrapped = stripSingleFence(text)
   if (!text || /^[*_`\s]*no[_ ]?concerns[*_`.!\s]*$/iu.test(unwrapped)) return ''
-  if (!truncated && CLEAR_REVIEW.test(unwrapped)) return ''
+  if (!truncated && (CLEAR_REVIEW.test(unwrapped) || VERIFIED_REVIEW.test(unwrapped))) return ''
   // Both notices count towards the same limits, so a second pass leaves them in place.
   const notice = truncated ? fallback('truncated') : ''
   const words = notice.match(/\S+/gu)?.length ?? 0

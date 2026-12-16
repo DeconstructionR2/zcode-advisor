@@ -2273,6 +2273,27 @@ test('final reviews ignore complete all-clear replies and retain any follow-up a
   }
 })
 
+test('Stop accepts complete confirmations and retries a progress-only promise without hiding advice', async (t) => {
+  const { engine, user, post, stop, store } = setup(t, 'hybrid')
+  await user()
+  for (const [text, outcome, attempts] of [
+    ['NO_CONCERNS. All verified.', 'no_concerns', 1],
+    ["Alright — I'll dig into `src/core/consultation.ts` and report back.", 'empty_response', 2],
+    ['NO_CONCERNS. All verified except the migration.', 'advice', 1],
+  ] as const) {
+    let calls = 0
+    engine.send = async () => {
+      calls++
+      return { text, usage: { input: 5, output: 3, cached: 0 } }
+    }
+    await post()
+    const result = await stop()
+    assert.equal(result.decision, outcome === 'advice' ? 'block' : undefined)
+    assert.equal(store.history('a')[0].outcome, outcome)
+    assert.equal(calls, attempts)
+  }
+})
+
 test('ledger session identifiers exclude inherited object names', (t) => {
   const { store } = setup(t)
   for (const id of ['toString', 'constructor']) {
