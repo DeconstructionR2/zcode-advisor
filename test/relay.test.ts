@@ -50,11 +50,11 @@ async function setup(t: TestContext, send?: Engine['send'], before?: (home: stri
   }
   before?.(home)
   await startRelay({ store, send }, shutdown.signal)
-  function post(event = 'PostToolUse', session = 'test') {
+  function post(event = 'PostToolUse', session = 'test', timeout = 5000) {
     const child = spawn(exe, [], {
       cwd: home,
       windowsHide: true,
-      timeout: 5000,
+      timeout,
       env: {
         SystemRoot: process.env.SystemRoot,
         PATH: dirname(process.execPath),
@@ -228,6 +228,20 @@ test('post-tool relay gives the review its full time budget', { skip, timeout: 1
   assert.match(result.text, /<advisor-review>/)
   assert.equal(store.history('test')[0].outcome, 'advice')
   assert.ok(timer.mock.calls.some(({ arguments: args }) => args[1] === MAX_RELAY_TIMEOUT_MS))
+})
+
+test('a local review that takes longer than five seconds is delivered exactly once', { skip, timeout: 20000 }, async (t) => {
+  let sends = 0
+  const { store, post } = await setup(t, async () => {
+    sends++
+    await delay(5500)
+    return { text: 'Check the report.', usage: { input: 1, output: 3, cached: 0 } }
+  })
+  const result = await post('PostToolUse', 'test', 14000).done
+  assert.equal(result.code, 0)
+  assert.match(JSON.parse(result.text).hookSpecificOutput.additionalContext, /Check the report\./)
+  assert.equal(sends, 1)
+  assert.deepEqual(store.history('test').map((row) => row.outcome), ['advice'])
 })
 
 test('relay assigns connection and initial wait limits before accepting work', { skip }, async (t) => {
