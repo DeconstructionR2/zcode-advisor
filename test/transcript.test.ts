@@ -802,3 +802,11 @@ test('a verdict heading applies to at most the next three lines', () => {
   assert.equal(parseVerdict('## Verdict\n\n\nstop'), 'stop')
   assert.equal(parseVerdict('## Verdict\n\n\n\nstop'), 'unknown')
 })
+
+test('parseVerdict reconciles a heading followed by a labeled verdict', () => {
+  for (const [heading, label] of [['proceed', 'stop'], ['stop', 'proceed']]) {
+    const prefix = '## Verdict\n' + heading + '\n\nReview notes.\nVerdict: '
+    assert.equal(parseVerdict(prefix + label), 'unknown')
+    assert.equal(parseVerdict(prefix + heading), heading)
+  }
+})
