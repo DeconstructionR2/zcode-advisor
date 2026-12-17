@@ -2,9 +2,9 @@ import { closeSync, fstatSync, openSync, readSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
-import { artifactLoader, MAX_ENCODED } from './artifact-loader.ts'
+import { artifactLoader, MAX_ENCODED, MAX_IMAGES } from './artifact-loader.ts'
 import { debug } from './debug.ts'
-import { redactCredentials, redactMediaDataUrls } from './redact.ts'
+import { redactCredentials, redactMedia, secretKey } from './redact.ts'
 import type { Hook, Message, Transcript } from './types.ts'
 
 type Main = { provider: string; model: string; effort?: string }
@@ -22,18 +22,16 @@ function object(value: unknown): ObjectData {
 function str(value: unknown): string {
   return typeof value === 'string' ? value : ''
 }
-const secretField = /^(?:api[_-]?key|authorization|proxy[_-]?authorization|access[_-]?token|password|image_ref|frame_id)$/i
 // A binary field is an encoded payload, not any value under a transport key:
 // a URL or a flag named dataUrl/base64/blob is ordinary tool data. Anything
 // this long under such a key is a payload whatever its characters.
 const MAX_OPAQUE = 4096
 const encoded = /^[\s]*[A-Za-z0-9+/]{64,}={0,2}[\s]*$/
-const jsonBinary = /("(?:base64|blob|dataUrl)"\s*:\s*")(?:[A-Za-z0-9+/]{64,}={0,2}|[^"]{4096,})"/gi
 function binaryValue(value: string): boolean {
   return /^data:/i.test(value) || value.length >= MAX_OPAQUE || encoded.test(value)
 }
 function cleanText(text: string): string {
-  return redactCredentials(redactMediaDataUrls(text).replace(jsonBinary, '$1[media omitted]"'))
+  return redactCredentials(redactMedia(text))
 }
 
 // Preserve arbitrary JSON tool results, but not private transport metadata,
@@ -42,7 +40,7 @@ function serialized(value: unknown): string {
   if (typeof value === 'string') return cleanText(value)
   try {
     return JSON.stringify(value ?? '', function (key, v) {
-      if (secretField.test(key)) return '[REDACTED]'
+      if (secretKey.test(key)) return '[REDACTED]'
       if (key === '_meta') return undefined
       if (
         (key === 'base64' || key === 'blob' || key === 'dataUrl' ||
@@ -211,12 +209,35 @@ function imageQueue() {
   }
   function resolve(home: string, id: string, messages: Message[]) {
     const load = artifactLoader(home, id)
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const { blocks } = messages[i]!
-      for (let j = blocks.length - 1; j >= 0; j--) {
+    const refs: { blocks: Blocks; index: number; ref: { mime: string; url: string } }[] = []
+    for (const { blocks } of messages) {
+      for (let j = 0; j < blocks.length; j++) {
         const ref = pending.get(blocks[j]!)
-        if (ref) blocks[j] = load(ref.mime, ref.url) ?? blocks[j]!
+        if (ref) refs.push({ blocks, index: j, ref })
       }
+    }
+    if (!refs.length) return
+    // Keep the newest screenshot (including the live hook) visible and preserve
+    // the oldest stable prefix up to the remaining budget slots.
+    const order: number[] = [refs.length - 1]
+    const prefix = refs.length <= MAX_IMAGES ? refs.length - 1 : MAX_IMAGES - 1
+    for (let i = 0; i < prefix; i++) order.push(i)
+    let loaded = 0
+    for (const i of order) {
+      const { blocks, index, ref } = refs[i]!
+      const image = load(ref.mime, ref.url)
+      if (!image) continue
+      blocks[index] = image
+      loaded++
+    }
+    // A failed slot must not stay wasted in an overflow window; fill it from
+    // the newest omitted screenshot while leaving the stable prefix untouched.
+    for (let i = refs.length - 2; i >= prefix && loaded < MAX_IMAGES; i--) {
+      const { blocks, index, ref } = refs[i]!
+      const image = load(ref.mime, ref.url)
+      if (!image) continue
+      blocks[index] = image
+      loaded++
     }
   }
   return { file, resolve }
@@ -244,7 +265,7 @@ function imageStdout(part: ObjectData): string {
 
 // Only a recognizable media payload turns tool JSON into an attachment. A field
 // name such as `base64` or `dataUrl`, or `type: "file"`, is ordinary tool data.
-function isMedia(part: ObjectData): boolean {
+export function isMedia(part: ObjectData): boolean {
   if (part.type === 'mcp-image-artifact') return typeof part.dataUrl === 'string'
   const source = object(part.source)
   const metadata = object(part.metadata)
@@ -277,7 +298,7 @@ function isMedia(part: ObjectData): boolean {
 // Tool output arrives as text that may embed media blocks as JSON. It is only
 // parsed when a payload is really inside, mirroring the walk below; otherwise
 // the original text is kept instead of being projected or omitted.
-function hasMedia(value: unknown): boolean {
+export function hasMedia(value: unknown): boolean {
   let remaining = 4096
   function walk(node: unknown, depth: number): boolean {
     if (--remaining < 0 || depth > 16 || node == null) return false
@@ -303,6 +324,181 @@ function hasMedia(value: unknown): boolean {
   return walk(value, 0)
 }
 
+const mediaJsonHint =
+  /"(?:base64|dataUrl|image|artifactUri)"|"(?:mimeType|mediaType)"\s*:\s*"image\/|data:image\/|MCP image content saved/i
+const hiddenImageObject = /"type"\s*:\s*"image"|"(?:mimeType|mediaType)"\s*:\s*"image\//i
+const hiddenBinaryField =
+  /"(?:base64|blob|dataUrl|data)"\s*:\s*"(?:[A-Za-z0-9+/]{64,}={0,2}|data:[\w.+-]+;base64,[^"]+|[^"]{4096,})"/i
+// Redact image binary payloads in place while preserving the raw JSON text
+// (large integers, escapes, whitespace and sibling keys). Like serialized(),
+// a `data` field is only omitted when its enclosing object is image-like.
+function redactHiddenImageJson(text: string): string {
+  type Frame = { kind: 'object' | 'array'; id: number; state: number; key?: string; imageLike?: boolean }
+  const replacements: { start: number; end: number; holder: number; isData: boolean }[] = []
+  const imageHolders = new Set<number>()
+  const stack: Frame[] = []
+  let nextId = 0
+  let i = 0
+  const n = text.length
+  const skipWs = () => {
+    while (i < n) {
+      const c = text.charCodeAt(i)
+      if (c === 32 || c === 9 || c === 10 || c === 13) i++
+      else break
+    }
+  }
+  const scanString = () => {
+    i++
+    while (i < n) {
+      const c = text.charCodeAt(i)
+      if (c === 92) i += 2
+      else if (c === 34) {
+        i++
+        return
+      } else i++
+    }
+  }
+  const stringAt = (start: number, end: number) => {
+    const raw = text.slice(start, end)
+    if (!raw.includes('\\')) return raw.slice(1, -1)
+    try {
+      return JSON.parse(raw) as string
+    } catch {
+      return raw.slice(1, -1)
+    }
+  }
+  const setProperty = (frame: Frame, key: string, start: number, end: number) => {
+    const value = stringAt(start, end)
+    if (key === 'type' && value === 'image') frame.imageLike = true
+    else if ((key === 'mimeType' || key === 'mediaType') && value) frame.imageLike = true
+    else if (key === 'base64' || key === 'blob' || key === 'dataUrl') {
+      if (binaryValue(value)) replacements.push({ start, end, holder: frame.id, isData: false })
+    } else if (key === 'data' && binaryValue(value)) {
+      replacements.push({ start, end, holder: frame.id, isData: true })
+    }
+  }
+  const skipScalar = () => {
+    while (i < n) {
+      const c = text[i]!
+      if (c === ',' || c === '}' || c === ']' || c === ' ' || c === '\t' || c === '\r' || c === '\n')
+        break
+      i++
+    }
+  }
+  skipWs()
+  if (i >= n) return text
+  const root = text[i]
+  if (root !== '{' && root !== '[') return text
+  stack.push(
+    root === '{'
+      ? { kind: 'object', id: nextId++, state: 0, imageLike: false }
+      : { kind: 'array', id: nextId++, state: 0 },
+  )
+  i++
+  while (stack.length) {
+    const frame = stack[stack.length - 1]!
+    skipWs()
+    if (frame.kind === 'object') {
+      if (frame.state === 0) {
+        if (text[i] === '}') {
+          i++
+          if (frame.imageLike) imageHolders.add(frame.id)
+          stack.pop()
+          continue
+        }
+        if (text[i] !== '"') break
+        const start = i
+        scanString()
+        frame.key = stringAt(start, i)
+        frame.state = 1
+        continue
+      }
+      if (frame.state === 1) {
+        if (text[i] !== ':') break
+        i++
+        frame.state = 2
+        continue
+      }
+      if (frame.state === 2) {
+        const ch = text[i]
+        frame.state = 3
+        if (ch === '{' || ch === '[') {
+          stack.push(
+            ch === '{'
+              ? { kind: 'object', id: nextId++, state: 0, imageLike: false }
+              : { kind: 'array', id: nextId++, state: 0 },
+          )
+          i++
+        } else if (ch === '"') {
+          const start = i
+          scanString()
+          setProperty(frame, frame.key ?? '', start, i)
+        } else {
+          skipScalar()
+        }
+        continue
+      }
+      if (text[i] === ',') {
+        i++
+        frame.state = 0
+        continue
+      }
+      if (text[i] === '}') {
+        i++
+        if (frame.imageLike) imageHolders.add(frame.id)
+        stack.pop()
+        continue
+      }
+      break
+    }
+    if (frame.state === 0) {
+      if (text[i] === ']') {
+        i++
+        stack.pop()
+        continue
+      }
+      const ch = text[i]
+      frame.state = 1
+      if (ch === '{' || ch === '[') {
+        stack.push(
+          ch === '{'
+            ? { kind: 'object', id: nextId++, state: 0, imageLike: false }
+            : { kind: 'array', id: nextId++, state: 0 },
+        )
+        i++
+      } else if (ch === '"') {
+        scanString()
+      } else {
+        skipScalar()
+      }
+      continue
+    }
+    if (text[i] === ',') {
+      i++
+      frame.state = 0
+      continue
+    }
+    if (text[i] === ']') {
+      i++
+      stack.pop()
+      continue
+    }
+    break
+  }
+  const selected = replacements
+    .filter((item) => !item.isData || imageHolders.has(item.holder))
+    .sort((a, b) => a.start - b.start)
+  if (!selected.length) return text
+  let out = ''
+  let pos = 0
+  for (const item of selected) {
+    if (item.start < pos) continue
+    out += text.slice(pos, item.start) + '"[media omitted]"'
+    pos = item.end
+  }
+  return out + text.slice(pos)
+}
+
 // Hook stdin contains raw handler output, not the formatted model content.
 // Reconstruct the same text/media order as state.metadata.modelContentLayout.
 function toolResult(name: string, callID: string, output: unknown, error: boolean, images: Images): Blocks {
@@ -325,11 +521,20 @@ function toolResult(name: string, callID: string, output: unknown, error: boolea
         images.file(blocks, { url: trimmed })
         return
       }
-      if (/^[\[{]/.test(trimmed) && /"(?:base64|dataUrl|image|artifactUri)"|data:image\//i.test(trimmed)) {
+      if (/^[\[{]/.test(trimmed) && mediaJsonHint.test(trimmed)) {
         try {
           const parsed = JSON.parse(trimmed)
           if (hasMedia(parsed)) {
             visit(parsed, depth + 1)
+            return
+          }
+          // Image-like payloads under keys the layout walk does not consume (or
+          // beyond its node budget) must still be redacted from text output.
+          if (
+            hiddenImageObject.test(trimmed) &&
+            (hiddenBinaryField.test(trimmed) || /"[A-Za-z0-9+/]{64,}={0,2}"/.test(trimmed))
+          ) {
+            text(cleanText(redactHiddenImageJson(value)))
             return
           }
         } catch { /* Not structured media. */ }

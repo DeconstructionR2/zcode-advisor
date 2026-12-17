@@ -1,6 +1,17 @@
 import { DatabaseSync } from 'node:sqlite'
 import { spawnSync } from 'node:child_process'
-import { closeSync, openSync, statSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  closeSync,
+  lstatSync,
+  openSync,
+  statSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { randomUUID, createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
@@ -34,6 +45,16 @@ function ownerSid(): string {
   owner = sid
   return sid
 }
+function tightenFile(path: string) {
+  try {
+    const stat = lstatSync(path)
+    if (!stat.isFile() || stat.uid !== process.getuid?.()) return
+    if ((stat.mode & 0o077) !== 0) chmodSync(path, 0o600)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+}
+
 export type State = {
   turn: number
   rev?: number
@@ -108,7 +129,21 @@ export class Store {
     this.dir = dir
     this.home = home
     mkdirSync(dir, { recursive: true, mode: 0o700 })
-    this.db = new DatabaseSync(join(dir, 'state.sqlite'), { timeout: 1200 })
+    const posix = process.platform !== 'win32'
+    const sqlite = join(dir, 'state.sqlite')
+    if (posix) {
+      // Tighten an existing migrated or host-created directory, but never follow a symlink.
+      const stat = lstatSync(dir)
+      if (stat.isDirectory() && stat.uid === process.getuid?.()) chmodSync(dir, 0o700)
+      try {
+        writeFileSync(sqlite, '', { mode: 0o600, flag: 'wx' })
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+      }
+      for (const name of ['state.sqlite', 'state.sqlite-wal', 'state.sqlite-shm'])
+        tightenFile(join(dir, name))
+    }
+    this.db = new DatabaseSync(sqlite, { timeout: 1200 })
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
       CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, state TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS pending(call TEXT PRIMARY KEY, id TEXT, cwd TEXT, question TEXT, ts INTEGER);
@@ -118,6 +153,17 @@ export class Store {
       CREATE TABLE IF NOT EXISTS seen(id TEXT, call TEXT, PRIMARY KEY(id,call));`)
     // Enforce audit_original -> audit on every connection; a pragma is per connection.
     this.db.exec('PRAGMA foreign_keys=ON')
+    if (posix) {
+      for (const name of [
+        'state.sqlite',
+        'state.sqlite-wal',
+        'state.sqlite-shm',
+        'secrets.json',
+        'config.json',
+        'bridge.json',
+      ])
+        tightenFile(join(dir, name))
+    }
   }
   file(name: string) {
     return join(this.dir, name)

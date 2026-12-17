@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { supportsEffort } from './reasoning.ts'
-import { redactCredentials } from './redact.ts'
+import { redactCredentials, redactMedia } from './redact.ts'
 import { releaseReview, sessionId, type State, type Store } from './state-ledger.ts'
 import { MAX_TIMEOUT_MS, type Provider, type Selection } from './types.ts'
 
@@ -268,8 +268,9 @@ export function redactor(store: Store) {
     // Longest first: a key extending another must not leave its suffix behind.
     .sort((a, b) => b.length - a.length)
   return (text: string) => {
-    for (const key of keys) text = text.replaceAll(key, '[REDACTED]')
-    return redactCredentials(text)
+    let output = redactMedia(text)
+    for (const key of keys) output = output.replaceAll(key, '[REDACTED]')
+    return redactCredentials(output)
   }
 }
 export function redact(store: Store, text: string) {

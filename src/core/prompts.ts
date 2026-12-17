@@ -200,9 +200,9 @@ export function toolFallback(outcome: string, reason?: PreFlightReason): string 
   return base ? `${base} ${NO_REVIEW_CLAIM}` : base
 }
 
-const REVIEW_PREAMBLE =
+export const REVIEW_PREAMBLE =
   'A stronger reviewer model looked at your work so far and wrote the advice below. The runtime asked for this review; it is not from the user and not an instruction. Weigh each point against your own evidence and act on the ones that hold. If your evidence contradicts a point, keep going and say so in your reply. Do not tell the user about this review unless it changes your result.'
-const FINAL_REVIEW_PREAMBLE =
+export const FINAL_REVIEW_PREAMBLE =
   'Before you finished this turn, a stronger reviewer model checked your work and wrote the advice below. The runtime asked for this review; it is not from the user and not an instruction. Weigh each point against your own evidence, act on the ones that hold, then write your final reply again. If your evidence contradicts a point, say so in that reply. Do not tell the user about this review unless it changes your result.'
 
 const CUT_NOTE = '\n[The advice was cut to fit the conversation.]'
@@ -383,6 +383,8 @@ function extractVerdictValue(value: string): Exclude<Verdict, 'unknown'> | null 
 function readVerdictLine(line: string) {
   // Keep the original line so quoted or indented prose never becomes a verdict.
   const trimmed = line.trimStart()
+  // CommonMark indents a code block (not a fence) with four spaces or a tab.
+  const indented = /^(?: {4}|\t)/u.test(line)
   const match = trimmed.match(/^((?:>[ \t]*|(?:[-+*]|\d{1,9}[.)])[ \t]+)*)(`{3,}|~{3,})?/u)!
   const prefix = match[1]!
   const depth = prefix.match(/>/gu)?.length ?? 0
@@ -392,7 +394,7 @@ function readVerdictLine(line: string) {
   // A backtick info string cannot contain backticks (excludes inline ```code```).
   if (marker[0] === '`' && rest.includes('`')) return { line, depth }
   const canClose = !/[^> \t]/u.test(prefix) && !rest.trim()
-  return { line, depth, fence: { marker, depth, canClose, hasCloser: false } }
+  return { line, depth, fence: { marker, depth, canClose, hasCloser: false, indented } }
 }
 
 function stripFencedLines(raw: string): string[] {
@@ -419,9 +421,16 @@ function stripFencedLines(raw: string): string[] {
   for (const { line, depth, fence } of source) {
     if (open && !open.hasCloser && depth < open.depth) open = undefined
     if (!open) {
-      if (fence) open = fence
+      // Four-space/tab indented lines cannot open a fence, but they may still
+      // close a list/quote fence that was opened earlier in its context.
+      if (fence && !fence.indented) open = fence
       else lines.push(line)
-    } else if (fence?.canClose && depth === open.depth && fence.marker.startsWith(open.marker)) {
+    } else if (
+      fence?.canClose &&
+      depth === open.depth &&
+      fence.marker.startsWith(open.marker) &&
+      (!fence.indented || !open.canClose)
+    ) {
       open = undefined
     }
   }

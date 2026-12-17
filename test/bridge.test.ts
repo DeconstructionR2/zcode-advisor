@@ -5,6 +5,7 @@ import { once } from 'node:events'
 import { createServer, Server } from 'node:http'
 import type { Duplex } from 'node:stream'
 import {
+  chmodSync,
   existsSync,
   linkSync,
   mkdirSync,
@@ -86,6 +87,42 @@ test('actual loopback: bearer required for SSE and API, encrypted app credential
   assert.equal(existsSync(store.file('bridge.json')), false)
 })
 
+test('Store tightens an existing 0777 data directory and overly permissive files on POSIX', {
+  skip: process.platform === 'win32',
+}, (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'store-perms-'))
+  const stores: Store[] = []
+  t.after(() => {
+    for (const store of stores) store.close()
+    rmSync(root, { recursive: true, force: true })
+  })
+  const mode = (path: string) => statSync(path).mode & 0o777
+  const dir = join(root, 'data')
+  mkdirSync(dir, { recursive: true })
+  chmodSync(dir, 0o777)
+  const files = ['secrets.json', 'config.json', 'bridge.json', 'state.sqlite']
+  for (const name of files) writeFileSync(join(dir, name), name === 'state.sqlite' ? '' : '{}')
+  for (const name of files) chmodSync(join(dir, name), 0o777)
+  const nested = join(dir, 'nested')
+  mkdirSync(nested)
+  chmodSync(nested, 0o777)
+  stores.push(new Store(dir, join(root, 'home')))
+  assert.equal(mode(dir), 0o700)
+  for (const name of files) assert.equal(mode(join(dir, name)), 0o600, name)
+  for (const name of ['state.sqlite-wal', 'state.sqlite-shm']) {
+    if (existsSync(join(dir, name))) assert.equal(mode(join(dir, name)), 0o600, name)
+  }
+  assert.equal(mode(nested), 0o777, 'nested directories are not recursively changed')
+  // A fresh Store pre-creates the database 0600 instead of relying on SQLite's defaults.
+  const fresh = join(root, 'fresh')
+  stores.push(new Store(fresh, join(root, 'home')))
+  assert.equal(mode(fresh), 0o700)
+  assert.equal(mode(join(fresh, 'state.sqlite')), 0o600)
+  for (const name of ['state.sqlite-wal', 'state.sqlite-shm']) {
+    if (existsSync(join(fresh, name))) assert.equal(mode(join(fresh, name)), 0o600, name)
+  }
+})
+
 test('MutationObserver anchors immediately left, preserves split IDs, rebinds draft and removes stale mounts', async () => {
   const dom = new JSDOM('<main></main>')
   const d = dom.window.document
@@ -136,11 +173,13 @@ test('loaders refuse unrelated tabs, update windows, non-loopback or wrong debug
 
 const custom = 'file:///D:/Tools/My%20Editor/resources/app.asar/out/renderer/index.html'
 const mac = 'file:///Applications/ZCode.app/Contents/Resources/app.asar/out/renderer/index.html'
+const linux = 'file:///opt/ZCode/resources/app.asar/out/renderer/index.html'
 
-test('production renderer candidates allow macOS bundles and arbitrary Windows installs, only main windows', () => {
+test('production renderer candidates allow macOS bundles, Linux packages and arbitrary Windows installs, only main windows', () => {
   for (const url of [
     mac,
     mac.replace('/Applications/', '/Users/test/My%20Apps/') + '?locale=zh&windowKind=main',
+    linux + '?restoreSession=true&supportsSettings=true&zcodeLaunchMarks=%7B%7D',
     custom,
     custom.replace('Tools/My%20Editor', 'ZCode%20Insiders') + '?initialWorkspacePath=D%3A%5Ctest',
     custom.replace('Tools/My%20Editor', '%E7%BC%96%E8%BE%91%E5%99%A8') + '?windowKind=main',
@@ -149,6 +188,7 @@ test('production renderer candidates allow macOS bundles and arbitrary Windows i
   for (const url of [
     'not a URL',
     mac.replace('ZCode.app', 'Other.app'),
+    linux.replace('/opt/ZCode', '/opt/Other'),
     mac.replace('/Contents', ''),
     custom.replace('file:///', 'file://server/'),
     custom.replace('file:///', 'https://example.org/'),

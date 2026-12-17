@@ -5,6 +5,7 @@ import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, sep, win32 } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
+import { snapshot, validInstall, type Snapshot } from './procfs.ts'
 
 // A Windows install folder can have any name. This selects candidates, not trusted hosts.
 export function renderer(value: string) {
@@ -57,18 +58,6 @@ function program(root: string | undefined, ...parts: string[]) {
 function trustedFile(path: string) {
   try {
     return lstatSync(path).isFile() && realpathSync.native(path).toLowerCase() === path.toLowerCase()
-  } catch {
-    return false
-  }
-}
-
-function validInstall(executable: string) {
-  try {
-    if (!lstatSync(executable).isFile()) return false
-    const resolved = realpathSync.native(executable)
-    const asar = join(dirname(resolved), 'resources', 'app.asar')
-    const stat = lstatSync(asar)
-    return stat.isFile() || stat.isDirectory()
   } catch {
     return false
   }
@@ -144,6 +133,30 @@ async function inspectWindowsPort(
   }
 }
 
+// The same contract as on Windows: the port's only listener is the IPv4 loopback
+// and belongs to a process that runs a real Desktop install.
+export function trustedListener(state: Snapshot, port: number) {
+  const bound = state.listeners.filter((entry) => entry.port === port)
+  if (bound.length !== 1 || bound[0]!.address !== '127.0.0.1') return
+  const owner = state.desktop.find(({ pid }) => pid === bound[0]!.pid)
+  if (owner?.path && validInstall(owner.path)) return { pid: owner.pid }
+}
+
+async function inspectLinuxPort(
+  port: number,
+  signal?: AbortSignal,
+): Promise<{ pid: number } | undefined> {
+  try {
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) return
+    signal?.throwIfAborted()
+    const state = await snapshot([port])
+    signal?.throwIfAborted()
+    return trustedListener(state, port)
+  } catch {
+    return
+  }
+}
+
 function cachedPortVerifier(port: number, verifyPort?: VerifyPort) {
   const cache = new Map<number, { pid: number; verifiedAt: number }>()
   const refused = new Map<number, number>()
@@ -174,7 +187,12 @@ function cachedPortVerifier(port: number, verifyPort?: VerifyPort) {
         cache.set(port, { pid: process.pid, verifiedAt: Date.now() })
         return true
       }
-      const inspected = await inspectWindowsPort(port, signal)
+      const inspected =
+        process.platform === 'win32'
+          ? await inspectWindowsPort(port, signal)
+          : process.platform === 'linux'
+            ? await inspectLinuxPort(port, signal)
+            : undefined
       if (!inspected) return refuse()
       cache.set(port, { pid: inspected.pid, verifiedAt: Date.now() })
       return true

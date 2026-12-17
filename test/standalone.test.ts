@@ -1,12 +1,13 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
-import { connectWorkspace, launch, type Snapshot } from '../widget/launch.ts'
+import { delimiter, dirname, join, resolve } from 'node:path'
+import { connectWorkspace, launch, platformGate, programs, type Snapshot } from '../widget/launch.ts'
 
 type Runtime = Parameters<typeof launch>[0]
+const linux = process.platform === 'linux'
 const local = 'C:\\Users\\A & B!\\AppData\\Local'
 const exe = local + '\\Programs\\ZCode\\ZCode.exe'
 const bridge = { port: 43210, token: 'a'.repeat(64) }
@@ -25,6 +26,8 @@ function fixture(...states: Snapshot[]) {
   const attempts: number[] = []
   const io: Runtime = {
     env: { LOCALAPPDATA: local, ProgramFiles: 'C:\\Program Files', Path: 'should not search here' },
+    // The candidates follow a reassigned env, as the production launcher follows process.env.
+    programs: () => programs('win32', io.env),
     trustedFile: (file) => file === exe,
     inspect: async () => states.length > 1 ? states.shift()! : states[0],
     async start(...args) { calls.push(args) },
@@ -54,8 +57,9 @@ test('cold start uses an absolute executable, a child-only port and no shell; wa
   }
   assert.equal(await launch(io), undefined)
   assert.deepEqual(io.env, before)
+  // The Windows scenario has a directory only on Windows.
   assert.deepEqual(calls, [[exe, ['--remote-debugging-address=127.0.0.1', '--remote-debugging-port=9335'], {
-    cwd: local + '\\Programs\\ZCode',
+    cwd: linux ? '.' : local + '\\Programs\\ZCode',
     env: { LOCALAPPDATA: local, ProgramFiles: 'C:\\Program Files', Path: before.Path, ZCODEPRO_CDP_PORT: '9335' },
     shell: false, detached: true, stdio: 'ignore',
   }]])
@@ -65,7 +69,8 @@ test('cold start uses an absolute executable, a child-only port and no shell; wa
 
 test('reuse only a verified loopback owner, including Pro or an explicit port; never spawn a watcher', async () => {
   for (const port of [9333, 9335, 9511]) {
-    const { io, calls, attempts } = fixture(running(port, exe.toUpperCase()))
+    // Only Windows paths are compared without regard to case.
+    const { io, calls, attempts } = fixture(running(port, linux ? exe : exe.toUpperCase()))
     if (port === 9511) io.env.ZCODEPRO_CDP_PORT = String(port)
     assert.equal(await launch(io), undefined)
     assert.deepEqual(attempts, [port])
@@ -112,7 +117,13 @@ test('invalid paths and ports, opt-out, inspection errors and spawn errors fail 
   assert.match((await launch(io))!, /disabled/)
   delete io.env.ZCODE_ADVISOR_COMPOSER
   io.inspect = async () => { throw Error(bridge.token) }
-  assert.match((await launch(io))!, /PowerShell/)
+  const failure = (await launch(io))!
+  assert.equal(
+    failure,
+    linux
+      ? 'Cannot verify ZCode processes and local TCP listeners. Check /proc access or use the Advisor sidebar.'
+      : 'Cannot verify ZCode processes and local TCP listeners. Check PowerShell and Windows CIM access or use the Advisor sidebar.',
+  )
   assert.deepEqual(calls, [])
   io.inspect = async () => empty
   io.start = async () => { throw Error(bridge.token) }
@@ -185,4 +196,123 @@ test('Windows double click handles spaces and metacharacters, missing Node and i
   const success = run()
   assert.equal(success.status, 0, success.stderr + success.stdout)
   assert.match(success.stdout, /isolated 2/)
+})
+
+test('platform gate accepts x64 Windows and Linux and rejects other targets', () => {
+  assert.equal(platformGate('win32', 'x64'), undefined)
+  assert.equal(platformGate('win32', 'arm64'), 'Use Windows x64 with x64 Node.js, or use the Advisor sidebar.')
+  assert.equal(platformGate('linux', 'x64'), undefined)
+  assert.equal(platformGate('linux', 'arm64'), 'Use Linux x64 with x64 Node.js, or use the Advisor sidebar.')
+  assert.equal(platformGate('darwin', 'x64'), 'Use Windows x64 or Linux x64 with x64 Node.js, or use the Advisor sidebar.')
+})
+
+test('Linux candidates follow a package link, drop duplicates and ignore anything missing', { skip: !linux }, (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'advisor-link-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const real = join(root, 'opt', 'ZCode', 'zcode')
+  mkdirSync(join(root, 'opt', 'ZCode'), { recursive: true })
+  mkdirSync(join(root, 'bin'), { recursive: true })
+  writeFileSync(real, '')
+  symlinkSync(real, join(root, 'bin', 'zcode'))
+  symlinkSync(join(root, 'absent'), join(root, 'broken'))
+  const fixed = [join(root, 'bin', 'zcode'), real, join(root, 'broken'), join(root, 'bin', 'absent')]
+  assert.deepEqual(programs('linux', { PATH: root }, fixed), [real])
+  assert.deepEqual(programs('linux', {}, []), [])
+  assert.deepEqual(programs('darwin', {}, fixed), [])
+})
+
+test('Linux launch reuses a verified debugger or starts the packaged Desktop; install paths are case-sensitive', {
+  skip: !linux,
+}, async () => {
+  const exe = '/opt/ZCode/zcode'
+  const trusted = (file: string) => file === exe
+  const packaged = (port = 9335): Snapshot => ({
+    desktop: [{ pid: 42, path: exe }],
+    listeners: [{ pid: 42, address: '127.0.0.1', port }],
+  })
+  const pro = fixture(packaged(9333))
+  pro.io.programs = () => [exe]
+  pro.io.trustedFile = trusted
+  assert.equal(await launch(pro.io), undefined)
+  assert.deepEqual([pro.calls, pro.attempts], [[], [9333]])
+  const cold = fixture(empty, empty, packaged())
+  cold.io.programs = () => [exe]
+  cold.io.trustedFile = trusted
+  assert.equal(await launch(cold.io), undefined)
+  assert.deepEqual(cold.calls, [[exe, ['--remote-debugging-address=127.0.0.1', '--remote-debugging-port=9335'], {
+    cwd: '/opt/ZCode', env: { ...cold.io.env, ZCODEPRO_CDP_PORT: '9335' }, shell: false, detached: true, stdio: 'ignore',
+  }]])
+  // A differently cased path is another file: the running Desktop is left alone and named.
+  const cased = fixture(packaged(9333))
+  cased.io.programs = () => ['/opt/zcode/zcode']
+  cased.io.trustedFile = () => true
+  assert.match((await launch(cased.io))!, /^A ZCode binary is already running without a verified local debugger\..*start-advisor\.sh/)
+  assert.deepEqual([cased.calls, cased.attempts], [[], []])
+  const none = fixture(empty)
+  none.io.programs = () => []
+  assert.match((await launch(none.io))!, /Install ZCode Desktop in \/opt\/ZCode/)
+  const blind = fixture(empty)
+  blind.io.programs = () => [exe]
+  blind.io.trustedFile = trusted
+  blind.io.inspect = async () => { throw Error(bridge.token) }
+  const failure = (await launch(blind.io))!
+  assert.match(failure, /Check \/proc access/)
+  assert.ok(!failure.includes(bridge.token))
+})
+
+test('Linux shell wrapper handles spaces and metacharacters, missing Node, old Node and incomplete packages', {
+  skip: !linux,
+}, (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'advisor test & !literal! '))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  // The copy keeps the executable bit and is started through its shebang, as by a double click.
+  copyFileSync(new URL('../widget/start-advisor.sh', import.meta.url), join(cwd, 'start-advisor.sh'))
+  const run = (Path: string) =>
+    spawnSync(join(cwd, 'start-advisor.sh'), [], {
+      cwd, env: { PATH: Path, HOME: cwd }, encoding: 'utf8', timeout: 8000,
+    })
+  assert.match(run(dirname(process.execPath)).stdout, /Missing standalone/)
+  // The only module reachable from this test's copy of the wrapper is this stub.
+  writeFileSync(join(cwd, 'standalone.mjs'), 'console.log("isolated", process.argv.length)')
+  assert.match(run(cwd).stdout, /Node.js 22.16/)
+  mkdirSync(join(cwd, 'old'))
+  writeFileSync(join(cwd, 'old', 'node'), '#!/bin/sh\nexit 1\n')
+  chmodSync(join(cwd, 'old', 'node'), 0o755)
+  assert.match(run(join(cwd, 'old')).stdout, /Node.js 22.16/)
+  const success = run(dirname(process.execPath))
+  assert.equal(success.status, 0, success.stderr + success.stdout)
+  assert.match(success.stdout, /isolated 2/)
+  // Found through PATH under its bare name from another folder: the wrapper locates itself.
+  mkdirSync(join(cwd, 'elsewhere'))
+  const bare = spawnSync('start-advisor.sh', [], {
+    cwd: join(cwd, 'elsewhere'),
+    env: { PATH: cwd + delimiter + dirname(process.execPath), HOME: cwd },
+    encoding: 'utf8',
+    timeout: 8000,
+  })
+  assert.equal(bare.status, 0, bare.stderr + bare.stdout)
+  assert.match(bare.stdout, /isolated 2/)
+  // Started as `sh start-advisor.sh` inside its own folder while absent from PATH.
+  const inner = spawnSync('sh', ['start-advisor.sh'], {
+    cwd,
+    env: { PATH: `/bin${delimiter}${dirname(process.execPath)}`, HOME: cwd },
+    encoding: 'utf8',
+    timeout: 8000,
+  })
+  assert.equal(inner.status, 0, inner.stderr + inner.stdout)
+  assert.match(inner.stdout, /isolated 2/)
+  // A same-named copy earlier on PATH must not hijack `sh start-advisor.sh` from this folder.
+  const other = join(cwd, 'other')
+  mkdirSync(other)
+  copyFileSync(new URL('../widget/start-advisor.sh', import.meta.url), join(other, 'start-advisor.sh'))
+  writeFileSync(join(other, 'standalone.mjs'), 'console.log("wrong copy", process.argv.length)')
+  const shadowed = spawnSync('/bin/sh', ['start-advisor.sh'], {
+    cwd,
+    env: { PATH: other + delimiter + dirname(process.execPath), HOME: cwd },
+    encoding: 'utf8',
+    timeout: 8000,
+  })
+  assert.equal(shadowed.status, 0, shadowed.stderr + shadowed.stdout)
+  assert.match(shadowed.stdout, /isolated 2/)
+  assert.doesNotMatch(shadowed.stdout, /wrong copy/)
 })

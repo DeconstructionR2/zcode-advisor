@@ -50,11 +50,14 @@ export function reviewing(s: Selection) {
 export function midTurn(s: Selection) {
   return s.mode === 'proactive' || (s.mode === 'hybrid' && s.midTurn)
 }
+export function finalDue(state: State) {
+  return !!(state.steps || state.pendingFinal || state.compacted)
+}
 function allowed(s: Selection, kind: Kind | 'test', state: State) {
   if (kind === 'test') return true
   if (kind === 'tool') return toolMode(s)
   if (!reviewing(s)) return false
-  if (kind === 'final') return !!(state.steps || state.pendingFinal || state.compacted)
+  if (kind === 'final') return finalDue(state)
   return midTurn(s) && (!!state.compacted || state.steps >= s.reviewEverySteps)
 }
 const failures: Record<string, string> = {
@@ -457,18 +460,23 @@ export async function consult(
           const settingsChanged = state.busy?.settingsChanged
           delete state[slot]
           if (kind !== 'test') {
-            if (audit.outcome === 'cancelled') {
-              state.steps += reserved.steps
-              state.compacted ||= reserved.compacted
-            }
-            if (audit.source) state.source = audit.source as State['source']
-            state.main = main
             // Only a current lease may change review status. Never count
             // an interrupted or superseded request as a failed review.
             const reviewed = ['advice', 'no_concerns', 'truncated'].includes(audit.outcome)
             // A failed mid-turn review leaves work for Stop, not for the next
             // step counter. Only an actual final attempt consumes that obligation.
             const interrupted = ['cancelled', 'steered', 'superseded'].includes(audit.outcome)
+            // Cancellation and failed manual tool consults give back any work
+            // they reserved; only a reviewed tool answer actually consumes it.
+            if (
+              audit.outcome === 'cancelled' ||
+              (kind === 'tool' && !reviewed && !interrupted)
+            ) {
+              state.steps += reserved.steps
+              state.compacted ||= reserved.compacted
+            }
+            if (audit.source) state.source = audit.source as State['source']
+            state.main = main
             if (reviewed || (kind === 'final' && !interrupted)) delete state.pendingFinal
             else if (kind === 'proactive' && !interrupted) state.pendingFinal = true
             // Commit the block and its audit together, only for the owning Stop.

@@ -16,19 +16,7 @@ function parseHook(body: Buffer): Hook {
   // Check the hook process's session, never the long-lived server's environment.
   const split = body.indexOf(10)
   if (split < 0 || split > 256) throw Error('Invalid header')
-  const hook = parseEvent(body.toString('utf8', split + 1), body.toString('utf8', 0, split))
-  if (hook.hook_event_name === 'UserPromptSubmit' && typeof hook.prompt !== 'string')
-    throw Error('Invalid prompt')
-  if (
-    hook.hook_event_name.includes('ToolUse') &&
-    (typeof hook.tool_name !== 'string' ||
-      !hook.tool_name ||
-      typeof hook.tool_use_id !== 'string' ||
-      !hook.tool_use_id)
-  ) {
-    throw Error('Invalid tool event')
-  }
-  return hook
+  return parseEvent(body.toString('utf8', split + 1), body.toString('utf8', 0, split))
 }
 
 // One authenticated request per connection. No methods for inspecting the store,

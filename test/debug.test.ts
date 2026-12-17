@@ -508,8 +508,10 @@ test(
     ]
       .map((message) => JSON.stringify(message))
       .join('\n') + '\n'
+    // Linux ships no native relay: its hooks always run the standalone dispatcher.
+    const relay = process.platform === 'win32'
     const notices = [
-      'Advisor relay unavailable; hooks will use the standalone dispatcher.',
+      ...(relay ? ['Advisor relay unavailable; hooks will use the standalone dispatcher.'] : []),
       'Advisor widget bridge unavailable; use the Advisor panel.',
     ]
     for (const on of [false, true]) {
@@ -533,8 +535,31 @@ test(
       )
       assert.deepEqual(
         events(lines.filter((line) => line.startsWith('[zcode-advisor] '))),
-        on ? ['[zcode-advisor] relay start_failed Error', '[zcode-advisor] bridge start_failed Error EPERM'] : [],
+        on
+          ? [
+              ...(relay ? ['[zcode-advisor] relay start_failed Error'] : []),
+              // A file cannot replace a directory: each platform reports its own code.
+              `[zcode-advisor] bridge start_failed Error ${relay ? 'EPERM' : 'EISDIR'}`,
+            ]
+          : [],
       )
     }
+  },
+)
+
+test(
+  'standalone entry: the Linux platform gate is passed and the launcher reaches its composer switch',
+  { skip: process.platform !== 'linux' },
+  async (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'advisor-gate-'))
+    t.after(() => remove(root))
+    // The opt-out is read inside the launcher, after the gate and the extension script.
+    const result = await run(
+      [resolve('dist/marketplace/dist/standalone.mjs')],
+      { ...isolated(root), ZCODE_ADVISOR_COMPOSER: '0' },
+      '',
+    )
+    assert.equal(result.status, 1, result.stderr)
+    assert.match(result.stderr, /Composer is disabled/)
   },
 )

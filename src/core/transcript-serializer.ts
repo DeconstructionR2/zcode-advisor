@@ -1,5 +1,5 @@
 // Adapted from MiniMax Code (MIT). See THIRD_PARTY_NOTICES.txt.
-import { reviewNotes, systemPrompt } from './prompts.ts'
+import { FINAL_REVIEW_PREAMBLE, REVIEW_PREAMBLE, reviewNotes, systemPrompt } from './prompts.ts'
 import type { Block, Kind, Message, Transcript } from './types.ts'
 
 // Deterministic per-part cap for oversized tool outputs: normal source files
@@ -53,10 +53,34 @@ const closingTag =
 const runtimeTag = /<\s*(?:\/\s*)?(?:advisor-review|advice|system-reminder)\b(?:[^<>]*>)?/giu
 const reminders = /<system-reminder\b[^>]*>[\s\S]*?<\/system-reminder>\s*/giuy
 const escapeTag = (tag: string) => '&lt;' + tag.slice(1).replace('>', '&gt;')
-function quote(text: string, preserveRuntime = false): string {
+// Only the four outer tags of one genuine review wrapper may stay literal in a
+// synthetic message; any extra review/advice tags in it are escaped as well.
+function reviewTagOffsets(text: string): Set<number> | undefined {
+  const rest = stripLeadingReminders(text)
+  if (!rest.startsWith('<advisor-review>')) return
+  const offset = text.length - rest.length
+  const preamble = [REVIEW_PREAMBLE, FINAL_REVIEW_PREAMBLE].find((value) =>
+    rest.startsWith(`<advisor-review>\n${value}\n\n<advice>\n`),
+  )
+  if (!preamble) return
+  const adviceStart = offset + `<advisor-review>\n${preamble}\n\n<advice>\n`.length
+  const close = rest.indexOf('\n</advice>\n</advisor-review>', adviceStart - offset)
+  if (close < 0) return
+  const adviceClose = offset + close + 1
+  const reviewClose = adviceClose + '</advice>\n'.length
+  return new Set([offset, adviceStart - '<advice>\n'.length, adviceClose, reviewClose])
+}
+function quote(text: string, preserve: false | 'review' | 'all' = false): string {
   const escaped = text.replace(closingTag, escapeTag)
+  const allowed = preserve === 'review' ? reviewTagOffsets(escaped) : undefined
+  const runtime =
+    preserve === 'all'
+      ? escaped
+      : escaped.replace(runtimeTag, (tag: string, offset: number) =>
+          allowed?.has(offset) ? tag : escapeTag(tag),
+        )
   return (
-    (preserveRuntime ? escaped : escaped.replace(runtimeTag, escapeTag))
+    runtime
       // The next text block follows a line break, which is legal tag whitespace.
       .replace(/<(\s*(?:\/\s*)?)$/u, '&lt;$1')
   )
@@ -65,10 +89,16 @@ function stripLeadingReminders(text: string): string {
   reminders.lastIndex = 0
   return text.trimStart().replace(reminders, '')
 }
-function preservesRuntime(message: Message, block: Message['blocks'][number]): boolean {
-  if (message.role !== 'user') return false
-  if (message.synthetic === true) return true
-  return block.type === 'text' && stripLeadingReminders(block.text).startsWith('<advisor-review>')
+function preservesRuntime(message: Message, block: Message['blocks'][number]): false | 'review' | 'all' {
+  if (
+    message.role !== 'user' ||
+    block.type !== 'text' ||
+    !stripLeadingReminders(block.text).startsWith('<advisor-review>')
+  )
+    return false
+  // Synthetic messages may quote a real review, but other runtime tags such as
+  // an injected system reminder are never trusted inside them.
+  return message.synthetic === true ? 'review' : 'all'
 }
 
 function attribute(text: string): string {
@@ -228,6 +258,21 @@ function select(messages: Message[], rows: Line[][], options: Options, opening: 
       if (measure().overflow) {
         tailStart++
         break
+      }
+    }
+    // Sliding-window hysteresis: round the omitted count up to a small grid
+    // based on the window size. The window stays within q-1 messages of full
+    // capacity while consecutive appends reuse the same window start/marker.
+    const settled = measure()
+    const keptTail = count - tailStart
+    if (keptTail > 0 && settled.omitted > 1) {
+      const quantum = Math.max(keptTail > 1 ? 2 : 1, Math.min(4, Math.round(keptTail / 8)))
+      const omitted = Math.ceil(settled.omitted / quantum) * quantum
+      const maxOmitted = settled.omitted + keptTail - 1
+      if (omitted > settled.omitted && omitted <= maxOmitted) {
+        const previous = tailStart
+        tailStart += omitted - settled.omitted
+        if (measure().overflow && !settled.overflow) tailStart = previous
       }
     }
   }

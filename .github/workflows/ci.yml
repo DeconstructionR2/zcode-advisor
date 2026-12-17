@@ -59,3 +59,28 @@ jobs:
 
       - name: Run test suite
         run: npm test
+
+  test-linux-x64:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      # No compiler: Linux ships no native relay and runs every hook through Node.
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Run test suite
+        run: npm test

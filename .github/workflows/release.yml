@@ -138,3 +138,95 @@ jobs:
           } else {
             gh release create $tag $zip $sums --title "ZCode Advisor $tag" --generate-notes
           }
+
+  # Sequential on purpose: the Windows job creates the release and its checksum
+  # file, so two jobs never race to create it or overwrite each other's sums.
+  # Known limits of this order: if this job fails after the Windows job published,
+  # the release stays live with only the Windows asset; and re-running only the
+  # Windows job rewrites SHA256SUMS.txt without the Linux line until this runs again.
+  release-linux-x64:
+    needs: release-win-x64
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      # No compiler: Linux ships no native relay and runs every hook through Node.
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Run test suite
+        run: npm test
+
+      - name: Package Linux x64 marketplace archive
+        id: pack
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "$EVENT_NAME" = 'push' ]; then
+            tag="$REF_NAME"
+          elif [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+          else
+            tag="v$(node -p "require('./package.json').version")"
+          fi
+          out_dir="$RUNNER_TEMP/release-assets"
+          mkdir -p "$out_dir"
+          name="zcode-advisor-$tag-linux-x64.zip"
+          # The marketplace directory is the archive root, as in the Windows package.
+          (cd dist/marketplace && zip -q -r -X "$out_dir/$name" .)
+          entries=$(unzip -Z1 "$out_dir/$name")
+          for required in \
+            marketplace.json \
+            .zcode-plugin/plugin.json \
+            hooks/hooks.json \
+            commands/advisor.md \
+            dist/server.mjs \
+            dist/hook.mjs \
+            dist/cdp.mjs \
+            dist/zcode-pro.mjs \
+            dist/standalone.mjs \
+            dist/start-advisor.sh \
+            dist/extension.js \
+            dist/panel.html; do
+            if ! grep -Fxq "$required" <<< "$entries"; then
+              echo "Missing required archive entry: $required"
+              exit 1
+            fi
+          done
+          if grep -Fxq 'dist/relay.exe' <<< "$entries"; then
+            echo 'A Linux archive must not ship the Windows relay'
+            exit 1
+          fi
+          echo "Verified $(wc -l <<< "$entries") files in $name"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "zip=$out_dir/$name" >> "$GITHUB_OUTPUT"
+
+      - name: Publish Linux archive and checksums
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.pack.outputs.tag }}
+          ZIP: ${{ steps.pack.outputs.zip }}
+        run: |
+          sums="$RUNNER_TEMP/SHA256SUMS.txt"
+          gh release download "$TAG" --pattern SHA256SUMS.txt --output "$sums"
+          # A rerun of only this job replaces its own line instead of adding a stale one.
+          { grep -v '  zcode-advisor-.*-linux-x64\.zip$' "$sums" || true; } > "$sums.new"
+          (cd "$(dirname "$ZIP")" && sha256sum "$(basename "$ZIP")") >> "$sums.new"
+          mv "$sums.new" "$sums"
+          gh release upload "$TAG" "$ZIP" --clobber
+          gh release upload "$TAG" "$sums" --clobber

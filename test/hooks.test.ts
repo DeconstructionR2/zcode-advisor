@@ -33,9 +33,11 @@ import {
 } from '../src/core/consultation.ts'
 import { importProviders } from '../src/core/importer.ts'
 import { readTranscript } from '../src/core/transcript-reader.ts'
+import { serialize } from '../src/core/transcript-serializer.ts'
 import { act } from '../src/mcp/actions.ts'
 import { fallback, guidance, toolFallback } from '../src/core/prompts.ts'
 import { dispatch, toolName } from '../src/hooks/dispatch.ts'
+import { parseEvent } from '../src/hooks/events.ts'
 import { consume } from '../src/hooks/binding.ts'
 import type { Selection } from '../src/core/types.ts'
 
@@ -322,12 +324,13 @@ test('hybrid: explicit consultation resets work, no double billing, compact forc
   await post()
   assert.equal(calls.length, 3)
   await run('SessionStart', { source: 'compact' })
-  await stop()
-  assert.equal(calls.length, 3)
+  assert.deepEqual(await stop(), {})
+  assert.equal(calls.length, 4)
+  assert.equal(store.history('a')[0].outcome, 'no_concerns')
   await post()
   assert.equal(calls.length, 4)
   await stop()
-  assert.equal(calls.length, 4)
+  assert.equal(calls.length, 5)
 })
 test('off and below N: dispatcher latency includes disk sidecar and persisted counter', async (t) => {
   const { run, post, store, calls } = setup(t, 'off')
@@ -1885,7 +1888,15 @@ test('CLI hook fails open on runtime storage errors while keeping strict session
     timeout: 5000,
   })
   assert.equal(mismatch.status, 1)
-  for (const event of [{ hook_event_name: 'Other', session_id: 's-1' }, { hook_event_name: 'Stop' }]) {
+  for (const event of [
+    { hook_event_name: 'Other', session_id: 's-1' },
+    { hook_event_name: 'Stop' },
+    { hook_event_name: 'UserPromptSubmit', session_id: 's-1' },
+    { hook_event_name: 'UserPromptSubmit', session_id: 's-1', prompt: 5 },
+    { hook_event_name: 'PreToolUse', session_id: 's-1', tool_name: 'Read' },
+    { hook_event_name: 'PostToolUse', session_id: 's-1', tool_name: 'Read', tool_use_id: '' },
+    { hook_event_name: 'PostToolUseFailure', session_id: 's-1', tool_use_id: 'call-1' },
+  ]) {
     const invalid = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', hookScript], {
       encoding: 'utf8',
       env: { ...baseEnv, ZCODE_SESSION_ID: '', ZCODE_PLUGIN_DATA: 'relative/not-absolute' },
@@ -1900,7 +1911,13 @@ test('CLI hook fails open on runtime storage errors while keeping strict session
   const runtimeErr = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', hookScript], {
     encoding: 'utf8',
     env: { ...baseEnv, ZCODE_PLUGIN_DATA: 'relative/not-absolute' },
-    input: JSON.stringify({ hook_event_name: 'PostToolUse', session_id: 's-1' }),
+    input: JSON.stringify({
+      hook_event_name: 'PostToolUse',
+      session_id: 's-1',
+      tool_name: 'Read',
+      tool_use_id: 'call-runtime',
+      tool_response: 'ok',
+    }),
     timeout: 5000,
   })
   assert.equal(runtimeErr.status, 0)
@@ -2645,6 +2662,34 @@ test('Stop reports a pending mid-turn review even while all steps are reserved',
   assert.equal(store.state('a').finalNotice, undefined)
 })
 
+test('Stop reports a busy in-flight tool consultation instead of skipping silently', async (t) => {
+  const { engine, store, user, post, stop } = setup(t, 'hybrid')
+  const entered = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  await user()
+  await post()
+  engine.send = async () => {
+    entered.resolve()
+    await resume.promise
+    return { text: 'Keep the guard.', usage: { input: 1, output: 1, cached: 0 }, usageReported: true }
+  }
+  const tool = consult(engine, 'a', 'tool')
+  await entered.promise
+  try {
+    assert.equal(store.state('a').steps, 0)
+    assert.equal(store.state('a').busy?.kind, 'tool')
+    assert.deepEqual(await stop(), {})
+    assert.equal(store.state('a').finalNotice, 'busy')
+    assert.equal(store.history('a').length, 0)
+  } finally {
+    resume.resolve()
+    await tool
+  }
+  assert.equal(store.state('a').busy, undefined)
+  assert.equal(store.state('a').steps, 0)
+  assert.equal(store.state('a').finalNotice, 'busy')
+})
+
 test('late failures cannot restore a cooldown or failure counter after a settings repair', async (t) => {
   const { engine, user, post, stop, store } = setup(t, 'hybrid')
   await user()
@@ -2697,4 +2742,595 @@ test('automatic timeouts back off across turns, without charging skipped reviews
   assert.equal(store.state('a').reviewCooldown, undefined)
   await post()
   assert.equal(store.history('a')[0].outcome, 'no_concerns')
+})
+
+test('prefixed credential keys never reach prompts, sidecar logs or audit originals', async (t) => {
+  const { engine, store, run } = setup(t, 'tool')
+  const apiKey = ['x', 'api', 'key'].join('-')
+  const googKey = ['x', 'goog', 'api', 'key'].join('-')
+  const openaiKey = ['openai', 'api', 'key'].join('_')
+  const secrets = Array.from({ length: 10 }, (_, i) => `synthetic-prefixed-secret-${i}`)
+  await run(
+    'UserPromptSubmit',
+    {
+      prompt: `headers ${JSON.stringify({ [apiKey]: [secrets[0]], [openaiKey]: { value: secrets[1] } })}`,
+    },
+    'a',
+  )
+  await run(
+    'PostToolUse',
+    {
+      tool_name: 'Read',
+      tool_use_id: 'call-prefixed',
+      tool_input: {
+        headers: { [apiKey]: secrets[2], [openaiKey]: [secrets[3]] },
+        keep: 'input-kept',
+      },
+      tool_response: {
+        headers: { [googKey]: { value: secrets[4] }, [apiKey]: [{ nested: secrets[5] }], [openaiKey]: secrets[6] },
+        keep: 'response-kept',
+      },
+    },
+    'a',
+  )
+  const sideRaw = readFileSync(store.log('a'), 'utf8')
+  for (const secret of secrets.slice(0, 7))
+    assert.equal(sideRaw.includes(secret), false, `sidecar leaked ${secret}`)
+  const lines = sideRaw
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+  const promptLine = lines.find((entry) => entry.hook_event_name === 'UserPromptSubmit')
+  assert.ok(promptLine.prompt.includes('[REDACTED]'))
+  const toolLine = lines.find((entry) => entry.tool_use_id === 'call-prefixed')
+  assert.deepEqual(toolLine.tool_input, {
+    headers: { [apiKey]: '[REDACTED]', [openaiKey]: '[REDACTED]' },
+    keep: 'input-kept',
+  })
+  assert.deepEqual(toolLine.tool_response, {
+    headers: { [googKey]: '[REDACTED]', [apiKey]: '[REDACTED]', [openaiKey]: '[REDACTED]' },
+    keep: 'response-kept',
+  })
+
+  const adviceSecrets = [secrets[7], secrets[8]]
+  const longAdvice =
+    `${apiKey}:["${adviceSecrets[0]}"] ${openaiKey}:{"value":"${adviceSecrets[1]}"} ` +
+    Array.from({ length: 320 }, (_, i) => `word${i}`).join(' ')
+  let captured = ''
+  engine.send = async (_p, _m, _e, _k, prompt) => {
+    captured = prompt.blocks.map((block) => (block.type === 'text' ? block.text : '')).join('\n')
+    return { text: longAdvice, usage: { input: 1, output: 1, cached: 0 }, usageReported: true }
+  }
+  const result = await consult(engine, 'a', 'tool')
+  assert.equal(result.outcome, 'advice')
+  assert.ok(captured.includes('response-kept'))
+  assert.ok(captured.includes('[REDACTED]'))
+  for (const secret of secrets) {
+    assert.equal(captured.includes(secret), false, `prompt leaked ${secret}`)
+    assert.equal(result.text.includes(secret), false, `advice leaked ${secret}`)
+  }
+  const entry = store.history('a')[0]!
+  assert.equal(entry.hasOriginal, true)
+  assert.equal(entry.text.includes(adviceSecrets[0]), false)
+  assert.equal(entry.text.includes(adviceSecrets[1]), false)
+  const original = store.original('a', entry.seq)
+  assert.ok(original.includes('[REDACTED]'))
+  for (const secret of secrets) assert.equal(original.includes(secret), false, `original leaked ${secret}`)
+})
+
+test('shared media redaction covers prompts, sidecar logs, audit text and originals', async (t) => {
+  const { engine, store, run, user } = setup(t, 'tool')
+  const media = Buffer.from('synthetic media payload for redaction tests').toString('base64')
+  const dataUrl = `data:text/plain;base64,${media}`
+  const blob = Buffer.from('synthetic blob payload for redaction tests '.repeat(4)).toString('base64')
+  await user(`prompt ${dataUrl} json {"blob":"${blob}"}`)
+  await run(
+    'PostToolUse',
+    { tool_name: 'Read', tool_use_id: 'media-tool', tool_input: {}, tool_response: `prefix ${dataUrl} suffix` },
+    'a',
+  )
+  const side = readFileSync(store.log('a'), 'utf8')
+  for (const needle of [dataUrl, media, blob])
+    assert.equal(side.includes(needle), false, `sidecar leaked ${needle}`)
+  assert.ok(side.includes('[media omitted]'))
+
+  // SQLite system, user and assistant text take the same redactor path.
+  const dbFile = join(store.home, 'cli', 'db', 'db.sqlite')
+  mkdirSync(dirname(dbFile), { recursive: true })
+  const db = new DatabaseSync(dbFile)
+  try {
+    db.exec(`CREATE TABLE session_entry(id TEXT, session_id TEXT, type TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+      CREATE TABLE message(id TEXT, session_id TEXT, sequence INTEGER, time_created INTEGER, data TEXT);
+      CREATE TABLE part(id TEXT, message_id TEXT, session_id TEXT, sequence INTEGER, time_created INTEGER, data TEXT);`)
+    db.prepare('INSERT INTO session_entry VALUES (?,?,?,?,?,?)').run(
+      'e1',
+      'b',
+      'runtime/prompt_snapshot',
+      1,
+      1,
+      JSON.stringify({ system: [`system ${dataUrl}`] }),
+    )
+    const visible = { providerVisibility: 'visible', transcriptVisibility: 'visible' }
+    for (const [id, seq, role, origin, kind] of [
+      ['b1', 0, 'user', 'real_user', 'user_prompt'],
+      ['b2', 1, 'assistant', 'agent_runtime', 'assistant_response'],
+    ] as const) {
+      db.prepare('INSERT INTO message VALUES (?,?,?,?,?)').run(
+        id,
+        'b',
+        seq,
+        1,
+        JSON.stringify({ role, semantics: { ...visible, origin, kind } }),
+      )
+      db.prepare('INSERT INTO part VALUES (?,?,?,?,?,?)').run(
+        `${id}-p`,
+        id,
+        'b',
+        seq,
+        1,
+        JSON.stringify({ type: 'text', text: `${role} ${dataUrl}` }),
+      )
+    }
+  } finally {
+    db.close()
+  }
+  let captured = ''
+  const longAdvice =
+    `Review ${dataUrl} and {"blob":"${blob}"} ` +
+    Array.from({ length: 320 }, (_, i) => `word${i}`).join(' ')
+  engine.send = async (_p, _m, _e, _k, prompt) => {
+    captured = prompt.blocks.map((block) => (block.type === 'text' ? block.text : '')).join('\n')
+    return { text: longAdvice, usage: { input: 1, output: 1, cached: 0 }, usageReported: true }
+  }
+  const stored = await consult(engine, 'b', 'tool')
+  assert.equal(stored.outcome, 'advice')
+  for (const needle of [dataUrl, media, blob])
+    assert.equal(captured.includes(needle), false, `prompt leaked ${needle}`)
+  assert.ok(captured.includes('[media omitted]'))
+
+  captured = ''
+  const first = await consult(engine, 'a', 'tool')
+  assert.equal(first.outcome, 'advice')
+  for (const needle of [dataUrl, media, blob]) {
+    assert.equal(captured.includes(needle), false, `prompt leaked ${needle}`)
+    assert.equal(first.text.includes(needle), false, `advice leaked ${needle}`)
+  }
+  const entry = store.history('a')[0]!
+  assert.equal(entry.hasOriginal, true)
+  assert.equal(entry.text.includes(dataUrl), false)
+  assert.equal(entry.text.includes(media), false)
+  const original = store.original('a', entry.seq)
+  for (const needle of [dataUrl, media, blob])
+    assert.equal(original.includes(needle), false, `original leaked ${needle}`)
+  assert.ok(original.includes('[media omitted]'))
+})
+
+test('failed manual tool consultations restore uncommitted steps so Stop can review or report the failure', async (t) => {
+  const { engine, store, run } = setup(t, 'hybrid')
+  const setupWork = async (id: string) => {
+    await run('UserPromptSubmit', { prompt: 'task' }, id)
+    await run(
+      'PostToolUse',
+      { tool_name: 'Read', tool_use_id: `${id}-1`, tool_input: {}, tool_response: 'OK' },
+      id,
+    )
+    await run(
+      'PostToolUse',
+      { tool_name: 'Read', tool_use_id: `${id}-2`, tool_input: {}, tool_response: 'OK' },
+      id,
+    )
+    assert.equal(store.state(id).steps, 2)
+  }
+  const scenarios = [
+    ['p', 'provider_error', async () => { throw Error('failed') }],
+    ['e', 'empty_response', async () => { throw Error('empty_response') }],
+    ['t', 'timed_out', async () => { throw Error('timeout') }],
+    [
+      'n',
+      'non_english',
+      async () => ({
+        text: '这段回复完全是中文，没有按照英文输出规则返回结果，应当被拦截。',
+        usage: { input: 1, output: 1, cached: 0 },
+      }),
+    ],
+  ] as const
+  for (const [id, outcome, send] of scenarios) {
+    await setupWork(id)
+    let sends = 0
+    engine.send = async () => {
+      sends++
+      return send()
+    }
+    const result = await consult(engine, id, 'tool')
+    assert.equal(result.outcome, outcome)
+    assert.equal(store.state(id).steps, 2)
+    const sendsAfterTool = sends
+    assert.deepEqual(await run('Stop', { last_assistant_message: 'ready' }, id), {})
+    assert.ok(sends > sendsAfterTool)
+    assert.equal(store.state(id).finalNotice, outcome)
+    assert.equal(store.state(id).steps, 0)
+    assert.deepEqual(
+      store.history(id).map((row) => row.kind),
+      ['final', 'tool'],
+    )
+    assert.deepEqual(
+      store.history(id).map((row) => row.outcome),
+      [outcome, outcome],
+    )
+  }
+
+  // Preflight failures restore the work too and still warn through finalNotice.
+  await setupWork('m')
+  const provider = config(store).providers[0]!
+  saveProvider(store, provider, undefined, true)
+  assert.equal((await consult(engine, 'm', 'tool')).outcome, 'model_unavailable')
+  assert.equal(store.state('m').steps, 2)
+  assert.deepEqual(await run('Stop', { last_assistant_message: 'ready' }, 'm'), {})
+  assert.equal(store.state('m').finalNotice, 'model_unavailable')
+  assert.deepEqual(
+    store.history('m').map((row) => row.kind),
+    ['final', 'tool'],
+  )
+  saveProvider(store, provider, randomUUID())
+
+  // A failed tool call followed by a successful final review blocks normally.
+  await setupWork('f')
+  let finalCalls = 0
+  engine.send = async () => {
+    finalCalls++
+    if (finalCalls === 1) throw Error('failed')
+    return { text: 'Run the missing checks.', usage: { input: 1, output: 1, cached: 0 }, usageReported: true }
+  }
+  assert.equal((await consult(engine, 'f', 'tool')).outcome, 'provider_error')
+  assert.equal(store.state('f').steps, 2)
+  const blocked = await run('Stop', { last_assistant_message: 'ready' }, 'f')
+  assert.equal(blocked.decision, 'block')
+  assert.match(blocked.reason, /Run the missing checks/)
+  assert.equal(finalCalls, 2)
+  assert.equal(store.state('f').finalNotice, undefined)
+  assert.deepEqual(await run('Stop', { last_assistant_message: 'ready' }, 'f'), {})
+  assert.equal(finalCalls, 2)
+
+  // A successful tool consultation still consumes the work and skips final review.
+  await setupWork('s')
+  let successCalls = 0
+  engine.send = async () => {
+    successCalls++
+    return { text: 'Tool advice.', usage: { input: 1, output: 2, cached: 0 }, usageReported: true }
+  }
+  assert.equal((await consult(engine, 's', 'tool')).outcome, 'advice')
+  assert.equal(store.state('s').steps, 0)
+  assert.deepEqual(await run('Stop', { last_assistant_message: 'ready' }, 's'), {})
+  assert.equal(successCalls, 1)
+  assert.deepEqual(
+    store.history('s').map((row) => row.kind),
+    ['tool'],
+  )
+})
+
+test('compacted-only Stop triggers final review and consumes the compaction flag', async (t) => {
+  for (const mode of ['hybrid', 'proactive'] as const) {
+    const { engine, store, run, stop } = setup(t, mode)
+    await run('SessionStart', { source: 'compact' })
+    assert.equal(store.state('a').compacted, true)
+    assert.equal(store.state('a').steps, 0)
+    await run('UserPromptSubmit', { prompt: 'Reply directly.' })
+    assert.equal(store.state('a').steps, 0)
+    assert.equal(store.state('a').compacted, true)
+    let sends = 0
+    engine.send = async () => {
+      sends++
+      return {
+        text: 'Verify the compacted result before finishing.',
+        usage: { input: 1, output: 1, cached: 0 },
+        usageReported: true,
+      }
+    }
+    const result = await stop()
+    assert.equal(result.decision, 'block', mode)
+    assert.match(result.reason, /Verify the compacted result/)
+    assert.equal(sends, 1)
+    assert.equal(!!store.state('a').compacted, false)
+    assert.equal(store.history('a')[0].kind, 'final')
+    assert.deepEqual(await stop(), {})
+    assert.equal(sends, 1)
+  }
+})
+
+test('shared hook parser validates prompt and tool fields for either entry point', () => {
+  const encode = (event: Record<string, unknown>) => JSON.stringify(event)
+  assert.equal(
+    parseEvent(encode({ hook_event_name: 'UserPromptSubmit', session_id: 's-1', prompt: '' })).prompt,
+    '',
+  )
+  for (const payload of [
+    { hook_event_name: 'UserPromptSubmit', session_id: 's-1' },
+    { hook_event_name: 'UserPromptSubmit', session_id: 's-1', prompt: 5 },
+    { hook_event_name: 'UserPromptSubmit', session_id: 's-1', prompt: null },
+  ])
+    assert.throws(() => parseEvent(encode(payload)), /Invalid prompt/)
+  for (const event of ['PreToolUse', 'PostToolUse', 'PostToolUseFailure']) {
+    for (const fields of [
+      {},
+      { tool_name: 'Read' },
+      { tool_use_id: 'call-1' },
+      { tool_name: 'Read', tool_use_id: '' },
+      { tool_name: '', tool_use_id: 'call-1' },
+      { tool_name: 'Read', tool_use_id: 7 },
+      { tool_name: 7, tool_use_id: 'call-1' },
+    ])
+      assert.throws(
+        () => parseEvent(encode({ hook_event_name: event, session_id: 's-1', ...fields })),
+        /Invalid tool event/,
+      )
+    assert.equal(
+      parseEvent(
+        encode({ hook_event_name: event, session_id: 's-1', tool_name: 'Read', tool_use_id: 'call-1' }),
+      ).tool_use_id,
+      'call-1',
+    )
+  }
+  assert.throws(
+    () => parseEvent(encode({ hook_event_name: 'Stop', session_id: 's-1' }), 'other'),
+    /Invalid session/,
+  )
+})
+
+test('sidecar media snapshots preserve replay while keeping data URLs out of the log', async (t) => {
+  const { store, run } = setup(t, 'tool')
+  const pngBase64 =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+  const dataUrl = `data:image/png;base64,${pngBase64}`
+  const shapes: unknown[] = [
+    { content: [{ type: 'text', text: 'captured' }, { type: 'image', mimeType: 'image/png', data: pngBase64 }] },
+    { type: 'mcp-image-artifact', dataUrl },
+    { isImage: true, stdout: dataUrl },
+    dataUrl,
+    JSON.stringify({ type: 'mcp-image-artifact', dataUrl }),
+  ]
+  for (const [index, tool_response] of shapes.entries())
+    await run(
+      'PostToolUse',
+      { tool_name: 'Browser', tool_use_id: `shape-${index}`, tool_input: {}, tool_response },
+      'a',
+    )
+  const raw = readFileSync(store.log('a'), 'utf8')
+  assert.equal(raw.includes('data:image/'), false)
+  for (const line of raw.trim().split('\n')) JSON.parse(line)
+  const replayed = readTranscript(store.home, 'a', store.log('a')).messages.flatMap((m) => m.blocks)
+  const images = replayed.filter((b) => b.type === 'image')
+  assert.equal(images.length, shapes.length)
+  assert.ok(images.every((b) => b.type === 'image' && b.mime === 'image/png' && b.data === pngBase64))
+})
+
+test('every reader-supported screenshot shape survives real dispatch sidecar replay and serialization', async (t) => {
+  const { store, run } = setup(t, 'tool')
+  const pngBase64 =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+  const dataUrl = `data:image/png;base64,${pngBase64}`
+  const token = ['Zq7-', 'PLACE', '-HOLDER-x9'].join('')
+  const auth = 'Author' + 'ization'
+  const shapes: [string, unknown][] = [
+    // Regression: JSON-string base64 screenshot used to be destroyed by jsonBinary redaction.
+    ['json-base64', JSON.stringify({ type: 'image', base64: pngBase64, mimeType: 'image/png' })],
+    [
+      'json-array',
+      JSON.stringify([
+        { type: 'text', text: 'captured' },
+        { type: 'image', base64: pngBase64, mimeType: 'image/png' },
+      ]),
+    ],
+    // Regression: object carrying a data URL under `data` used to become a nested object.
+    ['object-data-url', { type: 'image', mimeType: 'image/png', data: dataUrl }],
+    // Existing control shapes.
+    ['object-base64', { type: 'image', base64: pngBase64, mimeType: 'image/png' }],
+    ['object-data-raw', { type: 'image', mimeType: 'image/png', data: pngBase64 }],
+    ['mcp-image-artifact', { type: 'mcp-image-artifact', dataUrl }],
+    ['is-image-stdout', { isImage: true, stdout: dataUrl }],
+    ['bare-data-url', dataUrl],
+    ['json-mcp-image-artifact', JSON.stringify({ type: 'mcp-image-artifact', dataUrl })],
+    [
+      'content-object',
+      { content: [{ type: 'text', text: 'captured' }, { type: 'image', mimeType: 'image/png', data: pngBase64 }] },
+    ],
+    [
+      'json-content-base64',
+      JSON.stringify({
+        content: [
+          { type: 'text', text: `${auth}: Bearer ${token}` },
+          { type: 'image', base64: pngBase64, mimeType: 'image/png' },
+        ],
+      }),
+    ],
+    [
+      'json-pages-base64',
+      JSON.stringify({
+        type: 'parts',
+        pages: [{ type: 'image', pageNumber: 1, base64: pngBase64, mimeType: 'image/png' }],
+      }),
+    ],
+  ]
+  await run('UserPromptSubmit', { prompt: 'inspect the captures' }, 'a')
+  for (const [index, [name, tool_response]] of shapes.entries())
+    await run(
+      'PostToolUse',
+      { tool_name: 'Browser', tool_use_id: `shape-${index}-${name}`, tool_input: {}, tool_response },
+      'a',
+    )
+  const plainMedia = 'SGVsbG8='
+  await run(
+    'PostToolUse',
+    {
+      tool_name: 'Read',
+      tool_use_id: 'plain-media',
+      tool_input: {},
+      tool_response: `prefix data:text/plain;base64,${plainMedia} suffix`,
+    },
+    'a',
+  )
+  const longBlob = 'A'.repeat(120)
+  await run(
+    'PostToolUse',
+    { tool_name: 'Read', tool_use_id: 'plain-blob', tool_input: {}, tool_response: JSON.stringify({ blob: longBlob }) },
+    'a',
+  )
+
+  const raw = readFileSync(store.log('a'), 'utf8')
+  assert.equal(raw.includes('data:image/'), false)
+  assert.equal(raw.includes('data:text/plain;base64'), false)
+  assert.equal(raw.includes(plainMedia), false)
+  assert.equal(raw.includes(longBlob), false)
+  assert.equal(raw.includes(token), false)
+  for (const line of raw.trim().split('\n')) JSON.parse(line)
+
+  // No live hook: the replayed sidecar must still rebuild every screenshot.
+  const transcript = readTranscript(store.home, 'a', store.log('a'))
+  assert.equal(transcript.source, 'sidecar')
+  const blocks = transcript.messages.flatMap((message) => message.blocks)
+  const images = blocks.filter((block) => block.type === 'image')
+  assert.equal(images.length, shapes.length)
+  assert.ok(images.every((block) => block.type === 'image' && block.mime === 'image/png' && block.data === pngBase64))
+  const plainResult = blocks.find((block) => block.type === 'result' && block.callID === 'plain-media')
+  assert.ok(plainResult && plainResult.type === 'result')
+  assert.equal(plainResult.output.includes(plainMedia), false)
+  assert.ok(plainResult.output.includes('[media omitted]'))
+  const blobResult = blocks.find((block) => block.type === 'result' && block.callID === 'plain-blob')
+  assert.ok(blobResult && blobResult.type === 'result')
+  assert.equal(blobResult.output.includes(longBlob), false)
+  assert.ok(blobResult.output.includes('[media omitted]'))
+
+  const prompt = serialize(transcript, {
+    kind: 'tool',
+    supportsImages: true,
+    contextWindow: 200_000,
+    boundaries: [],
+  })
+  assert.equal(prompt.blocks.filter((block) => block.type === 'image').length, shapes.length)
+  const promptText = prompt.blocks.map((block) => (block.type === 'text' ? block.text : '')).join('\n')
+  assert.equal(promptText.includes('data:image/'), false)
+  assert.equal(promptText.includes(token), false)
+})
+
+test('sidecar media sanitization matches live reader decisions and keeps only decodable payloads', async (t) => {
+  const { store, run } = setup(t, 'tool')
+  const png =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+  const dataUrl = `data:image/png;base64,${png}`
+  const cases: [string, unknown, number][] = [
+    ['no-mime', { type: 'image', data: dataUrl }, 0],
+    ['declared-mismatch', { type: 'image', mimeType: 'image/jpeg', data: dataUrl }, 0],
+    ['url-header-mismatch', { type: 'image', mimeType: 'image/png', data: dataUrl.replace('image/png', 'image/jpeg') }, 0],
+    ['valid-declared', { type: 'image', mimeType: 'image/png', data: dataUrl }, 1],
+    ['stdout-ignores-mime', { isImage: true, stdout: dataUrl, mimeType: 'image/jpeg' }, 1],
+    ['src-noncarrier', { type: 'image', mimeType: 'image/png', src: dataUrl }, 0],
+    ['nonimage-data', { v: 1, data: dataUrl }, 0],
+    ['dataurl-key', { type: 'image', mimeType: 'image/png', dataUrl }, 1],
+    ['invalid-bare', `data:image/png;base64,${'D'.repeat(400)}`, 0],
+    [
+      'extra-blob',
+      { type: 'image', mimeType: 'image/png', base64: png, blob: 'B'.repeat(80) },
+      1,
+    ],
+    [
+      'nested-escaped-binary',
+      JSON.stringify({
+        content: [
+          { type: 'text', text: 'captured' },
+          { type: 'image', base64: png, mimeType: 'image/png' },
+        ],
+        log: JSON.stringify({ base64: 'Q'.repeat(80) }),
+      }),
+      1,
+    ],
+    [
+      'proto-key',
+      JSON.parse(`{"__proto__":{"polluted":1},"type":"image","mimeType":"image/png","data":"${png}"}`),
+      1,
+    ],
+    ['nullish-content-slot', { content: null, output: dataUrl }, 1],
+    ['nullish-output-slot', { output: null, result: { type: 'image', mimeType: 'image/png', data: dataUrl } }, 1],
+    ['nullish-pages-slot', { text: null, pages: [{ type: 'image', mimeType: 'image/png', data: dataUrl }] }, 1],
+    ['url-shadow-content', { url: 'https://example.org/x.png', content: dataUrl }, 0],
+    ['uri-with-content', { uri: 'https://example.org/x.png', content: dataUrl }, 1],
+  ]
+  for (const [index, [name, tool_response, expected]] of cases.entries()) {
+    const id = `case-${index}-${name}`
+    const hook = {
+      session_id: id,
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Browser',
+      tool_use_id: 'call',
+      tool_input: {},
+      tool_response,
+    }
+    await run('UserPromptSubmit', { prompt: 'inspect' }, id)
+    await run('PostToolUse', { tool_name: 'Browser', tool_use_id: 'call', tool_input: {}, tool_response }, id)
+    const raw = readFileSync(store.log(id), 'utf8')
+    assert.equal(/data:[\w.+-]+;base64,/i.test(raw), false, `${name} sidecar data URL`)
+    const direct = readTranscript(store.home, id, join(store.home, `missing-${id}.jsonl`), hook)
+      .messages.flatMap((message) => message.blocks)
+      .filter((block) => block.type === 'image').length
+    const replay = readTranscript(store.home, id, store.log(id))
+      .messages.flatMap((message) => message.blocks)
+      .filter((block) => block.type === 'image').length
+    assert.equal(direct, expected, `${name} direct`)
+    assert.equal(replay, expected, `${name} replay`)
+    if (name === 'no-mime' || name === 'declared-mismatch' || name === 'url-header-mismatch') {
+      assert.equal(raw.includes(png), false, name)
+      assert.ok(raw.includes('[media omitted]'), name)
+    }
+    if (name === 'src-noncarrier' || name === 'nonimage-data') {
+      assert.equal(raw.includes(png), false, name)
+      assert.ok(raw.includes('[media omitted]'), name)
+    }
+    if (name === 'invalid-bare') assert.equal(raw.includes('D'.repeat(400)), false)
+    if (name === 'extra-blob') assert.equal(raw.includes('B'.repeat(80)), false)
+    if (name === 'nested-escaped-binary') assert.equal(raw.includes('Q'.repeat(80)), false)
+  }
+  assert.equal(({} as { polluted?: unknown }).polluted, undefined)
+
+  // A pathologically deep tool_input must not fail record() or drop the sidecar line.
+  const deepId = 'deep-input'
+  let nested: unknown = 'leaf'
+  for (let i = 0; i < 8_000; i++) nested = { child: nested }
+  await run('UserPromptSubmit', { prompt: 'deep' }, deepId)
+  await run('PostToolUse', { tool_name: 'Read', tool_use_id: 'deep', tool_input: nested, tool_response: 'ok' }, deepId)
+  assert.ok(readFileSync(store.log(deepId), 'utf8').includes('"tool_use_id":"deep"'))
+
+  // Binary fields below the recursion guard still stay out of the sidecar.
+  const mediaDeepId = 'deep-media'
+  let deepMedia: unknown = { base64: 'Q'.repeat(5000), blob: 'B'.repeat(5000) }
+  for (let i = 0; i < 70; i++) deepMedia = { child: deepMedia }
+  await run('UserPromptSubmit', { prompt: 'deep media' }, mediaDeepId)
+  await run(
+    'PostToolUse',
+    { tool_name: 'Read', tool_use_id: 'deep-media', tool_input: {}, tool_response: deepMedia },
+    mediaDeepId,
+  )
+  const deepRaw = readFileSync(store.log(mediaDeepId), 'utf8')
+  assert.equal(deepRaw.includes('Q'.repeat(5000)), false)
+  assert.equal(deepRaw.includes('B'.repeat(5000)), false)
+})
+
+test('sidecar recursively redacts long compound credential keys', async (t) => {
+  const { store, run } = setup(t, 'tool')
+  const suffix = ['api', 'key'].join('_')
+  const longDot = ['seg1', 'seg2', 'seg3', 'seg4', 'seg5', 'seg6', 'seg7', 'seg8', 'seg9', suffix].join('.')
+  const longDash = ['a'.repeat(40), ['api', 'key'].join('-')].join('-')
+  const values = ['synthetic-long-sidecar-secret-1', 'synthetic-long-sidecar-secret-2']
+  await run(
+    'PostToolUse',
+    {
+      tool_name: 'Read',
+      tool_use_id: 'long-keys',
+      tool_input: { [longDot]: values[0] },
+      tool_response: { nested: { [longDash]: [values[1]] } },
+    },
+    'a',
+  )
+  const raw = readFileSync(store.log('a'), 'utf8')
+  for (const value of values) assert.equal(raw.includes(value), false, `sidecar leaked ${value}`)
+  const line = JSON.parse(raw.trim().split('\n')[0]!)
+  assert.equal(line.tool_input[longDot], '[REDACTED]')
+  assert.deepEqual(line.tool_response.nested[longDash], '[REDACTED]')
 })

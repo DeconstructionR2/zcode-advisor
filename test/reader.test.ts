@@ -16,8 +16,9 @@ import { DatabaseSync } from 'node:sqlite'
 import { test, type TestContext } from 'node:test'
 import { Worker } from 'node:worker_threads'
 import { artifactLoader } from '../src/core/artifact-loader.ts'
-import { redactCredentials, redactMediaDataUrls } from '../src/core/redact.ts'
+import { redactCredentials, redactMedia, redactMediaDataUrls, secretKey } from '../src/core/redact.ts'
 import { CompactionReader, probe, readTranscript } from '../src/core/transcript-reader.ts'
+import { serialize } from '../src/core/transcript-serializer.ts'
 import type { Hook } from '../src/core/types.ts'
 
 const session = 'ses_Test'
@@ -1322,4 +1323,472 @@ test('artifact references longer than 1024 characters are rejected before URI de
   assert.equal(decode.mock.callCount(), 0)
   assert.equal(load('image/png', ref.padEnd(1024, 'a')), undefined)
   assert.ok(decode.mock.callCount() > 0)
+})
+
+
+test('compound credential keys redact simple, array and object values in JSON and escaped forms', () => {
+  const secret = 'synthetic-credential-placeholder'
+  const apiKey = ['x', 'api', 'key'].join('-')
+  const googKey = ['x', 'goog', 'api', 'key'].join('-')
+  const openaiKey = ['openai', 'api', 'key'].join('_')
+  const keys = [apiKey, googKey, openaiKey, ['X', 'Api', 'Key'].join('-'), ['service', 'password'].join('.')]
+  for (const key of keys) {
+    for (const value of [secret, [secret, { nested: secret }], { value: secret, keep: 'kept' }]) {
+      const text = JSON.stringify({ headers: { [key]: value }, tail: 'KEEP' })
+      const out = redactCredentials(text)
+      assert.equal(out.includes(secret), false, text)
+      assert.deepEqual(JSON.parse(out), { headers: { [key]: '[REDACTED]' }, tail: 'KEEP' }, text)
+      // The same structured payload inside an escaped JSON string stays usable.
+      const inner = JSON.stringify({ [key]: value, tail: 'KEEP' })
+      const outer = JSON.stringify({ payload: inner, keep: true })
+      const redactedOuter = redactCredentials(outer)
+      assert.equal(redactedOuter.includes(secret), false, outer)
+      const parsedOuter = JSON.parse(redactedOuter) as { payload: string; keep: boolean }
+      assert.equal(parsedOuter.keep, true)
+      assert.deepEqual(JSON.parse(parsedOuter.payload), { [key]: '[REDACTED]', tail: 'KEEP' }, outer)
+    }
+  }
+  // Unquoted object/array forms and bare key-value text are redacted as containers.
+  for (const text of [
+    `${googKey}:{value:"${secret}"}`,
+    `${googKey}: ["${secret}"]`,
+    `${apiKey}: ${secret}`,
+    `{${apiKey}:[{value:"${secret}"}]}`,
+    `"${apiKey}": "${secret}"`,
+  ]) {
+    const out = redactCredentials(text)
+    assert.equal(out.includes(secret), false, text)
+    assert.ok(out.includes('[REDACTED]'), text)
+  }
+  assert.equal(
+    redactCredentials(`the ${apiKey}word and passwords table`),
+    `the ${apiKey}word and passwords table`,
+  )
+  for (const key of [
+    apiKey,
+    googKey,
+    openaiKey,
+    ['Proxy', 'Authorization'].join('-'),
+    'password',
+    'image_ref',
+  ])
+    assert.equal(secretKey.test(key), true, key)
+  for (const key of ['api', `${apiKey}word`, 'mykey', ['not', 'api', 'key', 'like'].join('-')])
+    assert.equal(secretKey.test(key), false, key)
+})
+
+test('structured tool input and output redact prefixed credential keys in objects and arrays', (t) => {
+  const f = fixture(t)
+  const apiKey = ['x', 'api', 'key'].join('-')
+  const googKey = ['x', 'goog', 'api', 'key'].join('-')
+  const openaiKey = ['openai', 'api', 'key'].join('_')
+  const secrets = [
+    'synthetic-input-secret-1',
+    'synthetic-input-secret-2',
+    'synthetic-output-secret-1',
+    'synthetic-output-secret-2',
+  ]
+  f.message('a', 0, assistant)
+  f.part('a', 0, {
+    type: 'tool',
+    tool: 'Read',
+    callID: 'read-prefixed',
+    state: {
+      status: 'completed',
+      input: {
+        headers: { [apiKey]: [secrets[0]], [openaiKey]: { value: secrets[1] } },
+        keep: 'input-kept',
+      },
+      output: JSON.stringify({
+        headers: { [googKey]: [secrets[2]], [apiKey]: { value: secrets[3] } },
+        keep: 'output-kept',
+      }),
+    },
+  })
+  const blocks = f.read().messages.flatMap((m) => m.blocks)
+  const call = blocks.find((b) => b.type === 'call')
+  const result = blocks.find((b) => b.type === 'result')
+  assert.ok(call && call.type === 'call' && result && result.type === 'result')
+  assert.deepEqual(call.input, {
+    headers: { [apiKey]: '[REDACTED]', [openaiKey]: '[REDACTED]' },
+    keep: 'input-kept',
+  })
+  assert.deepEqual(JSON.parse(result.output), {
+    headers: { [googKey]: '[REDACTED]', [apiKey]: '[REDACTED]' },
+    keep: 'output-kept',
+  })
+  for (const secret of secrets) assert.equal(result.output.includes(secret), false, secret)
+  // Live hook objects use the same recursive field redaction.
+  const live = f.read(
+    hook('PostToolUse', {
+      tool_use_id: 'live-prefixed',
+      tool_name: 'Read',
+      tool_input: { headers: { [apiKey]: [secrets[0]] }, keep: 'input-kept' },
+      tool_response: { headers: { [googKey]: { value: secrets[2] } }, keep: 'output-kept' },
+    }),
+  )
+  const liveBlocks = live.messages.flatMap((m) => m.blocks)
+  const liveResult = liveBlocks.find((b) => b.type === 'result' && b.callID === 'live-prefixed')
+  assert.ok(liveResult && liveResult.type === 'result')
+  for (const secret of [secrets[0], secrets[2]]) assert.equal(liveResult.output.includes(secret), false)
+  assert.ok(liveResult.output.includes('output-kept'))
+})
+
+test('appending screenshots keeps a stable prefix while showing the newest and live image', (t) => {
+  const f = paths(t)
+  const shot = (id: string) =>
+    hook('PostToolUse', {
+      tool_use_id: id,
+      tool_name: 'Browser',
+      tool_input: {},
+      tool_response: { content: [{ type: 'image', mimeType: 'image/png', data: png }] },
+    })
+  const events: Hook[] = [hook('UserPromptSubmit', { prompt: 'Review the screenshots.' })]
+  for (let i = 0; i < 12; i++) events.push(shot(`shot-${i}`))
+  const write = (list: Hook[]) =>
+    writeFileSync(f.sidecar, list.map((event) => JSON.stringify(event)).join('\n') + '\n')
+  write(events)
+  const first = readTranscript(f.home, session, f.sidecar)
+  const firstImages = first.messages.flatMap((m) => m.blocks).filter((b) => b.type === 'image')
+  assert.equal(firstImages.length, 12)
+  assert.equal(
+    first.messages.some((m) => m.blocks.some((b) => b.type === 'text' && b.text === '[Attachment omitted]')),
+    false,
+  )
+  const opts = { kind: 'tool' as const, supportsImages: true, contextWindow: 200_000, boundaries: [] }
+  const firstPrompt = serialize(first, opts)
+  const firstText = firstPrompt.blocks.map((b) => (b.type === 'text' ? b.text : '')).join('')
+
+  // A live 13th screenshot is visible, the oldest prefix stays loaded, and one
+  // near-tail historical screenshot becomes the omitted slot.
+  const live = readTranscript(f.home, session, f.sidecar, shot('shot-live'))
+  const liveBlocks = live.messages.flatMap((m) => m.blocks)
+  assert.equal(liveBlocks.filter((b) => b.type === 'image').length, 12)
+  assert.equal(
+    liveBlocks.filter((b) => b.type === 'text' && b.text === '[Attachment omitted]').length,
+    1,
+  )
+  assert.ok(live.messages.at(-1)!.blocks.some((b) => b.type === 'image'))
+  for (let i = 0; i < 11; i++)
+    assert.ok(live.messages[2 + 2 * i]!.blocks.some((b) => b.type === 'image'), `shot-${i}`)
+  assert.equal(live.messages[24]!.blocks.some((b) => b.type === 'image'), false)
+  const livePrompt = serialize(live, opts)
+  const liveText = livePrompt.blocks.map((b) => (b.type === 'text' ? b.text : '')).join('')
+  let liveCommon = 0
+  while (liveCommon < firstText.length && liveCommon < liveText.length && firstText[liveCommon] === liveText[liveCommon])
+    liveCommon++
+  assert.ok(liveCommon / firstText.length > 0.8, `live common prefix ${liveCommon}/${firstText.length}`)
+  assert.equal(livePrompt.blocks.filter((b) => b.type === 'image').length, 12)
+
+  // The same stable-prefix plus newest-image result holds for sidecar replay.
+  write([...events, shot('shot-12')])
+  const second = readTranscript(f.home, session, f.sidecar)
+  const secondBlocks = second.messages.flatMap((m) => m.blocks)
+  assert.equal(secondBlocks.filter((b) => b.type === 'image').length, 12)
+  assert.equal(
+    secondBlocks.filter((b) => b.type === 'text' && b.text === '[Attachment omitted]').length,
+    1,
+  )
+  assert.ok(second.messages.at(-1)!.blocks.some((b) => b.type === 'image'))
+  for (let i = 0; i < 11; i++)
+    assert.ok(second.messages[2 + 2 * i]!.blocks.some((b) => b.type === 'image'), `shot-${i}`)
+  const secondPrompt = serialize(second, opts)
+  const secondText = secondPrompt.blocks.map((b) => (b.type === 'text' ? b.text : '')).join('')
+  let common = 0
+  while (common < firstText.length && common < secondText.length && firstText[common] === secondText[common])
+    common++
+  assert.ok(common / firstText.length > 0.8, `common prefix ${common}/${firstText.length}`)
+  assert.equal(secondPrompt.blocks.filter((b) => b.type === 'image').length, 12)
+})
+
+test('media data URLs with comma-bearing quoted parameters and JSON escaping are redacted', () => {
+  const media = 'SGVsbG8='
+  assert.equal(
+    redactMediaDataUrls(`x data:text/plain;charset=utf-8;name="a,b";base64,${media} y`),
+    'x [media omitted] y',
+  )
+  assert.equal(
+    redactMedia(`data:text/plain;charset=utf-8;name="a,b";base64,${media}`),
+    '[media omitted]',
+  )
+  assert.equal(redactMediaDataUrls(`data:text/plain;name="a, b";base64,${media}`), '[media omitted]')
+  // A comma between separate JSON strings is not a quoted MIME parameter.
+  assert.equal(
+    redactMediaDataUrls('["data:text/plain;foo=",";base64,SGVsbG8="]'),
+    '["data:text/plain;foo=",";base64,SGVsbG8="]',
+  )
+  const single = JSON.stringify({ url: `data:image/png;name="a,b";base64,${media}`, keep: 1 })
+  const singleOut = redactMediaDataUrls(single)
+  assert.equal(singleOut.includes(media), false)
+  assert.deepEqual(JSON.parse(singleOut), { url: '[media omitted]', keep: 1 })
+  assert.equal(redactMedia(`caption ${single}`).includes(media), false)
+})
+
+test('compound credential keys and auth headers redact beyond bounded prefix segments', () => {
+  const secret = 'synthetic-long-key-value'
+  const longDot = ['seg1', 'seg2', 'seg3', 'seg4', 'seg5', 'seg6', 'seg7', 'seg8', 'seg9', ['api', 'key'].join('_')].join('.')
+  const longDash = ['a'.repeat(40), ['api', 'key'].join('-')].join('-')
+  for (const key of [longDot, longDash]) {
+    assert.equal(secretKey.test(key), true, key)
+    for (const value of [secret, [secret], { value: secret }]) {
+      const out = redactCredentials(JSON.stringify({ [key]: value }))
+      assert.equal(out.includes(secret), false, key)
+      assert.deepEqual(JSON.parse(out), { [key]: '[REDACTED]' }, key)
+    }
+  }
+  const proxyAuth = ['X', 'Proxy', 'Authorization'].join('-')
+  const digest = ['6629', 'fae4'].join('')
+  assert.equal(
+    redactCredentials(`${proxyAuth}: Digest username="a", response="${digest}"`),
+    `${proxyAuth}: Digest [REDACTED]`,
+  )
+})
+
+test('escaped long compound credential containers stay valid and keep the surrounding payload', () => {
+  const secret = 'synthetic-escaped-long-secret'
+  const key = [
+    'seg1', 'seg2', 'seg3', 'seg4', 'seg5', 'seg6', 'seg7', 'seg8', 'seg9', ['api', 'key'].join('_'),
+  ].join('.')
+  for (const value of [secret, [secret], { value: secret, keep: 'kept' }]) {
+    const inner = JSON.stringify({ [key]: value, tail: 'KEEP' })
+    const outer = JSON.stringify({ payload: inner, keep: true })
+    const out = redactCredentials(outer)
+    assert.equal(out.includes(secret), false)
+    const parsed = JSON.parse(out) as { payload: string; keep: boolean }
+    assert.equal(parsed.keep, true)
+    assert.deepEqual(JSON.parse(parsed.payload), { [key]: '[REDACTED]', tail: 'KEEP' })
+  }
+})
+
+test('escaped JSON binary fields are redacted without breaking nested JSON', () => {
+  const inner = JSON.stringify({ base64: 'Q'.repeat(80), keep: 1 })
+  const outer = JSON.stringify({ payload: inner, keep: true })
+  const out = redactMedia(outer)
+  assert.equal(out.includes('Q'.repeat(80)), false)
+  const parsed = JSON.parse(out) as { payload: string; keep: boolean }
+  assert.equal(parsed.keep, true)
+  assert.deepEqual(JSON.parse(parsed.payload), { base64: '[media omitted]', keep: 1 })
+})
+
+test('quoted MIME parameters ending in commas and wrapped base64 payloads stay redacted', () => {
+  const media = 'SGVsbG8='
+  assert.equal(
+    redactMediaDataUrls(`x data:text/plain;foo="a,";base64,${media} y`),
+    'x [media omitted] y',
+  )
+  assert.equal(
+    redactMedia(`x data:text/plain;foo="a,b,";base64,${media} y`),
+    'x [media omitted] y',
+  )
+  const escaped = JSON.stringify({ url: `data:image/png;name="a,";base64,${media}`, keep: 1 })
+  assert.deepEqual(JSON.parse(redactMediaDataUrls(escaped)), { url: '[media omitted]', keep: 1 })
+  // A comma between separate JSON strings is still not a quoted MIME parameter.
+  assert.equal(
+    redactMediaDataUrls('["data:text/plain;foo=",";base64,SGVsbG8="]'),
+    '["data:text/plain;foo=",";base64,SGVsbG8="]',
+  )
+  assert.equal(redactMediaDataUrls('data:image/png;base64,AAAA\nBBBB'), '[media omitted]')
+  assert.equal(
+    redactMediaDataUrls(`data:image/png;base64,${'A'.repeat(76)}\r\n${'B'.repeat(24)}`),
+    '[media omitted]',
+  )
+  for (const next of ['done', 'true', 'code', '2024']) {
+    assert.equal(
+      redactMediaDataUrls(`data:image/png;base64,${png}\n${next}`),
+      `[media omitted]\n${next}`,
+    )
+  }
+  for (const next of [
+    'internationalization',
+    'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678',
+    'Done2026',
+    'ABCDEFGHIJKLMNOP',
+    'ThisIsALongSentenceWithoutSpaces',
+  ]) {
+    assert.equal(
+      redactMediaDataUrls(`data:image/png;base64,${png}\n${next}`),
+      `[media omitted]\n${next}`,
+    )
+  }
+  assert.equal(
+    redactMediaDataUrls(`data:image/png;base64,${'A'.repeat(76)}\nYQ==`),
+    '[media omitted]',
+  )
+  assert.equal(
+    redactMediaDataUrls(`data:image/png;base64,${'A'.repeat(76)}\nEEEE=`),
+    '[media omitted]',
+  )
+  assert.equal(
+    redactMediaDataUrls(`data:image/png;base64,${'A'.repeat(76)}\nabcd==`),
+    '[media omitted]',
+  )
+  assert.equal(
+    redactMediaDataUrls(`data:image/png;base64,${'A'.repeat(76)}\nabcdefghijkl`),
+    '[media omitted]\nabcdefghijkl',
+  )
+  assert.equal(
+    redactMediaDataUrls(`data:image/png;base64,${'A'.repeat(76)}\nresponsibilities`),
+    '[media omitted]\nresponsibilities',
+  )
+  assert.equal(
+    redactMediaDataUrls(`data:image/png;base64,${'A'.repeat(76)}\nabcdEF12`),
+    '[media omitted]',
+  )
+  assert.equal(
+    redactMediaDataUrls(`data:image/png;base64,${'A'.repeat(76)}\nabcdEF12ghi`),
+    '[media omitted]',
+  )
+  assert.equal(
+    redactMediaDataUrls(`data:image/png;base64,${'A'.repeat(40)}\n${'B'.repeat(40)}`),
+    `[media omitted]\n${'B'.repeat(40)}`,
+  )
+  assert.equal(
+    redactMediaDataUrls(`data:image/png;base64,${'A'.repeat(60)}\n${'B'.repeat(20)}=`),
+    '[media omitted]',
+  )
+  const pem = Array(4).fill('A'.repeat(64)).join('\n')
+  assert.equal(
+    redactMediaDataUrls(`data:image/png;base64,${'A'.repeat(92)}\n${pem}`),
+    `[media omitted]\n${pem}`,
+  )
+  // A credential line after a wrapped URL is not mistaken for a base64 tail.
+  assert.equal(
+    redactMediaDataUrls(`data:image/png;base64,${'A'.repeat(76)}\npassword="value"`),
+    '[media omitted]\npassword="value"',
+  )
+  for (const width of [40, 50, 58, 60, 100]) {
+    const lines = ['A', 'B', 'C', 'D'].map((ch) => ch.repeat(width)).join('\n')
+    assert.equal(
+      redactMediaDataUrls(`data:image/png;base64,${lines}\nNEXT=line`),
+      '[media omitted]\nNEXT=line',
+      `width ${width}`,
+    )
+  }
+  for (const next of ['done', 'true', 'code', 'done2026']) {
+    assert.equal(
+      redactMediaDataUrls(`data:image/png;base64,${'A'.repeat(76)}\n${next}`),
+      `[media omitted]\n${next}`,
+    )
+  }
+  assert.equal(
+    redactMediaDataUrls(`data:image/png;base64,${'A'.repeat(76)}\ncode\ntrue`),
+    '[media omitted]\ncode\ntrue',
+  )
+  const hash = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678'
+  assert.equal(
+    redactMediaDataUrls(`data:image/png;base64,${Array(3).fill('A'.repeat(76)).join('\n')}\n${hash}`),
+    `[media omitted]\n${hash}`,
+  )
+  // Prose and key=value lines after a wrapped payload are not swallowed.
+  assert.equal(
+    redactMediaDataUrls(`data:image/png;base64,${media}\nNext line prose`),
+    '[media omitted]\nNext line prose',
+  )
+  assert.equal(
+    redactMediaDataUrls(`data:image/png;base64,${media}\npassword="value"`),
+    '[media omitted]\npassword="value"',
+  )
+})
+
+test('image payloads under unconsumed JSON keys are redacted from text fallback', (t) => {
+  const f = paths(t)
+  const output =
+    `{"files":[{"path":"src/a.ts","text":"keep"}],"big":12345678901234567890,` +
+    `"_meta":{"keep":true},"shot":{"type":"image","mimeType":"image/png","data":"${png}"}}`
+  writeFileSync(
+    f.sidecar,
+    [
+      JSON.stringify(hook('UserPromptSubmit', { prompt: 'inspect' })),
+      JSON.stringify(
+        hook('PostToolUse', { tool_use_id: 'call-shot', tool_name: 'Browser', tool_input: {}, tool_response: output }),
+      ),
+    ].join('\n') + '\n',
+  )
+  const blocks = readTranscript(f.home, session, f.sidecar).messages.flatMap((message) => message.blocks)
+  const result = blocks.find((block) => block.type === 'result' && block.callID === 'call-shot')
+  assert.ok(result && result.type === 'result')
+  assert.equal(result.output.includes(png), false)
+  assert.ok(result.output.includes('"data":"[media omitted]"'))
+  assert.ok(result.output.includes('src/a.ts'))
+  assert.ok(result.output.includes('12345678901234567890'))
+  assert.ok(result.output.includes('"_meta":{"keep":true}'))
+  assert.equal(blocks.filter((block) => block.type === 'image').length, 0)
+})
+
+test('hidden image fallback keeps ordinary data on other holders and redacts credentials', (t) => {
+  const f = paths(t)
+  const token = ['Zq7-', 'PLACE', '-HOLDER-x9'].join('')
+  const auth = 'Author' + 'ization'
+  const long = 'x'.repeat(5000)
+  const output =
+    `{"shot":{"type":"image","mimeType":"image/png","data":"${png}"},` +
+    `"payload":{"data":"${long}","note":"keep"},` +
+    `"log":"${auth}: Bearer ${token}","link":"data:text/plain;base64,SGVsbG8="}`
+  const hookEvent = hook('PostToolUse', {
+    tool_use_id: 'call-hidden',
+    tool_name: 'Browser',
+    tool_input: {},
+    tool_response: output,
+  })
+  writeFileSync(f.sidecar, JSON.stringify(hookEvent) + '\n')
+  const live = readTranscript(f.home, session, join(f.home, 'missing.jsonl'), hookEvent)
+    .messages.flatMap((message) => message.blocks)
+    .find((block) => block.type === 'result' && block.callID === 'call-hidden')
+  assert.ok(live && live.type === 'result')
+  assert.equal(live.output.includes(png), false)
+  assert.ok(live.output.includes(long))
+  assert.ok(live.output.includes('"note":"keep"'))
+  assert.equal(live.output.includes(token), false)
+  assert.equal(live.output.includes('data:text/plain;base64'), false)
+  assert.ok(live.output.includes('"Authorization: Bearer [REDACTED]"'))
+
+  for (const variant of [
+    `{"files":[{"path":"src/a.ts"}],"thumb":{"mimeType":"image/png","data":"${png}"}}`,
+    `{"thumb":{"mediaType":"image/png","data":"${png}"}}`,
+    `{"shot":{"type":"image","\\u0064ata":"${png}"}}`,
+  ]) {
+    const event = hook('PostToolUse', {
+      tool_use_id: 'call-variant',
+      tool_name: 'Browser',
+      tool_input: {},
+      tool_response: variant,
+    })
+    const out = readTranscript(f.home, session, join(f.home, 'missing.jsonl'), event)
+      .messages.flatMap((message) => message.blocks)
+      .find((block) => block.type === 'result' && block.callID === 'call-variant')
+    assert.ok(out && out.type === 'result', variant)
+    assert.equal(out.output.includes(png), false, variant)
+    assert.ok(out.output.includes('[media omitted]'), variant)
+  }
+})
+
+test('failed image slots are backfilled from the newest omitted screenshot', (t) => {
+  const f = paths(t)
+  const shot = (id: string, data: string) =>
+    hook('PostToolUse', {
+      tool_use_id: id,
+      tool_name: 'Browser',
+      tool_input: {},
+      tool_response: { content: [{ type: 'image', mimeType: 'image/png', data }] },
+    })
+  const events: Hook[] = [hook('UserPromptSubmit', { prompt: 'Review all screenshots.' })]
+  events.push(shot('bad', 'data:image/png;base64,AAAA'))
+  for (let i = 1; i <= 12; i++) events.push(shot(`shot-${i}`, png))
+  writeFileSync(f.sidecar, events.map((event) => JSON.stringify(event)).join('\n') + '\n')
+  const data = readTranscript(f.home, session, f.sidecar)
+  const blocks = data.messages.flatMap((message) => message.blocks)
+  const images = blocks.filter((block) => block.type === 'image')
+  assert.equal(images.length, 12)
+  assert.ok(images.every((image) => image.type === 'image' && image.mime === 'image/png' && image.data === png))
+  const omitted = blocks.filter((block) => block.type === 'text' && block.text === '[Attachment omitted]')
+  assert.equal(omitted.length, 1)
+  const oldest = data.messages.find((message) =>
+    message.blocks.some((block) => block.type === 'result' && block.callID === 'bad'),
+  )
+  assert.ok(oldest?.blocks.some((block) => block.type === 'text' && block.text === '[Attachment omitted]'))
+  const backfilled = data.messages.find((message) =>
+    message.blocks.some((block) => block.type === 'result' && block.callID === 'shot-11'),
+  )
+  assert.ok(backfilled?.blocks.some((block) => block.type === 'image' && block.data === png))
+  assert.ok(data.messages.at(-1)?.blocks.some((block) => block.type === 'image' && block.data === png))
 })

@@ -1,8 +1,11 @@
-import { win32 } from 'node:path'
 import type { SpawnOptions } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { realpathSync } from 'node:fs'
+import { dirname, win32 } from 'node:path'
 import { attach, type descriptor, pageSocket } from './loader.ts'
+import type { Snapshot } from './procfs.ts'
 
+export type { Snapshot }
 type Bridge = ReturnType<typeof descriptor>
 
 // The long-running loader owns subsequent windows. Confirm one successful
@@ -33,16 +36,15 @@ export async function connectWorkspace(
 }
 
 const port = 9335
-const manualExit = 'Save your work, fully exit ZCode manually (including the tray), then run start-advisor.cmd again.'
+const linux = process.platform === 'linux'
+const manualExit = `Save your work, fully exit ZCode manually (including the tray), then run start-advisor.${
+  linux ? 'sh' : 'cmd'
+} again.`
 const service = 'Install or enable ZCode Advisor, open a local workspace and check that the Advisor MCP service is running. If multiple copies are active, select one with ZCODE_PLUGIN_DATA.'
-
-export type Snapshot = {
-  desktop: { pid: number; path: string | null }[]
-  listeners: { pid: number; address: string; port: number }[]
-}
 
 type Runtime = {
   env: NodeJS.ProcessEnv
+  programs: () => (string | undefined)[]
   trustedFile: (path: string) => boolean
   inspect: () => Promise<Snapshot>
   start: (file: string, args: string[], options: SpawnOptions) => Promise<void>
@@ -60,12 +62,53 @@ export function program(root: string | undefined, ...parts: string[]) {
   return win32.join(root, ...parts)
 }
 
+// Linux packages keep the Desktop under /opt and link the same binary into the system path.
+const locations = ['/opt/ZCode/zcode', '/usr/bin/zcode', '/usr/sbin/zcode']
+export function programs(
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+  fixed: string[] = locations,
+): (string | undefined)[] {
+  if (platform === 'win32')
+    return [
+      program(env.LOCALAPPDATA, 'Programs', 'ZCode', 'ZCode.exe'),
+      program(env.ProgramFiles, 'ZCode', 'ZCode.exe'),
+    ]
+  if (platform !== 'linux') return []
+  // Only a package manager's link is followed. The caller still trusts the resolved file itself.
+  return [
+    ...new Set(
+      fixed.flatMap((file) => {
+        try {
+          return [realpathSync.native(file)]
+        } catch {
+          return []
+        }
+      }),
+    ),
+  ]
+}
+
+// Only Windows x64 and Linux x64 are supported packages.
+export function platformGate(platform: NodeJS.Platform, arch: string) {
+  if (platform === 'win32')
+    return arch === 'x64' ? undefined : 'Use Windows x64 with x64 Node.js, or use the Advisor sidebar.'
+  if (platform === 'linux')
+    return arch === 'x64' ? undefined : 'Use Linux x64 with x64 Node.js, or use the Advisor sidebar.'
+  return 'Use Windows x64 or Linux x64 with x64 Node.js, or use the Advisor sidebar.'
+}
+
+// Only Windows compares paths without regard to case.
+function same(a: string, b: string) {
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
+}
+
 function trustedPort(state: Snapshot, files: string[], ports: number[]) {
   return ports.find((candidate) => {
     const bound = state.listeners.filter((entry) => entry.port === candidate)
-    if (bound.length !== 1 || bound[0].address !== '127.0.0.1') return false
+    if (bound.length !== 1 || bound[0]!.address !== '127.0.0.1') return false
     return state.desktop.some(({ pid, path }) =>
-      pid > 0 && pid === bound[0].pid && !!path && files.some((file) => file.toLowerCase() === path.toLowerCase()),
+      pid > 0 && pid === bound[0]!.pid && !!path && files.some((file) => same(file, path)),
     )
   })
 }
@@ -76,11 +119,11 @@ export async function launch(io: Runtime): Promise<string | undefined> {
   const { env } = io
   if (env.ZCODE_ADVISOR_COMPOSER === '0')
     return 'Composer is disabled. Remove ZCODE_ADVISOR_COMPOSER=0 for this launch or use the Advisor sidebar.'
-  const files = [
-    program(env.LOCALAPPDATA, 'Programs', 'ZCode', 'ZCode.exe'),
-    program(env.ProgramFiles, 'ZCode', 'ZCode.exe'),
-  ].filter((file): file is string => !!file && io.trustedFile(file))
-  if (!files.length) return 'Install ZCode Desktop in LocalAppData\\Programs\\ZCode or Program Files\\ZCode, or use the Advisor sidebar.'
+  const files = io.programs().filter((file): file is string => !!file && io.trustedFile(file))
+  if (!files.length)
+    return linux
+      ? 'Install ZCode Desktop in /opt/ZCode, or use the Advisor sidebar.'
+      : 'Install ZCode Desktop in LocalAppData\\Programs\\ZCode or Program Files\\ZCode, or use the Advisor sidebar.'
 
   const ports = [port, 9333]
   const configured = env.ZCODEPRO_CDP_PORT
@@ -100,7 +143,9 @@ export async function launch(io: Runtime): Promise<string | undefined> {
     try {
       state = await io.inspect()
     } catch {
-      return 'Cannot verify ZCode processes and local TCP listeners. Check PowerShell and Windows CIM access or use the Advisor sidebar.'
+      return linux
+        ? 'Cannot verify ZCode processes and local TCP listeners. Check /proc access or use the Advisor sidebar.'
+        : 'Cannot verify ZCode processes and local TCP listeners. Check PowerShell and Windows CIM access or use the Advisor sidebar.'
     }
     const target = trustedPort(state, files, started ? [port] : ports)
     if (target) {
@@ -114,7 +159,12 @@ export async function launch(io: Runtime): Promise<string | undefined> {
     } else if (state.listeners.some((entry) => entry.port === port)) {
       return `Port ${port} is not exclusively bound to a trusted ZCode on 127.0.0.1. Check the port manually or use the Advisor sidebar.`
     } else if (first) {
-      if (state.desktop.length) return `ZCode is already running without a verified local debugger. ${manualExit}`
+      if (state.desktop.length) {
+        const running = linux
+          ? 'A ZCode binary is already running without a verified local debugger.'
+          : 'ZCode is already running without a verified local debugger.'
+        return `${running} ${manualExit}`
+      }
       const childEnv = { ...env }
       // Windows environment keys are case-insensitive, even when the copied JS object is not.
       for (const name of Object.keys(childEnv))
@@ -122,7 +172,7 @@ export async function launch(io: Runtime): Promise<string | undefined> {
       childEnv.ZCODEPRO_CDP_PORT = String(port)
       try {
         await io.start(files[0], ['--remote-debugging-address=127.0.0.1', `--remote-debugging-port=${port}`], {
-          cwd: win32.dirname(files[0]), env: childEnv, shell: false, detached: true, stdio: 'ignore',
+          cwd: dirname(files[0]), env: childEnv, shell: false, detached: true, stdio: 'ignore',
         })
       } catch {
         return 'Could not start ZCode Desktop. Check the installation and permissions or use the Advisor sidebar.'

@@ -4,12 +4,16 @@ import { homedir } from 'node:os'
 import { dirname } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
-import { connectWorkspace, launch, program, type Snapshot } from './launch.ts'
+import { connectWorkspace, launch, platformGate, program, programs, type Snapshot } from './launch.ts'
 import { descriptor } from './loader.ts'
+import { snapshot } from './procfs.ts'
+
+const windows = process.platform === 'win32'
 
 function trustedFile(path: string) {
   try {
-    return lstatSync(path).isFile() && realpathSync.native(path).toLowerCase() === path.toLowerCase()
+    const real = realpathSync.native(path)
+    return lstatSync(path).isFile() && (windows ? real.toLowerCase() === path.toLowerCase() : real === path)
   } catch {
     return false
   }
@@ -17,7 +21,7 @@ function trustedFile(path: string) {
 
 // Static, read-only CIM queries. No path, command-line argument or user text is
 // interpolated into PowerShell. A listener's self-reported CDP metadata is not proof of ownership.
-const snapshot = `
+const inventory = `
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $ports = @(9335, 9333, [int]$env:ZCODEPRO_CDP_PORT)
@@ -30,13 +34,19 @@ $listeners = @(Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_Net
 `
 
 async function inspect(): Promise<Snapshot> {
+  if (!windows) {
+    const ports = [9335, 9333]
+    const configured = Number(process.env.ZCODEPRO_CDP_PORT)
+    if (Number.isInteger(configured)) ports.push(configured)
+    return snapshot(ports)
+  }
   const shell = [
     program(process.env.ProgramFiles, 'PowerShell', '7', 'pwsh.exe'),
     // Windows also ships the CIM cmdlets with its inbox Windows PowerShell.
     program(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
   ].find((file) => file && trustedFile(file))
   if (!shell) throw Error('Missing PowerShell')
-  const { stdout } = await promisify(execFile)(shell, ['-NoProfile', '-NonInteractive', '-Command', snapshot], {
+  const { stdout } = await promisify(execFile)(shell, ['-NoProfile', '-NonInteractive', '-Command', inventory], {
     cwd: dirname(shell), shell: false, windowsHide: true, timeout: 8000,
   })
   const state = JSON.parse(stdout)
@@ -47,7 +57,8 @@ async function inspect(): Promise<Snapshot> {
 async function main() {
   const [major, minor] = process.versions.node.split('.').map(Number)
   if (major < 22 || (major === 22 && minor < 16)) return 'Install Node.js 22.16 or newer and restart this launcher.'
-  if (process.platform !== 'win32' || process.arch !== 'x64') return 'Use Windows x64 with x64 Node.js, or use the Advisor sidebar.'
+  const unsupported = platformGate(process.platform, process.arch)
+  if (unsupported) return unsupported
   let script: string
   try {
     script = readFileSync(new URL('./extension.js', import.meta.url), 'utf8')
@@ -58,6 +69,7 @@ async function main() {
   let previous = ''
   return launch({
     env: process.env,
+    programs: () => programs(process.platform, process.env),
     trustedFile,
     inspect,
     start(file, args, options) {

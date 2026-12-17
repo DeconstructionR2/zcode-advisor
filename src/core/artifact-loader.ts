@@ -5,7 +5,7 @@ import type { Block } from './types.ts'
 const MAX_IMAGE = 5 * 1024 * 1024
 export const MAX_ENCODED = 4 * Math.ceil(MAX_IMAGE / 3) + 128
 const MAX_TOTAL = 16 * 1024 * 1024
-const MAX_IMAGES = 12
+export const MAX_IMAGES = 12
 
 function imageType(bytes: Buffer): string | undefined {
   if (bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) return 'image/png'
@@ -54,7 +54,7 @@ function readBounded(path: string): Buffer | undefined {
   }
 }
 
-/** One lookup index and decoded-byte budget per transcript. Call newest first. */
+/** One lookup index and decoded-byte budget per transcript. Caller chooses stabilization order. */
 export function artifactLoader(home: string, session: string) {
   const root = join(home, 'cli', 'artifacts')
   let files: Map<string, string> | undefined

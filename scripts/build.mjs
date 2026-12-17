@@ -54,6 +54,7 @@ writeFileSync(
 )
 
 copyFileSync('widget/start-advisor.cmd', 'dist/start-advisor.cmd')
+copyFileSync('widget/start-advisor.sh', 'dist/start-advisor.sh')
 
 // Marketplace installs copy the whole tree. Stage a positive list, never the checkout.
 const stage = 'dist/marketplace'
@@ -73,6 +74,7 @@ for (const path of [
   'dist/zcode-pro.mjs',
   'dist/standalone.mjs',
   'dist/start-advisor.cmd',
+  'dist/start-advisor.sh',
   'dist/extension.js',
 ]) {
   mkdirSync(join(stage, dirname(path)), { recursive: true })

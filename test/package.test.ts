@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { JSDOM } from 'jsdom'
 import { randomBytes } from 'node:crypto'
@@ -54,8 +54,19 @@ test('distribution: metadata, discoverable commands/hooks, exact official matche
     'zcode-pro.mjs',
     'standalone.mjs',
     'start-advisor.cmd',
+    'start-advisor.sh',
   ])
     assert.ok(existsSync(join(root, 'dist', file)))
+  // Only a Windows build ships the native relay. Elsewhere every hook is the Node CLI.
+  assert.equal(existsSync(join(root, 'dist/relay.exe')), process.platform === 'win32')
+  if (process.platform !== 'win32') {
+    for (const name of Object.keys(hooks))
+      assert.deepEqual(
+        [hooks[name][0].hooks[0].command, hooks[name][0].hooks[0].args],
+        ['node', ['--disable-warning=ExperimentalWarning', '${ZCODE_PLUGIN_ROOT}/dist/hook.mjs']],
+      )
+    assert.ok(statSync(join(root, 'dist/start-advisor.sh')).mode & 0o111)
+  }
 })
 
 test('extension installs once, calls scoped API and updates busy/active UI on streamed frames', async (t) => {

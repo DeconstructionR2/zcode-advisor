@@ -2,7 +2,16 @@
 // leaf so both configuration and transcript projection can import it without
 // adding cycles.
 
-const KEYS = String.raw`api[_-]?key|access[_-]?token|proxy[_-]?authorization|authorization|password|frame_id`
+// Key names may carry a bounded prefix/compound segment such as x-api-key,
+// x-goog-api-key or openai_api_key. The bounded prefix keeps text matching
+// linear while binding the whole key name instead of starting mid-key.
+const KEY_PREFIX = String.raw`(?:[A-Za-z0-9]{1,32}[._-]){0,8}`
+const CREDENTIAL_KEYS = String.raw`api[_-]?key|access[_-]?token|proxy[_-]?authorization|authorization|password|frame_id|image_ref`
+const KEYS = String.raw`${KEY_PREFIX}(?:${CREDENTIAL_KEYS})`
+const AUTH_KEYS = String.raw`${KEY_PREFIX}(?:proxy[_-]?authorization|authorization)`
+// Structured field names are matched in full without an arbitrary prefix
+// segment cap; the anchored pattern stays linear on long property names.
+export const secretKey = new RegExp(String.raw`^(?:[A-Za-z0-9._-]*[._-])?(?:${CREDENTIAL_KEYS})$`, 'i')
 // Only a listed name is a scheme: Bearer and the like carry one token after
 // them, a parameterized scheme carries the rest of its line or enclosing
 // quoted string. Any other word after an Authorization key may be the
@@ -36,7 +45,7 @@ const BARE = String.raw`(?:[^\s,"'\`}\\]|\\\\|\\(?![\"'\\]))+`
 const BOUNDARY = String.raw`(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))`
 
 const digestHead = new RegExp(
-  String.raw`${BOUNDARY}(?<prefix>(?<open>\\?["']?)(?:proxy[_-]?authorization|authorization)(?<close>\\?["']?)\s*[:=]\s*)(?:(?<quoted>${quoted()})|(?<unclosed>${UNCLOSED})|(?<scheme>${PARAMETERIZED}\s+))`,
+  String.raw`${BOUNDARY}(?<prefix>(?<open>\\?["']?)(?:${AUTH_KEYS})(?<close>\\?["']?)\s*[:=]\s*)(?:(?<quoted>${quoted()})|(?<unclosed>${UNCLOSED})|(?<scheme>${PARAMETERIZED}\s+))`,
   'gi',
 )
 const namedHead = new RegExp(
@@ -410,8 +419,10 @@ function redactNamed(text: string): string {
       copied = namedHead.lastIndex = valStart + u[0].length
       continue
     }
-    if (isJsonProp && (text[valStart] === '{' || text[valStart] === '[')) {
-      const escaped = open === '\\"'
+    if (text[valStart] === '{' || text[valStart] === '[') {
+      // A key matched mid-name can still sit inside an escaped JSON string; its
+      // closing quote is escaped even when the opening quote was not captured.
+      const escaped = open === '\\"' || close === '\\"'
       const scanned = scanJsonContainer(text, valStart, escaped, multiLineBudget)
       multiLineBudget = Math.max(0, multiLineBudget - scanned.spent)
       const valEnd =
@@ -420,7 +431,10 @@ function redactNamed(text: string): string {
           : escaped
             ? scanQuotedEnd(text, valStart, '"', false)
             : lineEnd(text, valStart)
-      out += text.slice(copied, match.index) + `${prefix}${open}[REDACTED]${open}`
+      const valueQuote = open === close ? open : !open ? close : ''
+      out +=
+        text.slice(copied, match.index) +
+        (valueQuote ? `${prefix}${valueQuote}[REDACTED]${valueQuote}` : `${prefix}[REDACTED]`)
       copied = namedHead.lastIndex = valEnd
       continue
     }
@@ -492,15 +506,109 @@ export function redactCredentials(text: string): string {
 const dataUrlStart = /data:/gi
 const dataUrlType = /[\w.+/-]+/y
 const dataUrlParam =
-  /;[\w.+-]+=(?:"(?:[^"\\\r\n,]|\\[^,\r\n])*"|\\"(?:[^"\\\r\n,]|\\\\\\\\|\\\\\\"|\\\\(?![\\"\r\n,])|\\[^"\\\r\n,])*\\"|[^;\s,"'<>)]+)/y
+  /;[\w.+-]+=(?:"(?!,+")(?:[^"\\\r\n]|\\[^,\r\n])*"|\\"(?!(?:,)+\\")(?:[^"\\\r\n]|\\\\\\\\|\\\\\\"|\\\\(?![\\"\r\n,])|\\[^\\\r\n,])*\\"|[^;\s,"'<>)]+)/y
 const dataUrlBase64 = /;base64,/iy
 const dataUrlPayload = /(?:[^\s"'<>\)\\]|\\\\|\\(?![\"'\\]))*/y
+const base64Char = /[A-Za-z0-9+/]/
+const payloadDelimiter = /["'<>)\]},;]/
 
 // Run a sticky pattern at one offset; -1 when it does not match there.
 function reach(pattern: RegExp, text: string, at: number): number {
   pattern.lastIndex = at
   const match = text.match(pattern)
   return match ? at + match[0].length : -1
+}
+
+// Follow newline-wrapped base64 lines until the payload is no longer a valid
+// wrapped line. Only accept a run when the accumulated length is valid base64,
+// so prose or key=value text after a data URL is not swallowed.
+function wrappedLine(text: string, at: number) {
+  let next = at
+  if (text[next] === '\r' && text[next + 1] === '\n') next += 2
+  else if (text[next] === '\n') next += 1
+  else return
+  const lineStart = next
+  while (next < text.length && base64Char.test(text[next]!)) next++
+  let padding = 0
+  while (text[next] === '=' && padding < 2) {
+    next++
+    padding++
+  }
+  const length = next - lineStart
+  if (length < 4) return
+  const after = text[next]
+  if (after !== undefined && after !== '\r' && after !== '\n' && !payloadDelimiter.test(after)) return
+  return { end: next, length, padding, after, line: text.slice(lineStart, next) }
+}
+function wrapSignal(line: string, length: number, padding: number): boolean {
+  if (length < 8) return false
+  if (!padding && length >= 20 && /^[A-Z]+$/.test(line)) return true
+  if (!/[A-Z+/]/.test(line)) return false
+  return length >= 40 || /[0-9+/]/.test(line)
+}
+function wrappedPayloadEnd(text: string, start: number, end: number): number {
+  const firstLength = end - start
+  const lineEndAt = (after: string | undefined) =>
+    after === undefined || after === '\r' || after === '\n'
+  // Standard MIME wrapping (76 columns, or another 8-column multiple at least
+  // 64 wide) uses its own line rules. Other widths need either multiple
+  // continuation lines consistent with the first width, or a single padded tail.
+  const standardWrap = firstLength === 76 || (firstLength >= 64 && firstLength % 8 === 0)
+  let mode: 'standard' | 'short' | 'multi' | 'tail' | 'none' = 'none'
+  if (text.slice(start, end).endsWith('=')) mode = 'none'
+  else if (standardWrap) mode = 'standard'
+  else if (firstLength < 8) mode = 'short'
+  else {
+    const first = wrappedLine(text, end)
+    if (first) {
+      const second = wrappedLine(text, first.end)
+      if (second) mode = 'multi'
+      else if (
+        first.length <= firstLength &&
+        firstLength >= 20 &&
+        first.padding > 0 &&
+        lineEndAt(first.after)
+      )
+        mode = 'tail'
+    }
+  }
+  if (mode === 'none') return end
+  let total = firstLength
+  let cursor = end
+  let accepted = end
+  for (;;) {
+    const entry = wrappedLine(text, cursor)
+    if (!entry) break
+    const { line, length, padding, after, end: next } = entry
+    total += length
+    if (padding) {
+      const body = length - padding
+      const validPad = (padding === 1 && body % 4 === 3) || (padding === 2 && body % 4 === 2)
+      if (
+        (validPad && total % 4 === 0) ||
+        ((mode === 'standard' || mode === 'multi' || mode === 'tail') && lineEndAt(after))
+      )
+        accepted = next
+      break
+    }
+    if (mode === 'standard') {
+      if (length !== firstLength && !wrapSignal(line, length, padding)) break
+    } else if (mode === 'multi') {
+      if (length !== firstLength) {
+        // A shorter tail must be the last base64 line; otherwise this is not
+        // a wrapped payload but a run of unrelated base64-looking text lines.
+        if (wrappedLine(text, next) || total % 4 !== 0) break
+      }
+    } else if (mode === 'short') {
+      if (!(length < 8 && /[A-Z+/=]/.test(line))) break
+    } else if (mode === 'tail') {
+      break
+    }
+    if (total % 4 === 0 || mode === 'standard') accepted = next
+    cursor = next
+    if (after !== '\r' && after !== '\n') break
+  }
+  return accepted
 }
 
 // One forward scan. Parameter chains form a deterministic graph: when a chain
@@ -533,9 +641,15 @@ export function redactMediaDataUrls(text: string): string {
       if (firstQuoted >= 0) (visited ??= []).push(end)
       end = at
     }
-    if (!dead?.has(end) && reach(dataUrlBase64, text, end) >= 0) {
+    const payloadStart = dead?.has(end) ? -1 : reach(dataUrlBase64, text, end)
+    if (payloadStart >= 0) {
+      const payloadEnd = wrappedPayloadEnd(
+        text,
+        payloadStart,
+        reach(dataUrlPayload, text, payloadStart),
+      )
       out += text.slice(copied, start) + '[media omitted]'
-      copied = from = reach(dataUrlPayload, text, end + 8)
+      copied = from = payloadEnd
     } else if (firstQuoted >= 0) {
       dead ??= new Set()
       if (visited) for (const pos of visited) dead.add(pos)
@@ -546,4 +660,20 @@ export function redactMediaDataUrls(text: string): string {
     else from = Math.max(start + 5, end - 4)
   }
   return copied ? out + text.slice(copied) : text
+}
+
+const jsonBinary =
+  /("(?:base64|blob|dataUrl)"\s*:\s*")(?:[A-Za-z0-9+/]{64,}={0,2}|[^"]{4096,})"/gi
+// The same field inside an escaped JSON string (for example a nested payload
+// stored as a string) carries a backslash run before its quotes.
+const escapedJsonBinary =
+  /(\\+"(?:base64|blob|dataUrl)\\+"\s*:\s*\\+")(?:[A-Za-z0-9+/]{64,}={0,2}|(?:[^"\\\r\n]|\\.){4096,})(\\+")/gi
+
+// Shared media cleanup for prompts, sidecar records and audit originals: base64
+// data URLs plus long encoded JSON binary fields. Structured screenshots use
+// separate raw base64 fields and are not matched here.
+export function redactMedia(text: string): string {
+  return redactMediaDataUrls(text)
+    .replace(jsonBinary, '$1[media omitted]"')
+    .replace(escapedJsonBinary, '$1[media omitted]$2')
 }
