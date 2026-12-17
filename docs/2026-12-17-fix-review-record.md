@@ -68,3 +68,12 @@
 - 额度恢复后，从停止点重新发起针对剩余低风险/未确认项与未展开的 14 份报告的独立复核；不要直接把本轮停止快照当作全量通过。
 - 在 Windows 环境运行完整测试，覆盖当前 Linux 主机跳过的 9 项用例。
 - Linux 桌面侧栏 9335 冷启动路径仍需在真实 ZCode Desktop 环境补一次端到端验证。
+
+## 推送后 CI 发现与补修（2026-12-17）
+
+- 批次以 `258dfc8` 推送后触发 CI run 49981319234，`test-linux-x64` 与 `test-win-x64`（均 Node 22）同挂一个用例：`sidecar media sanitization matches live reader decisions and keeps only decodable payloads`（`test/hooks.test.ts:3214`），其余 315 通过、9 跳过；本地开发机（Node v26.3.0）当时全绿，属运行时版本差异掩盖。
+- 根因：该用例以 8000 层嵌套 `tool_input` 验证「深输入不得使 `record()` 失败或丢行」。二轮加固已把 `sanitizePlain` 改为迭代式，但清洗结果原样保留全深嵌套，`record()` 末尾的原生 `JSON.stringify` 在 Node 22 的 V8 上仍抛 `RangeError: Maximum call stack size exceeded`。这是「停止时遗留项」第 4 条的另一半——遗留记录只覆盖清洗器本身，序列化半段（stringify/parse）当时未被覆盖。该缺陷在批次推送前即存在于 Node 22 环境（旧递归版清洗器同样挂），本批次新增的回归测试将其暴露到 CI。
+- 复现：nvm 安装 Node v22.24.0 本地实测 `test/hooks.test.ts` 91/92，仅该用例失败，与 CI 同因同位。
+- 修复（经用户确认）：`sanitizePlain` 迭代循环加入深度计数，容器嵌套达 200 层即以 `[depth omitted]` 截断子树。`sanitizeMedia` 递归超 64 层即委托 `sanitizePlain`，`sanitizeText` 结构化媒体比较亦复用其输出，因此 `record()` 与 `sanitizeText` 两处 `JSON.stringify` 及回放侧 `JSON.parse` 的嵌套深度全部有界；合法载荷（远浅于 200 层）输出逐字节不变。
+- 验证：Node v22.24.0 与 v26.3.0 双版本全量门禁通过——typecheck 0 错、build 通过、`npm test` 双版本均为 325 项 / 316 通过 / 9 跳过 / 0 失败。
+- 遗留清单第 4 条就此关闭。CI 复跑结论见仓库 Actions（本节随补修提交推送）。

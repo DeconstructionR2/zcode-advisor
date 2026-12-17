@@ -271,21 +271,28 @@ function sanitizeMedia(
 function sanitizePlain(value: unknown, clean: Clean, redactBinaries = false): unknown {
   if (typeof value === 'string') return clean(value)
   if (!value || typeof value !== 'object') return value
+  // JSON.stringify/JSON.parse recursion dies past a few thousand levels on
+  // older V8; cap copies far below that so record() can always serialize.
+  const plainDepthLimit = 200
   const root: Container = Array.isArray(value) ? [] : {}
-  const stack: { from: Container; to: Container }[] = [
-    { from: value as Container, to: root },
+  const stack: { from: Container; to: Container; depth: number }[] = [
+    { from: value as Container, to: root, depth: 0 },
   ]
   while (stack.length) {
-    const { from, to } = stack.pop()!
+    const { from, to, depth } = stack.pop()!
     if (Array.isArray(from)) {
       const target = to as unknown[]
       for (let i = 0; i < from.length; i++) {
         const child = from[i]
         if (typeof child === 'string') target[i] = clean(child)
         else if (child && typeof child === 'object') {
+          if (depth >= plainDepthLimit) {
+            target[i] = '[depth omitted]'
+            continue
+          }
           const next: Container = Array.isArray(child) ? [] : {}
           target[i] = next
-          stack.push({ from: child as Container, to: next })
+          stack.push({ from: child as Container, to: next, depth: depth + 1 })
         } else target[i] = child
       }
     } else {
@@ -306,9 +313,13 @@ function sanitizePlain(value: unknown, clean: Clean, redactBinaries = false): un
         }
         if (typeof child === 'string') setValue(target, key, clean(child))
         else if (child && typeof child === 'object') {
+          if (depth >= plainDepthLimit) {
+            setValue(target, key, '[depth omitted]')
+            continue
+          }
           const next: Container = Array.isArray(child) ? [] : {}
           setValue(target, key, next)
-          stack.push({ from: child as Container, to: next })
+          stack.push({ from: child as Container, to: next, depth: depth + 1 })
         } else setValue(target, key, child)
       }
     }
