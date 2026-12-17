@@ -76,4 +76,6 @@
 - 复现：nvm 安装 Node v22.24.0 本地实测 `test/hooks.test.ts` 91/92，仅该用例失败，与 CI 同因同位。
 - 修复（经用户确认）：`sanitizePlain` 迭代循环加入深度计数，容器嵌套达 200 层即以 `[depth omitted]` 截断子树。`sanitizeMedia` 递归超 64 层即委托 `sanitizePlain`，`sanitizeText` 结构化媒体比较亦复用其输出，因此 `record()` 与 `sanitizeText` 两处 `JSON.stringify` 及回放侧 `JSON.parse` 的嵌套深度全部有界；合法载荷（远浅于 200 层）输出逐字节不变。
 - 验证：Node v22.24.0 与 v26.3.0 双版本全量门禁通过——typecheck 0 错、build 通过、`npm test` 双版本均为 325 项 / 316 通过 / 9 跳过 / 0 失败。
-- 遗留清单第 4 条就此关闭。CI 复跑结论见仓库 Actions（本节随补修提交推送）。
+- 遗留清单第 4 条就此关闭。CI 复跑 run 49982493627 已出结论 success，main 转绿。
+
+后续独立复核的交接入口见 `docs/2026-12-17-review-resume-brief.md`。
