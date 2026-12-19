@@ -5,6 +5,7 @@ import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, w
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { connectWorkspace, launch, platformGate, programs, type Snapshot } from '../widget/launch.ts'
+import { validInstall } from '../widget/procfs.ts'
 
 type Runtime = Parameters<typeof launch>[0]
 const linux = process.platform === 'linux'
@@ -315,4 +316,33 @@ test('Linux shell wrapper handles spaces and metacharacters, missing Node, old N
   assert.equal(shadowed.status, 0, shadowed.stderr + shadowed.stdout)
   assert.match(shadowed.stdout, /isolated 2/)
   assert.doesNotMatch(shadowed.stdout, /wrong copy/)
+  // Invoking through a symlink resolves the real package directory next to standalone.mjs.
+  const linkDir = join(cwd, 'links')
+  mkdirSync(linkDir)
+  const linkPath = join(linkDir, 'start-advisor')
+  symlinkSync(join(cwd, 'start-advisor.sh'), linkPath)
+  const viaLink = spawnSync(linkPath, [], {
+    cwd: linkDir,
+    env: { PATH: `/bin${delimiter}${dirname(process.execPath)}`, HOME: cwd },
+    encoding: 'utf8',
+    timeout: 8000,
+  })
+  assert.equal(viaLink.status, 0, viaLink.stderr + viaLink.stdout)
+  assert.match(viaLink.stdout, /isolated 2/)
+})
+
+test('standalone install check requires resources/app.asar next to the resolved executable', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'advisor-install-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const bareDir = join(root, 'bare')
+  mkdirSync(bareDir)
+  const bareExe = join(bareDir, 'zcode')
+  writeFileSync(bareExe, '')
+  assert.equal(validInstall(bareExe), false)
+  const realDir = join(root, 'real')
+  mkdirSync(join(realDir, 'resources'), { recursive: true })
+  const realExe = join(realDir, 'zcode')
+  writeFileSync(realExe, '')
+  writeFileSync(join(realDir, 'resources', 'app.asar'), '')
+  assert.equal(validInstall(realExe), true)
 })

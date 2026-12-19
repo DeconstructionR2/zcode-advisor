@@ -7,7 +7,12 @@ case $0 in
 esac
 # A bare name runs the copy in the current folder; never search PATH for another copy.
 if [ -n "$script" ]; then
-  here=$(CDPATH= cd -- "${script%/*}" 2>/dev/null && pwd -P) || here=$PWD
+  if [ -L "$script" ] && resolved=$(readlink -f -- "$script" 2>/dev/null); then
+    script=$resolved
+  fi
+  dir=${script%/*}
+  [ -n "$dir" ] || dir=/
+  here=$(CDPATH= cd -- "$dir" 2>/dev/null && pwd -P) || here=$PWD
 else
   here=$PWD
 fi

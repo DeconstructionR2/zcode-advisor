@@ -28,7 +28,7 @@ function str(value: unknown): string {
 const MAX_OPAQUE = 4096
 const encoded = /^[\s]*[A-Za-z0-9+/]{64,}={0,2}[\s]*$/
 function binaryValue(value: string): boolean {
-  return /^data:/i.test(value) || value.length >= MAX_OPAQUE || encoded.test(value)
+  return /^data:/i.test(value) || value.length >= MAX_OPAQUE || encoded.test(value.replace(/\s+/g, ''))
 }
 function cleanText(text: string): string {
   return redactCredentials(redactMedia(text))
@@ -44,7 +44,7 @@ function serialized(value: unknown): string {
       if (key === '_meta') return undefined
       if (
         (key === 'base64' || key === 'blob' || key === 'dataUrl' ||
-          (key === 'data' && (this.type === 'image' || this.mimeType || this.mediaType))) &&
+          (key === 'data' && (this.type === 'image' || this.mime || this.mimeType || this.mediaType || this.media_type))) &&
         typeof v === 'string' && binaryValue(v)
       )
         return '[media omitted]'
@@ -324,15 +324,14 @@ export function hasMedia(value: unknown): boolean {
   return walk(value, 0)
 }
 
-const mediaJsonHint =
-  /"(?:base64|dataUrl|image|artifactUri)"|"(?:mimeType|mediaType)"\s*:\s*"image\/|data:image\/|MCP image content saved/i
-const hiddenImageObject = /"type"\s*:\s*"image"|"(?:mimeType|mediaType)"\s*:\s*"image\//i
-const hiddenBinaryField =
-  /"(?:base64|blob|dataUrl|data)"\s*:\s*"(?:[A-Za-z0-9+/]{64,}={0,2}|data:[\w.+-]+;base64,[^"]+|[^"]{4096,})"/i
+export const mediaJsonHint =
+  /"(?:base64|dataUrl|image|artifactUri)"|"(?:mime|mimeType|mediaType|media_type)"\s*:\s*"image\/|data:image\/|MCP image content saved/i
+export const hiddenImageObject =
+  /"type"\s*:\s*"image"|"(?:mime|mimeType|mediaType|media_type)"\s*:\s*"image\//i
 // Redact image binary payloads in place while preserving the raw JSON text
 // (large integers, escapes, whitespace and sibling keys). Like serialized(),
 // a `data` field is only omitted when its enclosing object is image-like.
-function redactHiddenImageJson(text: string): string {
+export function redactHiddenImageJson(text: string): string {
   type Frame = { kind: 'object' | 'array'; id: number; state: number; key?: string; imageLike?: boolean }
   const replacements: { start: number; end: number; holder: number; isData: boolean }[] = []
   const imageHolders = new Set<number>()
@@ -370,7 +369,11 @@ function redactHiddenImageJson(text: string): string {
   const setProperty = (frame: Frame, key: string, start: number, end: number) => {
     const value = stringAt(start, end)
     if (key === 'type' && value === 'image') frame.imageLike = true
-    else if ((key === 'mimeType' || key === 'mediaType') && value) frame.imageLike = true
+    else if (
+      (key === 'mime' || key === 'mimeType' || key === 'mediaType' || key === 'media_type') &&
+      value
+    )
+      frame.imageLike = true
     else if (key === 'base64' || key === 'blob' || key === 'dataUrl') {
       if (binaryValue(value)) replacements.push({ start, end, holder: frame.id, isData: false })
     } else if (key === 'data' && binaryValue(value)) {
@@ -530,10 +533,7 @@ function toolResult(name: string, callID: string, output: unknown, error: boolea
           }
           // Image-like payloads under keys the layout walk does not consume (or
           // beyond its node budget) must still be redacted from text output.
-          if (
-            hiddenImageObject.test(trimmed) &&
-            (hiddenBinaryField.test(trimmed) || /"[A-Za-z0-9+/]{64,}={0,2}"/.test(trimmed))
-          ) {
+          if (hiddenImageObject.test(trimmed)) {
             text(cleanText(redactHiddenImageJson(value)))
             return
           }

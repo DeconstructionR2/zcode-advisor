@@ -95,7 +95,7 @@ npm test
 官方侧栏和 `/advisor` 命令无需挂件即可使用。如需在主模型选择器左侧挂载快捷按钮（支持评审脉冲与窄栏自动折叠为 `28×28` 图标）：
 
 - **已使用 `zcode-pro`（自动挂载）**：自动复用 `127.0.0.1:9333`（可用 `ZCODEPRO_CDP_PORT` 覆盖）；单次测试执行 `node dist/zcode-pro.mjs --once`，停用请设 `ZCODE_ADVISOR_COMPOSER=0`。
-- **独立启动（无 `zcode-pro`）**：完全退出 ZCode（含托盘）后运行 **`dist/start-advisor.cmd`**（Windows）或 **`dist/start-advisor.sh`**（Linux），以 `127.0.0.1:9335` 启动并自动挂载（若已有可信 `9335` / `9333` 实例则复用；Linux 9335 冷启动路径尚未在真实环境端到端验证）；手动常驻可用 `node dist/cdp.mjs --port=9335`（支持 `--once`）。
+- **独立启动（无 `zcode-pro`）**：完全退出 ZCode（含托盘）后运行 **`dist/start-advisor.cmd`**（Windows）或 **`dist/start-advisor.sh`**（Linux），以 `127.0.0.1:9335` 启动并自动挂载（若已有可信 `9335` / `9333` 实例则复用；Linux 冷启动依次查找 `/opt/ZCode/zcode`、`/usr/bin/zcode` 与 `/usr/sbin/zcode`，并要求解析后的真实可执行文件相邻存在 `resources/app.asar`；Linux 9335 冷启动路径尚未在真实环境端到端验证）；手动常驻可用 `node dist/cdp.mjs --port=9335`（支持 `--once`）。
 - **本机校验**：连接 CDP 或发送桥接凭据前会校验监听进程。Windows 上要求 `127.0.0.1` 唯一监听进程属于当前用户的 `ZCode.exe`；Linux 上通过只读的 `/proc` 要求该端口唯一监听在 `127.0.0.1`、进程属于当前用户；校验只要求可执行文件名为 `zcode` 且相邻存在 `resources/app.asar`（`/opt/ZCode` 只是安装位置示例之一，不是代码约束）；若同一 socket 被多个当前用户进程共享，则每个持有者都必须是这样的安装，不满足则不挂载。浮层底部的账本入口直接在浮层内展开完整账本。
 
 ---

@@ -6,7 +6,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { connectWorkspace, launch, platformGate, program, programs, type Snapshot } from './launch.ts'
 import { descriptor } from './loader.ts'
-import { snapshot } from './procfs.ts'
+import { snapshot, validInstall } from './procfs.ts'
 
 const windows = process.platform === 'win32'
 
@@ -19,7 +19,9 @@ function trustedFile(path: string) {
   }
 }
 
-// Static, read-only CIM queries. No path, command-line argument or user text is
+function trustedInstall(path: string) {
+  return trustedFile(path) && validInstall(path)
+}
 // interpolated into PowerShell. A listener's self-reported CDP metadata is not proof of ownership.
 const inventory = `
 $ErrorActionPreference = 'Stop'
@@ -70,7 +72,7 @@ async function main() {
   return launch({
     env: process.env,
     programs: () => programs(process.platform, process.env),
-    trustedFile,
+    trustedFile: trustedInstall,
     inspect,
     start(file, args, options) {
       return new Promise<void>((resolve, reject) => {

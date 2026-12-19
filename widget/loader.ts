@@ -7,7 +7,8 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { snapshot, validInstall, type Snapshot } from './procfs.ts'
 
-// A Windows install folder can have any name. This selects candidates, not trusted hosts.
+// Windows and Linux install folders can have any name; macOS bundles still require ZCode.app/Contents.
+// This selects candidates, not trusted hosts: listener verification (validInstall) and the preload probe establish trust.
 export function renderer(value: string) {
   const url = URL.parse(value)
   if (!url || url.protocol !== 'file:' || url.host || /%2f|%5c|%00/i.test(url.pathname)) return false
@@ -17,7 +18,8 @@ export function renderer(value: string) {
     /^(\/[^/]+(?:\/[^/]+)*)\/resources\/app\.asar\/out\/renderer\/index\.html$/i,
   )?.[1]
   if (!install) return false
-  return /^\/[a-z]:\//i.test(install) || /\/(?:ZCode|ZCode\.app\/Contents)$/i.test(install)
+  if (/\.app(?:\/|$)/i.test(install)) return /\/ZCode\.app\/Contents$/i.test(install)
+  return true
 }
 export function pageSocket(
   target: { type: string; url: string; webSocketDebuggerUrl: string },

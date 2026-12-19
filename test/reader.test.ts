@@ -1792,3 +1792,68 @@ test('failed image slots are backfilled from the newest omitted screenshot', (t)
   assert.ok(backfilled?.blocks.some((block) => block.type === 'image' && block.data === png))
   assert.ok(data.messages.at(-1)?.blocks.some((block) => block.type === 'image' && block.data === png))
 })
+
+test('quoted comma params, escaped commas, wrapped payload edges, wrapped JSON binaries and hidden mime keys stay redacted', (t) => {
+  const media = 'SGVsbG8='
+  // Pure-comma and escaped-comma quoted MIME parameters are redacted in plain text and JSON objects.
+  assert.equal(redactMediaDataUrls(`data:text/plain;name=",";base64,${media}`), '[media omitted]')
+  assert.equal(redactMediaDataUrls(`data:text/plain;name="a\\,b";base64,${media}`), '[media omitted]')
+  assert.deepEqual(
+    JSON.parse(redactMediaDataUrls(JSON.stringify({ url: `data:text/plain;name=",";base64,${media}`, keep: 1 }))),
+    { url: '[media omitted]', keep: 1 },
+  )
+  // JSON array string boundaries must not be bridged by a comma-only quoted parameter.
+  assert.equal(
+    redactMediaDataUrls('["data:text/plain;foo=",";base64,SGVsbG8="]'),
+    '["data:text/plain;foo=",";base64,SGVsbG8="]',
+  )
+  const doubleArr = JSON.stringify({ payload: '["data:text/plain;foo=",";base64,SGVsbG8="]', keep: 1 })
+  assert.equal(redactMediaDataUrls(doubleArr), doubleArr)
+
+  // Non-multiple-of-4 uppercase constants and mismatched short words must not be swallowed after a wrapped data URL.
+  for (const next of ['AUTHORIZATIONREQUIRED', 'AUTHENTICATIONREQUIRED']) {
+    assert.equal(
+      redactMediaDataUrls(`data:image/png;base64,${'A'.repeat(64)}\n${next}\nnext`),
+      `[media omitted]\n${next}\nnext`,
+      next,
+    )
+  }
+  assert.equal(
+    redactMediaDataUrls('data:text/plain;base64,QUFBAA\nDONE\nnext'),
+    '[media omitted]\nDONE\nnext',
+  )
+
+  // Wrapped base64 inside a JSON binary field shorter than 4096 chars is redacted.
+  const wrappedJson = JSON.stringify({ base64: `${'A'.repeat(76)}\n${'B'.repeat(76)}`, keep: 1 })
+  const wrappedOut = redactMedia(wrappedJson)
+  assert.equal(wrappedOut.includes('A'.repeat(20)), false)
+  assert.equal(wrappedOut.includes('B'.repeat(20)), false)
+  assert.deepEqual(JSON.parse(wrappedOut), { base64: '[media omitted]', keep: 1 })
+
+  // Triple-encoded 4096-char payload ending with a backslash leaves a clean placeholder with no trailing backslash.
+  const tri = JSON.stringify(JSON.stringify(JSON.stringify({ base64: 'x'.repeat(4096) + '\\' })))
+  const triOut = redactMedia(tri)
+  assert.equal(triOut.includes('x'.repeat(100)), false)
+  assert.deepEqual(JSON.parse(JSON.parse(JSON.parse(triOut))), { base64: '[media omitted]' })
+
+  // Hidden image JSON using `mime` (not just `mimeType`/`mediaType`) redacts `data` in the live reader.
+  const f = paths(t)
+  const secretData = 'E'.repeat(120)
+  for (const [callID, tool_response] of [
+    ['mime-str', JSON.stringify({ hidden: { mime: 'image/png', data: secretData } })],
+    ['mime-obj', { hidden: { mime: 'image/png', data: secretData } }],
+  ] as const) {
+    const event = hook('PostToolUse', {
+      tool_use_id: callID,
+      tool_name: 'Browser',
+      tool_input: {},
+      tool_response,
+    })
+    const out = readTranscript(f.home, session, join(f.home, 'missing.jsonl'), event)
+      .messages.flatMap((message) => message.blocks)
+      .find((block) => block.type === 'result' && block.callID === callID)
+    assert.ok(out && out.type === 'result', callID)
+    assert.equal(out.output.includes('E'.repeat(100)), false, callID)
+    assert.ok(out.output.includes('[media omitted]'), callID)
+  }
+})

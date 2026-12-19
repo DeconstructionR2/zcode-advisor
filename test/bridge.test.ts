@@ -175,11 +175,13 @@ const custom = 'file:///D:/Tools/My%20Editor/resources/app.asar/out/renderer/ind
 const mac = 'file:///Applications/ZCode.app/Contents/Resources/app.asar/out/renderer/index.html'
 const linux = 'file:///opt/ZCode/resources/app.asar/out/renderer/index.html'
 
-test('production renderer candidates allow macOS bundles, Linux packages and arbitrary Windows installs, only main windows', () => {
+test('production renderer candidates allow macOS bundles, arbitrary Linux and Windows installs, only main windows', () => {
   for (const url of [
     mac,
     mac.replace('/Applications/', '/Users/test/My%20Apps/') + '?locale=zh&windowKind=main',
     linux + '?restoreSession=true&supportsSettings=true&zcodeLaunchMarks=%7B%7D',
+    linux.replace('/opt/ZCode', '/opt/zcode-4.2.1'),
+    linux.replace('/opt/ZCode', '/home/user/apps/zcode-desktop'),
     custom,
     custom.replace('Tools/My%20Editor', 'ZCode%20Insiders') + '?initialWorkspacePath=D%3A%5Ctest',
     custom.replace('Tools/My%20Editor', '%E7%BC%96%E8%BE%91%E5%99%A8') + '?windowKind=main',
@@ -188,8 +190,8 @@ test('production renderer candidates allow macOS bundles, Linux packages and arb
   for (const url of [
     'not a URL',
     mac.replace('ZCode.app', 'Other.app'),
-    linux.replace('/opt/ZCode', '/opt/Other'),
     mac.replace('/Contents', ''),
+    'file:///resources/app.asar/out/renderer/index.html',
     custom.replace('file:///', 'file://server/'),
     custom.replace('file:///', 'https://example.org/'),
     custom.replace('My%20Editor', 'bad%2Fpath'),

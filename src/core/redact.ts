@@ -505,8 +505,12 @@ export function redactCredentials(text: string): string {
 
 const dataUrlStart = /data:/gi
 const dataUrlType = /[\w.+/-]+/y
-const dataUrlParam =
-  /;[\w.+-]+=(?:"(?!,+")(?:[^"\\\r\n]|\\[^,\r\n])*"|\\"(?!(?:,)+\\")(?:[^"\\\r\n]|\\\\\\\\|\\\\\\"|\\\\(?![\\"\r\n,])|\\[^\\\r\n,])*\\"|[^;\s,"'<>)]+)/y
+const dataUrlParamDouble =
+  /;[\w.+-]+=(?:"(?!,+")(?:[^"\\\r\n]|\\[^\r\n])*"|\\"(?:[^"\\\r\n]|\\\\\\\\|\\\\\\"|\\\\(?![\\"\r\n])|\\[^\\\r\n])*\\"|[^;\s,"'<>)]+)/y
+const dataUrlParamEscaped =
+  /;[\w.+-]+=(?:"(?:[^"\\\r\n]|\\[^\r\n])*"|\\"(?!,+\\")(?:[^"\\\r\n]|\\\\\\\\|\\\\\\"|\\\\(?![\\"\r\n])|\\[^\\\r\n])*\\"|[^;\s,"'<>)]+)/y
+const dataUrlParamPlain =
+  /;[\w.+-]+=(?:"(?:[^"\\\r\n]|\\[^\r\n])*"|\\"(?:[^"\\\r\n]|\\\\\\\\|\\\\\\"|\\\\(?![\\"\r\n])|\\[^\\\r\n])*\\"|[^;\s,"'<>)]+)/y
 const dataUrlBase64 = /;base64,/iy
 const dataUrlPayload = /(?:[^\s"'<>\)\\]|\\\\|\\(?![\"'\\]))*/y
 const base64Char = /[A-Za-z0-9+/]/
@@ -542,7 +546,7 @@ function wrappedLine(text: string, at: number) {
 }
 function wrapSignal(line: string, length: number, padding: number): boolean {
   if (length < 8) return false
-  if (!padding && length >= 20 && /^[A-Z]+$/.test(line)) return true
+  if (!padding && length >= 20 && /^[A-Z]+$/.test(line)) return length % 4 === 0
   if (!/[A-Z+/]/.test(line)) return false
   return length >= 40 || /[0-9+/]/.test(line)
 }
@@ -592,7 +596,7 @@ function wrappedPayloadEnd(text: string, start: number, end: number): number {
       break
     }
     if (mode === 'standard') {
-      if (length !== firstLength && !wrapSignal(line, length, padding)) break
+      if (length !== firstLength && (!wrapSignal(line, length, padding) || total % 4 === 1)) break
     } else if (mode === 'multi') {
       if (length !== firstLength) {
         // A shorter tail must be the last base64 line; otherwise this is not
@@ -600,11 +604,11 @@ function wrappedPayloadEnd(text: string, start: number, end: number): number {
         if (wrappedLine(text, next) || total % 4 !== 0) break
       }
     } else if (mode === 'short') {
-      if (!(length < 8 && /[A-Z+/=]/.test(line))) break
+      if (!(length === firstLength && length < 8 && /[A-Z+/=]/.test(line))) break
     } else if (mode === 'tail') {
       break
     }
-    if (total % 4 === 0 || mode === 'standard') accepted = next
+    if (total % 4 === 0 || (mode === 'standard' && total % 4 !== 1)) accepted = next
     cursor = next
     if (after !== '\r' && after !== '\n') break
   }
@@ -630,6 +634,13 @@ export function redactMediaDataUrls(text: string): string {
     let end = type
     let firstQuoted = -1
     let visited: number[] | undefined
+    const precededByEscapedDouble = start > 1 && text[start - 1] === '"' && text[start - 2] === '\\'
+    const precededByDouble = start > 0 && text[start - 1] === '"' && !precededByEscapedDouble
+    const dataUrlParam = precededByDouble
+      ? dataUrlParamDouble
+      : precededByEscapedDouble
+        ? dataUrlParamEscaped
+        : dataUrlParamPlain
     while (!dead?.has(end)) {
       const at = reach(dataUrlParam, text, end)
       if (at < 0) break
@@ -662,18 +673,83 @@ export function redactMediaDataUrls(text: string): string {
   return copied ? out + text.slice(copied) : text
 }
 
-const jsonBinary =
-  /("(?:base64|blob|dataUrl)"\s*:\s*")(?:[A-Za-z0-9+/]{64,}={0,2}|[^"]{4096,})"/gi
+const base64Body = /^[A-Za-z0-9+/]{64,}={0,2}$/
+const jsonBinaryField = /("(?:base64|blob|dataUrl)"\s*:\s*")((?:[^"\\\r\n]|\\.)*)"/gi
 // The same field inside an escaped JSON string (for example a nested payload
-// stored as a string) carries a backslash run before its quotes.
-const escapedJsonBinary =
-  /(\\+"(?:base64|blob|dataUrl)\\+"\s*:\s*\\+")(?:[A-Za-z0-9+/]{64,}={0,2}|(?:[^"\\\r\n]|\\.){4096,})(\\+")/gi
+// stored as a string) carries a backslash run of length 2^L - 1 before its quotes.
+const escapedJsonBinaryHead = /(\\+)"(?:base64|blob|dataUrl)(\\+)"\s*:\s*(\\+)"/gi
+
+function isJsonBinaryBody(raw: string, escapedBackslashes = 0): boolean {
+  if (raw.length >= 4096) return true
+  if (escapedBackslashes === 0) {
+    const compact = raw.replace(/\\(.)|\s+/g, (m, ch: string | undefined) =>
+      ch === 'r' || ch === 'n' || !ch ? '' : m,
+    )
+    return base64Body.test(compact)
+  }
+  const nlSlashes = escapedBackslashes + 1
+  const compact = raw.replace(/(\\+)([rn])|\s+/g, (m, sl: string | undefined) =>
+    !sl || sl.length === nlSlashes ? '' : m,
+  )
+  return base64Body.test(compact)
+}
+
+function redactJsonBinary(text: string): string {
+  return text.replace(jsonBinaryField, (match, prefix: string, body: string) =>
+    isJsonBinaryBody(body) ? `${prefix}[media omitted]"` : match,
+  )
+}
+
+function redactEscapedJsonBinary(text: string): string {
+  escapedJsonBinaryHead.lastIndex = 0
+  let out = ''
+  let copied = 0
+  for (let match = escapedJsonBinaryHead.exec(text); match; match = escapedJsonBinaryHead.exec(text)) {
+    const k = match[1]!.length
+    if (match[2]!.length !== k || match[3]!.length !== k || k < 1 || ((k + 1) & k) !== 0) continue
+    const unit = 2 * (k + 1)
+    const valStart = match.index + match[0].length
+    let i = valStart
+    let valEnd = -1
+    let after = -1
+    while (i < text.length) {
+      const ch = text[i]
+      if (ch === '\r' || ch === '\n' || ch === '"') break
+      if (ch !== '\\') {
+        i++
+        continue
+      }
+      let slashes = 0
+      while (i + slashes < text.length && text[i + slashes] === '\\') slashes++
+      if (text[i + slashes] === '"') {
+        const mod = slashes % unit
+        if (mod === k) {
+          valEnd = i + slashes - k
+          after = i + slashes + 1
+          break
+        }
+        if (mod === 2 * k + 1) {
+          i += slashes + 1
+          continue
+        }
+        break
+      }
+      i += slashes
+    }
+    if (valEnd < 0) continue
+    if (!isJsonBinaryBody(text.slice(valStart, valEnd), k)) {
+      escapedJsonBinaryHead.lastIndex = after
+      continue
+    }
+    out += text.slice(copied, valStart) + '[media omitted]' + text.slice(valEnd, after)
+    copied = escapedJsonBinaryHead.lastIndex = after
+  }
+  return copied ? out + text.slice(copied) : text
+}
 
 // Shared media cleanup for prompts, sidecar records and audit originals: base64
 // data URLs plus long encoded JSON binary fields. Structured screenshots use
 // separate raw base64 fields and are not matched here.
 export function redactMedia(text: string): string {
-  return redactMediaDataUrls(text)
-    .replace(jsonBinary, '$1[media omitted]"')
-    .replace(escapedJsonBinary, '$1[media omitted]$2')
+  return redactEscapedJsonBinary(redactJsonBinary(redactMediaDataUrls(text)))
 }

@@ -1,5 +1,5 @@
 import { build } from 'esbuild'
-import { copyFileSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import './build-relay.mjs'
 
@@ -55,6 +55,7 @@ writeFileSync(
 
 copyFileSync('widget/start-advisor.cmd', 'dist/start-advisor.cmd')
 copyFileSync('widget/start-advisor.sh', 'dist/start-advisor.sh')
+if (process.platform !== 'win32') chmodSync('dist/start-advisor.sh', 0o755)
 
 // Marketplace installs copy the whole tree. Stage a positive list, never the checkout.
 const stage = 'dist/marketplace'
@@ -80,6 +81,7 @@ for (const path of [
   mkdirSync(join(stage, dirname(path)), { recursive: true })
   copyFileSync(path, join(stage, path))
 }
+if (process.platform !== 'win32') chmodSync(join(stage, 'dist/start-advisor.sh'), 0o755)
 if (process.platform === 'win32') copyFileSync('dist/relay.exe', join(stage, 'dist/relay.exe'))
 else {
   const file = join(stage, 'hooks/hooks.json')

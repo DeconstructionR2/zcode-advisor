@@ -3334,3 +3334,100 @@ test('sidecar recursively redacts long compound credential keys', async (t) => {
   assert.equal(line.tool_input[longDot], '[REDACTED]')
   assert.deepEqual(line.tool_response.nested[longDash], '[REDACTED]')
 })
+
+test('sanitizePlain enforces the 200-level nesting boundary without touching shallower payloads', async (t) => {
+  const { store, run } = setup(t, 'tool')
+  const wrap = (depth: number) => {
+    let value: unknown = 'leaf'
+    for (let i = 0; i < depth; i++) value = { c: value }
+    return value
+  }
+  await run('PostToolUse', { tool_name: 'Read', tool_use_id: 'd201', tool_input: wrap(201), tool_response: 'ok' }, 'd201')
+  const shallow = readFileSync(store.log('d201'), 'utf8')
+  assert.equal(shallow.includes('leaf'), true)
+  assert.equal(shallow.includes('[depth omitted]'), false)
+
+  await run('PostToolUse', { tool_name: 'Read', tool_use_id: 'd202', tool_input: wrap(202), tool_response: 'ok' }, 'd202')
+  const deep = readFileSync(store.log('d202'), 'utf8')
+  assert.equal(deep.includes('leaf'), false)
+  assert.equal(deep.includes('[depth omitted]'), true)
+})
+
+test('sidecar sanitization matches live reader on deep JSON, hidden carriers, stdout conflicts, text data URLs, mime keys and tool inputs', async (t) => {
+  const { store, run } = setup(t, 'tool')
+  const png =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+  const dataUrl = `data:image/png;base64,${png}`
+
+  const check = async (
+    id: string,
+    tool_response: unknown,
+    expectedLive: number,
+    expectedReplay: number,
+    tool_input: unknown = {},
+  ) => {
+    await run('UserPromptSubmit', { prompt: 'inspect' }, id)
+    await run('PostToolUse', { tool_name: 'Browser', tool_use_id: 'c1', tool_input, tool_response }, id)
+    const hook = {
+      session_id: id,
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Browser',
+      tool_use_id: 'c1',
+      tool_input,
+      tool_response,
+    }
+    const raw = readFileSync(store.log(id), 'utf8')
+    const live = readTranscript(store.home, id, join(store.home, `missing-${id}.jsonl`), hook)
+    const replay = readTranscript(store.home, id, store.log(id))
+    const count = (data: typeof live) => data.messages.flatMap((m) => m.blocks).filter((b) => b.type === 'image').length
+    assert.equal(count(live), expectedLive, `${id} live images`)
+    assert.equal(count(replay), expectedReplay, `${id} replay images`)
+    return { raw, live, replay }
+  }
+
+  // Deep JSON string with valid screenshot survives Node 22 without RangeError in JSON.stringify(parsed).
+  const deepStr = `{"content":["${dataUrl}"],"deep":${'['.repeat(3000)}1${']'.repeat(3000)}}`
+  const deepRes = await check('deep-json-shot', deepStr, 1, 1)
+  assert.equal(deepRes.raw.includes('data:image/'), false)
+
+  // Non-slot raw carriers and image-like `data` fields must not leak into sidecar.
+  const nonSlotA = await check('non-slot-base64', { content: 'ok', hidden: { mimeType: 'image/png', base64: 'A'.repeat(5000) } }, 0, 0)
+  assert.equal(nonSlotA.raw.includes('A'.repeat(100)), false)
+  const nonSlotB = await check('non-slot-data', { content: 'ok', hidden: { type: 'image', mimeType: 'image/png', data: 'B'.repeat(5000) } }, 0, 0)
+  assert.equal(nonSlotB.raw.includes('B'.repeat(100)), false)
+
+  // Undecodable slot raw carrier must not leak into sidecar.
+  const badSlot = await check('bad-slot-base64', { type: 'image', mimeType: 'image/png', base64: 'C'.repeat(5000) }, 0, 0)
+  assert.equal(badSlot.raw.includes('C'.repeat(100)), false)
+
+  // Anthropic source.data keeps valid screenshots and redacts undecodable payloads.
+  await check('anthropic-valid', { type: 'image', source: { type: 'base64', media_type: 'image/png', data: png } }, 1, 1)
+  const badAnthropic = await check('anthropic-bad', { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'Z'.repeat(5000) } }, 0, 0)
+  assert.equal(badAnthropic.raw.includes('Z'.repeat(100)), false)
+
+  // Invalid stdout data URL with sibling valid data must not resurrect a ghost image on replay.
+  const ghost = await check('stdout-ghost', { isImage: true, stdout: `data:image/png;base64,${'D'.repeat(400)}`, mimeType: 'image/png', data: png }, 0, 0)
+  assert.equal(ghost.raw.includes(png), false)
+
+  // Valid stdout data URL ignores metadata.storageKind just like the live reader.
+  await check('stdout-local-ref', { isImage: true, stdout: dataUrl, metadata: { storageKind: 'local_ref', pathReferenceText: '@x' } }, 1, 1)
+
+  // type:'text' with sibling content and text:dataUrl keeps the screenshot on replay.
+  await check('text-with-content', { type: 'text', content: 'hello', text: dataUrl }, 1, 1)
+
+  // Hidden image JSON using `mime` key must not leak in sidecar or live transcript.
+  const mimeHidden = await check('hidden-mime', JSON.stringify({ hidden: { mime: 'image/png', data: 'E'.repeat(120) } }), 0, 0)
+  assert.equal(mimeHidden.raw.includes('E'.repeat(100)), false)
+  assert.equal(JSON.stringify(mimeHidden.live.messages).includes('E'.repeat(100)), false)
+
+  // Binary payloads in tool_input must stay out of sidecar.
+  const toolInputBin = await check('tool-input-bin', { ok: true }, 0, 0, { base64: 'F'.repeat(5000), blob: 'G'.repeat(5000) })
+  assert.equal(toolInputBin.raw.includes('F'.repeat(100)), false)
+  assert.equal(toolInputBin.raw.includes('G'.repeat(100)), false)
+
+  // dataUrl nested beyond the reader's 16-level walk must be redacted in sidecar.
+  let deepUrl: unknown = dataUrl
+  for (let i = 0; i < 20; i++) deepUrl = [deepUrl]
+  const beyondDepth = await check('depth-20-url', deepUrl, 0, 0)
+  assert.equal(beyondDepth.raw.includes(png), false)
+})

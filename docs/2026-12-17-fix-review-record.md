@@ -79,3 +79,12 @@
 - 遗留清单第 4 条就此关闭。CI 复跑 run 49982493627 已出结论 success，main 转绿。
 
 后续独立复核的交接入口见 `docs/2026-12-17-review-resume-brief.md`。
+
+## 2026-12-19 独立复核与根因修复补录
+
+- 在 Windows x64（Node `v22.24.0`）补跑全量门禁，此前 Linux 跳过的 9 项 Windows 限定用例全部通过（基线 325 项 / 312 通过 / 13 Linux-POSIX 跳过 / 0 失败）。
+- 更正上一节第 77 行的不实表述：此前 `sanitizeText` 末尾仍对未封顶的 `parsed` 调用 `JSON.stringify(parsed)`，在 Node 22 上深度 ≥ 2500 的含截图 JSON 字符串仍会触发 `RangeError` 并静默丢弃截图（`liveImgs=1, replayImgs=0`）。现改为基于 `SanitizeState` 的变更标记，彻底移除 `JSON.stringify(parsed)`。
+- Linux 支持一致性修复：`widget/loader.ts` 的 `renderer()` 放宽 Linux 目录名约束（与 Windows 对齐，仍保留 macOS `.app` 严格校验）；`widget/standalone.ts` 的 `trustedInstall` 复用 `validInstall()`（不影响 PowerShell 路径校验）；补充 `.gitattributes` 锁定 `*.sh` LF / `*.cmd` CRLF、`widget/start-advisor.sh` 支持自身软链解析、`scripts/build.mjs` 在非 Windows 下显式 `chmodSync(0o755)`；同步澄清 `README.md` / `README.en.md` 冷启动查找路径。
+- 媒体脱敏与 sidecar 对齐修复：`src/core/redact.ts` 修复 `dataUrlParam` 引号内逗号/转义逗号、`wrapSignal`/`wrappedPayloadEnd` 边界，并以线性时间 `redactJsonBinary`/`redactEscapedJsonBinary` 覆盖折行短 base64 与末尾反斜杠边界；`src/core/transcript-reader.ts` 为 `binaryValue`、`serialized()` 与 `redactHiddenImageJson` 补充 `mime`/`media_type` 识别与折行 base64 检测；`src/hooks/dispatch.ts` 对齐 `depth <= 16` 与 `remaining = 4096` 预算、修复 `rawCarrier` 未校验 `slot`/可解码性、`binaryKey`/image-like `data` 漏脱敏、`stdoutMedia` 幽灵图复活、`type:'text'`+`content`+`text:dataUrl` 丢图及 `tool_input` 未开启二进制脱敏。
+- 补充 `sanitizePlain` 200 层边界断言及上述全部回归用例。
+- 最终双平台门禁（Node v22.24.0）：Windows x64 通过（typecheck、build、329 项 / 316 通过 / 13 跳过 / 0 失败）；WSL2 Ubuntu Linux x64 隔离环境通过（typecheck、build、329 项 / 320 通过 / 9 跳过 / 0 失败；dist/marketplace/dist/start-advisor.sh 权限 755 且纯 LF）。
