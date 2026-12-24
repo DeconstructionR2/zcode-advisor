@@ -121,13 +121,26 @@ test('the final review warning is session state, independent of configuration an
     await refresh()
     assert.match(notice.textContent!, /自动评审超时/)
     assert.doesNotMatch(notice.textContent!, /终审未完成/)
+    view.reviewCooldownReason = 'rate_limited'
+    await refresh()
+    assert.match(notice.textContent!, /自动评审触发限流/)
+    assert.doesNotMatch(notice.textContent!, /自动评审超时/)
+    view.finalNotice = 'rate_limit_cooldown'
     view.reviewCooldownUntil = Date.now() - 1
+    view.reviewCooldownReason = undefined
+    await refresh()
+    assert.match(notice.textContent!, /终审未完成.*限流冷却期/)
+    view.finalNotice = undefined
     await refresh()
     assert.equal(notice.hidden, true)
     assert.equal(notice.textContent, '')
     view.reviewHalt = 401
     await refresh()
+    assert.match(notice.textContent!, /已暂停.*401.*凭据.*手动咨询.*恢复/)
+    view.selection.mode = 'proactive'
+    await refresh()
     assert.match(notice.textContent!, /已暂停.*401.*凭据.*恢复/)
+    assert.doesNotMatch(notice.textContent!, /手动咨询/)
     view.reviewHalt = 404
     await refresh()
     assert.match(notice.textContent!, /已暂停.*404.*模型名称/)
@@ -983,4 +996,125 @@ test('ledger displays per-entry verdict labels and aggregated session verdict co
   const totalsText = root.querySelector('.totals')?.textContent ?? ''
   assert.match(totalsText, /结论：可继续 2 \/ 修改后继续 1 \/ 暂停重审 1/)
   assert.doesNotMatch(totalsText, /结论未解析 0/)
+})
+
+test('resume button clears reviewHalt in proactive mode, placeholder keys are blocked, and ledger excludes tests from call totals', async (t) => {
+  const view = sample()
+  view.selection.mode = 'proactive'
+  view.reviewHalt = 401
+  view.history = [
+    {
+      seq: 2,
+      at: 2000,
+      kind: 'test',
+      outcome: 'connected',
+      duration: 250,
+      text: 'OK',
+      usage: { input: 10, output: 2, cached: 0 },
+    },
+    {
+      seq: 1,
+      at: 1000,
+      kind: 'proactive',
+      outcome: 'no_concerns',
+      duration: 500,
+      text: '',
+      usage: { input: 100, output: 10, cached: 50 },
+    },
+  ]
+  const { root, get, button, calls, refresh } = fixture(t, false, view, async (action, args) => {
+    if (action === 'select' && args?.clearHalt) {
+      view.reviewHalt = undefined
+    }
+    return structuredClone(view)
+  })
+  await refresh()
+
+  // Loaded ledger stats exclude kind='test' from calls, duration, tokens, and reported (never negative missing).
+  const totalsText = root.querySelector('.totals')?.textContent ?? ''
+  assert.match(totalsText, /已加载 1 次 · 总耗时 500 ms（另含 1 次连接测试）/)
+  assert.match(totalsText, /输入 100 · 输出 10 · 缓存命中 50/)
+  assert.doesNotMatch(totalsText, /用量未知/)
+
+  // Explicit resume button is visible in proactive mode when halted and sends clearHalt: true.
+  const resumeBtn = button('恢复自动评审')
+  assert.equal(resumeBtn.parentElement!.hidden, false)
+  resumeBtn.click()
+  await settle()
+  assert.deepEqual(calls.at(-1), ['select', { clearHalt: true }])
+  assert.equal(resumeBtn.parentElement!.hidden, true)
+
+  // Provider editor rejects placeholder keys before submitting save, while keeping local/test allowed.
+  const subtle = globalThis.crypto.subtle
+  const pair = await subtle.generateKey(
+    { name: 'RSA-OAEP', hash: 'SHA-256', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]) },
+    true,
+    ['encrypt', 'decrypt'],
+  )
+  view.publicKey = await subtle.exportKey('jwk', pair.publicKey)
+  Object.defineProperty(root.ownerDocument.defaultView!.crypto, 'subtle', { value: subtle })
+  await refresh()
+  get<HTMLSelectElement>('select[name=editProvider]').closest('details')!.open = true
+  button('编辑').click()
+  const key = get('[name=credential]')
+  key.value = 'sk-REPLACE-ME'
+  button('保存供应商').click()
+  await settle()
+  assert.equal(key.value, '')
+  assert.match(root.textContent!, /不要填写占位符/)
+  assert.equal(calls.some(([action]) => action === 'save'), false)
+  key.value = 'local'
+  button('保存供应商').click()
+  await t.waitFor(() => assert.equal(calls.at(-1)?.[0], 'save'))
+})
+
+test('review health alert renders category guidance and yields to reviewHalt when halted', async (t) => {
+  const { refresh, view, get } = fixture(t, false)
+  view.reviewHealth = {
+    window: 4,
+    failed: 3,
+    streak: 3,
+    categories: { rate_limited: 3 },
+    alert: {
+      reason: 'streak',
+      category: 'rate_limited',
+      summary: '连续 3 次失败，主因：限流',
+      action: '请检查供应商配额或调大巡检步数间隔。',
+      enSummary: '3 consecutive automatic review failures, mainly rate limiting',
+      enAction: 'Check provider rate limits/quota or increase the review step interval in the Advisor panel.',
+    },
+  }
+  await refresh()
+  const notice = get('.review-notice')
+  assert.equal(notice.hidden, false)
+  assert.match(notice.textContent!, /自动评审异常告警.*限流.*巡检步数间隔/)
+
+  // When reviewHalt is active, halt warning stays primary without duplicating the health alert.
+  view.reviewHalt = 401
+  await refresh()
+  assert.match(notice.textContent!, /自动评审已暂停（HTTP 401）/)
+  assert.doesNotMatch(notice.textContent!, /自动评审异常告警/)
+})
+
+test('ledger renders subagent consultations with a distinct label and counts them in session totals', async (t) => {
+  const { refresh, view, root } = fixture(t, false)
+  view.history = [
+    {
+      seq: 2,
+      at: Date.now(),
+      kind: 'tool',
+      subagent: true,
+      provider: 'p',
+      model: 'm',
+      duration: 600,
+      outcome: 'advice',
+      verdict: 'proceed',
+      text: 'Verdict: proceed\nLooks good.',
+      usage: { input: 100, output: 40, cached: 20 },
+    },
+  ]
+  view.totals = undefined
+  await refresh()
+  assert.match(root.textContent!, /子智能体咨询 · 有建议 · 可继续/)
+  assert.match(root.textContent!, /已加载 1 次/)
 })

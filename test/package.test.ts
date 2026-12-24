@@ -22,6 +22,21 @@ test('distribution: metadata, discoverable commands/hooks, exact official matche
   assert.equal(market.name, 'dev-zcode-advisor')
   for (const field of ['version', 'description', 'name'])
     assert.equal(market.plugins[0][field], manifest[field])
+  const pkg = JSON.parse(readFileSync('package.json', 'utf8'))
+  const lock = JSON.parse(readFileSync('package-lock.json', 'utf8'))
+  const serverSource = readFileSync('src/mcp/server.ts', 'utf8')
+  const panelSource = readFileSync('src/ui/panel.ts', 'utf8')
+  assert.equal(pkg.version, manifest.version)
+  assert.equal(lock.version, manifest.version)
+  assert.equal(lock.packages[''].version, manifest.version)
+  assert.equal(
+    serverSource.match(/new Server\(\s*\{\s*name:\s*'zcode-advisor',\s*version:\s*'([^']+)'/)?.[1],
+    manifest.version,
+  )
+  assert.equal(
+    panelSource.match(/new App\(\s*\{\s*name:\s*'zcode-advisor',\s*version:\s*'([^']+)'/)?.[1],
+    manifest.version,
+  )
   assert.equal(market.plugins[0].source, './')
   assert.equal(manifest.ui.surfaces[0].availability, 'session')
   assert.equal(manifest.mcpServers.advisor.timeoutMs, 610000)

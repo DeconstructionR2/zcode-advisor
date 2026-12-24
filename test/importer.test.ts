@@ -759,3 +759,39 @@ test('multiple control-plane caches leave the bundled provider catalog authorita
   assert.match(run(), /新增 1 个供应商/)
   assert.equal(config(store).providers[0].baseURL, 'https://bundled.invalid')
 })
+
+test('import rejects placeholder API keys, preserves local short keys, and repairs existing placeholders', (t) => {
+  const { store, modern, run } = fixture(t)
+  modern([
+    rule('p1', { access: auth('sk-REPLACE-ME') }),
+    rule('p2', { access: auth('YOUR_API_KEY') }),
+    rule('p3', { access: auth('changeme') }),
+    rule('p4', { access: auth('<your-api-key>') }),
+    rule('localgw', {
+      api: { ...api, baseUrl: 'http://localhost:11434/v1' },
+      access: auth('local'),
+    }),
+  ])
+  const first = run()
+  assert.match(first, /新增 5 个供应商/)
+  assert.match(first, /4 个供应商缺少凭据（已忽略 4 个占位符凭据）/)
+  assert.deepEqual(secrets(store), { localgw: 'local' })
+
+  // A provider with only placeholder keys must not create secrets.json when no real keys exist.
+  const onlyPlaceholders = fixture(t)
+  onlyPlaceholders.modern([rule('bad', { access: auth('sk-xxxxxxxx') })])
+  assert.match(onlyPlaceholders.run(), /1 个供应商缺少凭据（已忽略 1 个占位符凭据）/)
+  assert.ok(!existsSync(onlyPlaceholders.store.file('secrets.json')))
+
+  // Re-importing with a real credential repairs a previously stored placeholder in secrets.json.
+  store.write('secrets.json', { ...secrets(store), p1: 'YOUR-API-KEY' })
+  modern([
+    rule('p1', { access: auth('sk-real-repaired-9876543210') }),
+    rule('localgw', {
+      api: { ...api, baseUrl: 'http://localhost:11434/v1' },
+      access: auth('local'),
+    }),
+  ])
+  assert.match(run(), /0 个供应商缺少凭据。$/)
+  assert.equal(secrets(store).p1, 'sk-real-repaired-9876543210')
+})

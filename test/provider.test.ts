@@ -7,7 +7,9 @@ import https from 'node:https'
 import { Readable } from 'node:stream'
 import { test, type TestContext } from 'node:test'
 import { distinctEffort, request, type RequestOptions } from '../src/core/provider-client.ts'
+import { MAX_RETRY_AFTER_MS } from '../src/core/network.ts'
 import { canAdvise, capabilities, fallbackEffort, plannedMaxTokens } from '../src/core/reasoning.ts'
+import { serialize } from '../src/core/transcript-serializer.ts'
 import { wireOption } from '../src/ui/reasoning-ui.ts'
 import type { Block, Effort, Model, Protocol, Provider } from '../src/core/types.ts'
 
@@ -68,6 +70,7 @@ function transport(t: TestContext) {
     v6: ['2606:4700:4700::1111'],
     key: String(marker),
     status: 200,
+    headers: {} as Record<string, string | string[]>,
     reply: ok as unknown,
     requests: 0,
     lookups: 0,
@@ -128,7 +131,10 @@ function transport(t: TestContext) {
           const bytes = Buffer.from(typeof wire.reply === 'string' ? wire.reply : JSON.stringify(wire.reply))
           const stream = Readable.from([bytes.subarray(0, 1), bytes.subarray(1)])
           respond(
-            Object.assign(stream, { statusCode: wire.status, headers: { location: 'http://127.0.0.1/' } }),
+            Object.assign(stream, {
+              statusCode: wire.status,
+              headers: { location: 'http://127.0.0.1/', ...wire.headers },
+            }),
           )
         },
       })
@@ -861,4 +867,107 @@ test('Gemini retains one configured HIGH alias when high itself is absent', () =
     kind: 'tiers',
     levels: ['low', 'xhigh'],
   })
+})
+
+test('transient HTTP errors retain numeric httpStatus and capped Retry-After without leaking headers or bodies', async (t) => {
+  const wire = transport(t)
+  for (const [status, expectedMessage] of [
+    [408, 'timeout'],
+    [429, 'rate_limited'],
+    [502, 'failed'],
+    [503, 'failed'],
+    [504, 'timeout'],
+  ] as const) {
+    wire.status = status
+    wire.headers = { 'retry-after': '2', 'x-secret-debug': marker }
+    wire.reply = { error: { message: 'Private upstream failure' } }
+    await assert.rejects(call('chat'), (err: unknown) => {
+      assert.ok(err instanceof Error)
+      assert.equal(err.message, expectedMessage)
+      assert.deepEqual({ ...err }, { httpStatus: status, retryAfterMs: 2000 })
+      return true
+    })
+  }
+  // Excessive numeric Retry-After and future HTTP-date are capped to MAX_RETRY_AFTER_MS.
+  wire.status = 429
+  wire.headers = { 'retry-after': '120' }
+  wire.reply = 'busy'
+  await assert.rejects(call('chat'), (err: unknown) => {
+    assert.ok(err instanceof Error)
+    assert.deepEqual({ ...err }, { httpStatus: 429, retryAfterMs: MAX_RETRY_AFTER_MS })
+    return true
+  })
+  wire.headers = { 'retry-after': new Date(Date.now() + 60_000).toUTCString() }
+  await assert.rejects(call('chat'), (err: unknown) => {
+    assert.ok(err instanceof Error)
+    assert.deepEqual({ ...err }, { httpStatus: 429, retryAfterMs: MAX_RETRY_AFTER_MS })
+    return true
+  })
+  wire.headers = { 'retry-after': '0' }
+  await assert.rejects(call('chat'), (err: unknown) => {
+    assert.ok(err instanceof Error)
+    assert.deepEqual({ ...err }, { httpStatus: 429, retryAfterMs: 0 })
+    return true
+  })
+  wire.headers = { 'retry-after': 'invalid-value' }
+  await assert.rejects(call('chat'), (err: unknown) => {
+    assert.ok(err instanceof Error)
+    assert.deepEqual({ ...err }, { httpStatus: 429 })
+    return true
+  })
+  // Deterministic 400 and 500 never attach transient httpStatus or retryAfterMs.
+  for (const status of [400, 500]) {
+    wire.status = status
+    wire.headers = { 'retry-after': '2' }
+    wire.reply = { error: { message: 'bad request' } }
+    await assert.rejects(call('chat'), (err: unknown) => {
+      assert.ok(err instanceof Error)
+      assert.equal(err.message, 'failed')
+      assert.deepEqual({ ...err }, {})
+      return true
+    })
+  }
+})
+
+test('Anthropic request places cache_control on the stable omitted head block when keptTail === 1', async (t) => {
+  const wire = transport(t)
+  wire.reply = { content: [{ type: 'text', text: 'Reviewed.' }] }
+  const build = (count: number) => ({
+    system: ['A'],
+    askUser: false,
+    messages: Array.from({ length: count }, (_, i) => ({
+      id: i === 0 ? 'task' : `m${i}`,
+      role: i === 0 ? ('user' as const) : ('assistant' as const),
+      blocks: [{ type: 'text' as const, text: String(i).padStart(4, '0') + 'x'.repeat(1196) }],
+    })),
+  })
+  const boundaries: string[] = ['task']
+  const headParts: unknown[] = []
+  for (const count of [10, 11, 12]) {
+    const serialized = serialize(build(count), {
+      kind: 'tool',
+      supportsImages: false,
+      contextWindow: 3100,
+      boundaries,
+    })
+    assert.equal(serialized.overflow, false)
+    boundaries.push(serialized.boundary)
+    await call('anthropic', {
+      blocks: [
+        { type: 'text', text: 'Write your response in English.\n' },
+        ...serialized.blocks,
+        { type: 'text', text: '\nReminder: English.' },
+      ],
+    })
+    const content = wire.body.messages[0].content as Array<Record<string, unknown>>
+    // content[0] = English prefix, content[1] = head + static marker (cache_control),
+    // content[2] = single kept tail message (cache_control), content[3] = trailer (uncached).
+    assert.deepEqual(content[1]?.cache_control, { type: 'ephemeral' })
+    assert.match(String(content[1]?.text), /\[\.\.\. earlier messages omitted \.\.\.\]/)
+    assert.equal(content[3]?.cache_control, undefined)
+    assert.match(String(content[3]?.text), new RegExp(`\\[omitted ${count - 2} earlier messages\\]`))
+    headParts.push(content[1])
+  }
+  assert.deepEqual(headParts[1], headParts[0])
+  assert.deepEqual(headParts[2], headParts[0])
 })

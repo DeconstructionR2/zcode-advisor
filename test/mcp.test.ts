@@ -201,16 +201,55 @@ test(
         undefined,
         { onprogress: () => progress++ },
       )
-    await call('s-b')
+    const wrongHost = await call('s-b')
+    assert.equal((wrongHost.content as any)[0].text, toolFallback('session_unbound'))
     assert.equal(progress, 0)
     const result = await call('s-a')
     assert.equal((result.content as any)[0].text, toolFallback('model_unavailable', 'missing_key'))
     assert.equal(progress, 1)
-    await call('s-a')
+    const replay = await call('s-a')
+    assert.equal((replay.content as any)[0].text, toolFallback('session_unbound'))
     assert.equal(progress, 1)
+    const anonymous = await client.callTool({ name: 'advisor', arguments: {} })
+    assert.equal((anonymous.content as any)[0].text, toolFallback('session_unbound'))
+    // D1: subagent calls without PreToolUse bind via host runtime_scope + root_session_id,
+    // inherit parent selection, deduplicate span_id, and still reject main-scope without pending.
+    const mainNoPending = await client.callTool({
+      name: 'advisor',
+      arguments: {},
+      _meta: { 'com.zcode/request-context': { session_id: 's-a', runtime_scope: 'main', span_id: 'sp-main' } },
+    })
+    assert.equal((mainNoPending.content as any)[0].text, toolFallback('session_unbound'))
+    const subCall = await client.callTool({
+      name: 'advisor',
+      arguments: { question: 'check subagent result' },
+      _meta: {
+        'com.zcode/request-context': {
+          session_id: 's-sub',
+          runtime_scope: 'subagent',
+          root_session_id: 's-a',
+          span_id: 'sp-sub-1',
+        },
+      },
+    })
+    assert.equal((subCall.content as any)[0].text, toolFallback('model_unavailable', 'missing_key'))
+    const subReplay = await client.callTool({
+      name: 'advisor',
+      arguments: { question: 'check subagent result' },
+      _meta: {
+        'com.zcode/request-context': {
+          session_id: 's-sub',
+          runtime_scope: 'subagent',
+          root_session_id: 's-a',
+          span_id: 'sp-sub-1',
+        },
+      },
+    })
+    assert.equal((subReplay.content as any)[0].text, toolFallback('session_unbound'))
     const view = (await app('state')).structuredContent
     assert.ok(view && typeof view === 'object' && 'history' in view && Array.isArray(view.history))
-    assert.equal(view.history.length, 1)
+    assert.equal(view.history.length, 2)
+    assert.equal(view.history[0].subagent, true)
     await probe
     // A missing renderer must not interrupt the MCP channel.
     assert.ok(!(await app('state')).isError)
