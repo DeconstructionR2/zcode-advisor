@@ -5,7 +5,7 @@ import { MAX_MCP_TIMEOUT_MS } from '../core/types.ts'
 
 const root = document.getElementById('app')!
 const app = new App(
-  { name: 'zcode-advisor', version: '0.2.9' },
+  { name: 'zcode-advisor', version: '0.3.0' },
   { availableDisplayModes: ['fullscreen'] },
   { autoResize: false },
 )

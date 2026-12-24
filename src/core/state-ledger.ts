@@ -5,6 +5,7 @@ import {
   closeSync,
   lstatSync,
   openSync,
+  readdirSync,
   statSync,
   mkdirSync,
   readFileSync,
@@ -15,9 +16,26 @@ import {
 import { randomUUID, createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
+import { debug } from './debug.ts'
+import {
+  evaluateReviewHealth,
+  HEALTH_WINDOW_SIZE,
+  NON_PROVIDER_OUTCOMES,
+  type ReviewHealth,
+} from './failure-health.ts'
 import type { Kind } from './types.ts'
 import type { Verdict } from './prompts.ts'
 import { CompactionReader } from './transcript-reader.ts'
+
+export const SCHEMA_VERSION = 2
+export const DEFAULT_RETENTION_DAYS = 30
+export const MAX_AUDIT_PER_SESSION = 500
+export const MAX_GLOBAL_CONCURRENT_LEASES = 4
+export const PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000
+export const ORPHAN_TMP_AGE_MS = 24 * 60 * 60 * 1000
+const SIDECAR_FILE_RE = /^[a-f0-9]{64}\.jsonl$/
+const TEMP_FILE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/i
+const NON_PROVIDER_SQL = NON_PROVIDER_OUTCOMES.map((o) => `'${o}'`).join(',')
 
 export const zcodeHome = join(homedir(), '.zcode')
 export function dataDir() {
@@ -55,9 +73,12 @@ function tightenFile(path: string) {
   }
 }
 
+export type CooldownReason = 'timed_out' | 'rate_limited'
+
 export type State = {
   turn: number
   rev?: number
+  configGen?: number
   steps: number
   boundaries: string[]
   compacted?: boolean
@@ -65,11 +86,18 @@ export type State = {
   toolConsults?: number
   consecutiveToolConsults?: number
   consecutiveToolFailures?: number
-  reviewCooldown?: { streak: number; until: number }
+  subagentConsults?: number
+  subagentActive?: Array<{ owner: string; until: number }>
+  subagentFailGen?: number
+  subagentFailPending?: boolean
+  reviewCooldown?: { streak: number; until: number; reason?: CooldownReason }
   reviewHalt?: 401 | 403 | 404
   pendingFinal?: boolean
   stopBlocks?: number
   finalNotice?: string
+  fail?: { tool: string; signature: string; count: number; nudged?: number }
+  healthSinceSeq?: number
+  alertThrottle?: { key: string; count: number; until: number }
   probe?: { first: string; count: number; marker: string }
   controlTurn?: boolean
   busy?: {
@@ -81,7 +109,7 @@ export type State = {
     compacted?: boolean
     settingsChanged?: boolean
   }
-  testing?: { owner: string; until: number; turn: number }
+  testing?: { owner: string; until: number; turn: number; settingsChanged?: boolean }
   main?: { provider: string; model: string; effort?: string }
   source?: 'sqlite' | 'sidecar'
 }
@@ -107,6 +135,7 @@ export type VerdictCounts = {
 export type Audit = {
   at: number
   kind: Kind | 'test'
+  subagent?: boolean
   provider?: string
   model?: string
   effort?: string
@@ -145,14 +174,54 @@ export class Store {
     }
     this.db = new DatabaseSync(sqlite, { timeout: 1200 })
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
-      CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, state TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, state TEXT NOT NULL, updated_at INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS pending(call TEXT PRIMARY KEY, id TEXT, cwd TEXT, question TEXT, ts INTEGER);
       CREATE TABLE IF NOT EXISTS audit(seq INTEGER PRIMARY KEY, id TEXT, entry TEXT);
       CREATE INDEX IF NOT EXISTS audit_session ON audit(id, seq);
       CREATE TABLE IF NOT EXISTS audit_original(seq INTEGER PRIMARY KEY REFERENCES audit(seq) ON DELETE CASCADE, text TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS seen(id TEXT, call TEXT, PRIMARY KEY(id,call));`)
+      CREATE TABLE IF NOT EXISTS seen(id TEXT, call TEXT, PRIMARY KEY(id,call));
+      CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS leases(owner TEXT PRIMARY KEY, id TEXT NOT NULL, kind TEXT NOT NULL, until INTEGER NOT NULL);`)
     // Enforce audit_original -> audit on every connection; a pragma is per connection.
     this.db.exec('PRAGMA foreign_keys=ON')
+    const version = Number(this.db.prepare('PRAGMA user_version').get()?.user_version ?? 0)
+    if (version < SCHEMA_VERSION) {
+      this.atomic(() => {
+        const currentVersion = Number(this.db.prepare('PRAGMA user_version').get()?.user_version ?? 0)
+        if (currentVersion >= SCHEMA_VERSION) return
+        if (currentVersion < 1) {
+          const cols = this.db.prepare('PRAGMA table_info(sessions)').all()
+          if (!cols.some((col) => col.name === 'updated_at')) {
+            this.db.exec('ALTER TABLE sessions ADD COLUMN updated_at INTEGER')
+          }
+          this.db.prepare('UPDATE sessions SET updated_at=? WHERE updated_at IS NULL OR updated_at=0').run(Date.now())
+        }
+        if (currentVersion < 2) {
+          // Initialize healthSinceSeq on legacy sessions that already have historical audit rows
+          // so upgrading does not trigger a spurious alert from pre-upgrade failures.
+          const rows = this.db
+            .prepare(
+              `SELECT s.id, s.state, MAX(a.seq) AS maxSeq
+               FROM sessions s
+               JOIN audit a ON a.id = s.id
+               WHERE json_valid(s.state) AND json_type(s.state, '$.healthSinceSeq') IS NULL
+               GROUP BY s.id`,
+            )
+            .all()
+          const patch = this.db.prepare('UPDATE sessions SET state=? WHERE id=?')
+          for (const row of rows) {
+            try {
+              const parsed = JSON.parse(String(row.state)) as State
+              parsed.healthSinceSeq = Number(row.maxSeq ?? 0)
+              patch.run(JSON.stringify(parsed), String(row.id))
+            } catch {
+              /* ignore malformed row */
+            }
+          }
+        }
+        this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
+      })
+    }
     if (posix) {
       for (const name of [
         'state.sqlite',
@@ -276,17 +345,227 @@ export class Store {
   state(id: string): State {
     const row = this.db.prepare('SELECT state FROM sessions WHERE id=?').get(sessionId(id))
     const state: State = row ? JSON.parse(String(row.state)) : { turn: 0, steps: 0, boundaries: [] }
-    if (state.busy && state.busy.until < Date.now()) releaseReview(state)
-    if (state.testing && state.testing.until < Date.now()) delete state.testing
+    const now = Date.now()
+    if (state.busy && state.busy.until < now) releaseReview(state)
+    if (state.testing && state.testing.until < now) delete state.testing
+    if (state.subagentActive) {
+      const active = state.subagentActive.filter((entry) => entry.until >= now)
+      if (active.length) state.subagentActive = active
+      else delete state.subagentActive
+    }
     return state
+  }
+  saveState(id: string, state: State, now = Date.now()) {
+    this.db
+      .prepare('INSERT OR REPLACE INTO sessions(id, state, updated_at) VALUES (?,?,?)')
+      .run(sessionId(id), JSON.stringify(state), now)
+  }
+  private closeLog(id: string) {
+    const fd = this.logs.get(id)
+    if (fd !== undefined) {
+      this.logs.delete(id)
+      try {
+        closeSync(fd)
+      } catch {
+        /* Already closed. */
+      }
+    }
+  }
+  private closeLogByHash(hash: string) {
+    for (const id of [...this.logs.keys()]) {
+      if (digest(id) === hash) this.closeLog(id)
+    }
   }
   update<T>(id: string, fn: (s: State) => T): T {
     return this.atomic(() => {
       const state = this.state(id)
       const result = fn(state)
-      this.db.prepare('INSERT OR REPLACE INTO sessions VALUES (?,?)').run(id, JSON.stringify(state))
+      this.saveState(id, state)
       return result
     })
+  }
+  latestAuditSeq(id: string): number {
+    const row = this.db.prepare('SELECT COALESCE(MAX(seq), 0) AS seq FROM audit WHERE id=?').get(sessionId(id))
+    return Number(row?.seq ?? 0)
+  }
+  // Must be invoked inside an active Store.atomic() write transaction so
+  // concurrent processes serialize admission on SQLite's BEGIN IMMEDIATE lock.
+  acquireLease(
+    owner: string,
+    id: string,
+    kind: Kind,
+    until: number,
+    now = Date.now(),
+    limit = MAX_GLOBAL_CONCURRENT_LEASES,
+  ): boolean {
+    this.db.prepare('DELETE FROM leases WHERE until < ?').run(now)
+    const active = Number(this.db.prepare('SELECT count(*) AS count FROM leases').get()?.count ?? 0)
+    if (active >= limit) return false
+    this.db
+      .prepare('INSERT INTO leases(owner, id, kind, until) VALUES (?,?,?,?)')
+      .run(owner, sessionId(id), kind, until)
+    return true
+  }
+  releaseLease(owner?: string) {
+    if (!owner) return
+    this.db.prepare('DELETE FROM leases WHERE owner=?').run(owner)
+  }
+  reviewHealth(id: string, sinceSeq = 0): ReviewHealth {
+    const rows = this.db
+      .prepare(
+        `SELECT json_extract(entry,'$.outcome') AS outcome FROM audit
+         WHERE id=? AND seq>?
+           AND json_extract(entry,'$.kind') IN ('proactive','final')
+           AND json_extract(entry,'$.outcome') NOT IN (${NON_PROVIDER_SQL})
+         ORDER BY seq DESC LIMIT ?`,
+      )
+      .all(sessionId(id), sinceSeq, HEALTH_WINDOW_SIZE)
+    return evaluateReviewHealth(rows.map((r) => String(r.outcome ?? '')))
+  }
+  prune(
+    options: {
+      now?: number
+      maxAgeDays?: number
+      maxAuditPerSession?: number
+      force?: boolean
+    } = {},
+  ): boolean {
+    const now = options.now ?? Date.now()
+    const maxAgeMs = (options.maxAgeDays ?? DEFAULT_RETENTION_DAYS) * 24 * 60 * 60 * 1000
+    const maxAudit = options.maxAuditPerSession ?? MAX_AUDIT_PER_SESSION
+    if (!options.force) {
+      const last = Number(this.db.prepare("SELECT value FROM meta WHERE key='last_gc_at'").get()?.value ?? 0)
+      if (last > 0 && now - last < PRUNE_INTERVAL_MS) return false
+    }
+    const { ran, removedIds, liveHashes } = this.atomic(() => {
+      if (!options.force) {
+        const last = Number(this.db.prepare("SELECT value FROM meta WHERE key='last_gc_at'").get()?.value ?? 0)
+        if (last > 0 && now - last < PRUNE_INTERVAL_MS) {
+          return { ran: false, removedIds: [] as string[], liveHashes: new Set<string>() }
+        }
+      }
+      this.db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES ('last_gc_at', ?)").run(String(now))
+      this.db.prepare('DELETE FROM pending WHERE ts<?').run(now - 30_000)
+      this.db.prepare('DELETE FROM leases WHERE until<?').run(now)
+
+      const cutoff = now - maxAgeMs
+      const removedIds: string[] = []
+      const liveHashes = new Set<string>()
+      const sessionIds = new Set<string>()
+      const rows = this.db.prepare('SELECT id, state, updated_at FROM sessions').all()
+      const delSession = this.db.prepare('DELETE FROM sessions WHERE id=?')
+      const delAudit = this.db.prepare('DELETE FROM audit WHERE id=?')
+      const delSeen = this.db.prepare('DELETE FROM seen WHERE id=?')
+      const delPending = this.db.prepare('DELETE FROM pending WHERE id=?')
+      const delLease = this.db.prepare('DELETE FROM leases WHERE id=?')
+
+      for (const row of rows) {
+        const sid = String(row.id)
+        sessionIds.add(sid)
+        const updatedAt = Number(row.updated_at ?? 0)
+        let activeLease = false
+        try {
+          const parsed = JSON.parse(String(row.state)) as State
+          activeLease = Boolean(
+            (parsed.busy && parsed.busy.until >= now) ||
+              (parsed.testing && parsed.testing.until >= now) ||
+              parsed.subagentActive?.some((entry) => entry.until >= now),
+          )
+        } catch {
+          /* Malformed row can be expired once past cutoff. */
+        }
+        if (!activeLease && updatedAt < cutoff) {
+          delSession.run(sid)
+          delAudit.run(sid)
+          delSeen.run(sid)
+          delPending.run(sid)
+          delLease.run(sid)
+          removedIds.push(sid)
+        } else {
+          liveHashes.add(digest(sid))
+        }
+      }
+
+      // Expire orphan audit/seen rows without a session row if their latest entry is past cutoff.
+      const orphanAudits = this.db
+        .prepare("SELECT id, MAX(json_extract(entry,'$.at')) AS last_at FROM audit GROUP BY id")
+        .all()
+      for (const row of orphanAudits) {
+        const sid = String(row.id)
+        if (sessionIds.has(sid)) continue
+        const lastAt = Number(row.last_at ?? 0)
+        if (lastAt < cutoff) {
+          delAudit.run(sid)
+          delSeen.run(sid)
+          removedIds.push(sid)
+        } else {
+          liveHashes.add(digest(sid))
+        }
+      }
+
+      // Enforce per-session audit retention cap on remaining active sessions.
+      const capped = this.db.prepare('SELECT id FROM audit GROUP BY id HAVING count(*) > ?').all(maxAudit)
+      const trimAudit = this.db.prepare(
+        'DELETE FROM audit WHERE id=? AND seq NOT IN (SELECT seq FROM audit WHERE id=? ORDER BY seq DESC LIMIT ?)',
+      )
+      for (const row of capped) {
+        const sid = String(row.id)
+        trimAudit.run(sid, sid, maxAudit)
+      }
+      return { ran: true, removedIds, liveHashes }
+    })
+    if (!ran) return false
+
+    const safeUnlink = (path: string) => {
+      try {
+        const stat = lstatSync(path, { throwIfNoEntry: false })
+        if (stat?.isFile()) unlinkSync(path)
+      } catch (err) {
+        debug('store', 'prune_unlink_failed', err)
+      }
+    }
+    for (const sid of removedIds) {
+      this.closeLog(sid)
+      safeUnlink(this.log(sid))
+    }
+    try {
+      const cutoff = now - maxAgeMs
+      const tmpCutoff = now - ORPHAN_TMP_AGE_MS
+      for (const name of readdirSync(this.dir)) {
+        if (SIDECAR_FILE_RE.test(name)) {
+          const hash = name.slice(0, 64)
+          if (liveHashes.has(hash)) continue
+          const path = this.file(name)
+          const stat = lstatSync(path, { throwIfNoEntry: false })
+          if (!stat?.isFile() || stat.mtimeMs >= cutoff) continue
+          this.closeLogByHash(hash)
+          safeUnlink(path)
+        } else if (TEMP_FILE_RE.test(name)) {
+          const path = this.file(name)
+          const stat = lstatSync(path, { throwIfNoEntry: false })
+          if (!stat?.isFile() || stat.mtimeMs >= tmpCutoff) continue
+          safeUnlink(path)
+        }
+      }
+    } catch (err) {
+      debug('store', 'prune_dir_failed', err)
+    }
+    return true
+  }
+  pruneSafe(
+    options?: {
+      now?: number
+      maxAgeDays?: number
+      maxAuditPerSession?: number
+      force?: boolean
+    },
+  ): boolean {
+    try {
+      return this.prune(options)
+    } catch (err) {
+      debug('store', 'prune_failed', err)
+      return false
+    }
   }
   // Called inside the lease completion transaction. Keep large originals out of
   // paged results and the five-second UI refresh, and scope every read by id.
@@ -302,15 +581,19 @@ export class Store {
     return row.text
   }
   summary(id: string) {
+    const counted = `json_extract(entry,'$.kind') IS NOT 'test' AND json_extract(entry,'$.outcome') IS NOT 'final_capped'`
     const row = this.db.prepare(`SELECT count(*) entries,
-        count(*) FILTER (WHERE json_extract(entry,'$.outcome') IS NOT 'final_capped') calls,
-        total(json_extract(entry,'$.duration')) duration,
-        total(json_extract(entry,'$.usage.input')) input, total(json_extract(entry,'$.usage.output')) output,
-        total(json_extract(entry,'$.usage.cached')) cached, count(json_extract(entry,'$.usage')) reported,
-        sum(CASE WHEN json_extract(entry,'$.verdict')='proceed' THEN 1 ELSE 0 END) proceed,
-        sum(CASE WHEN json_extract(entry,'$.verdict')='proceed_with_changes' THEN 1 ELSE 0 END) proceed_with_changes,
-        sum(CASE WHEN json_extract(entry,'$.verdict')='stop' THEN 1 ELSE 0 END) stop,
-        sum(CASE WHEN json_extract(entry,'$.verdict')='unknown' THEN 1 ELSE 0 END) unknown
+        count(*) FILTER (WHERE ${counted}) calls,
+        count(*) FILTER (WHERE json_extract(entry,'$.kind') = 'test') tests,
+        total(json_extract(entry,'$.duration')) FILTER (WHERE ${counted}) duration,
+        total(json_extract(entry,'$.usage.input')) FILTER (WHERE ${counted}) input,
+        total(json_extract(entry,'$.usage.output')) FILTER (WHERE ${counted}) output,
+        total(json_extract(entry,'$.usage.cached')) FILTER (WHERE ${counted}) cached,
+        count(json_extract(entry,'$.usage')) FILTER (WHERE ${counted}) reported,
+        sum(CASE WHEN json_extract(entry,'$.verdict')='proceed' THEN 1 ELSE 0 END) FILTER (WHERE ${counted}) proceed,
+        sum(CASE WHEN json_extract(entry,'$.verdict')='proceed_with_changes' THEN 1 ELSE 0 END) FILTER (WHERE ${counted}) proceed_with_changes,
+        sum(CASE WHEN json_extract(entry,'$.verdict')='stop' THEN 1 ELSE 0 END) FILTER (WHERE ${counted}) stop,
+        sum(CASE WHEN json_extract(entry,'$.verdict')='unknown' THEN 1 ELSE 0 END) FILTER (WHERE ${counted}) unknown
         FROM audit WHERE id=?`).get(sessionId(id))!
     const latest = this.db.prepare(`SELECT json_extract(entry,'$.text') AS text FROM audit
         WHERE id=? AND json_extract(entry,'$.kind')!='test' AND json_extract(entry,'$.outcome') IN ('advice','truncated')
@@ -325,6 +608,7 @@ export class Store {
       totals: {
         entries: Number(row.entries),
         calls: Number(row.calls),
+        tests: Number(row.tests),
         duration: Number(row.duration),
         input: Number(row.input),
         output: Number(row.output),

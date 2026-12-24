@@ -1,6 +1,7 @@
 node_modules/
 dist/
 .mimosa/
+.serena/
 *.log
 .env*
 secrets.json

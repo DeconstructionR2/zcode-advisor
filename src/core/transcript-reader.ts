@@ -1,4 +1,4 @@
-import { closeSync, fstatSync, openSync, readSync, statSync } from 'node:fs'
+import { closeSync, existsSync, fstatSync, openSync, readSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
@@ -677,6 +677,80 @@ export function readMain(home: string, id: string): Main | undefined {
   return snapshot(home, (db) =>
     selectedModel(db, id) ?? selection(latestEntry(db, id, 'runtime/prompt_snapshot', true)),
   )
+}
+
+export type SessionLineage =
+  | { status: 'ok'; rootId: string; parentId: string; cwd?: string }
+  | { status: 'root'; cwd?: string }
+  | { status: 'invalid' }
+  | { status: 'missing'; rootExists?: boolean }
+  | { status: 'db_unavailable' }
+  | { status: 'error' }
+
+export function readSessionLineage(
+  home: string,
+  id: string,
+  expectedRootId?: string,
+): SessionLineage {
+  const file = join(home, 'cli', 'db', 'db.sqlite')
+  if (!existsSync(file)) return { status: 'db_unavailable' }
+  const url = pathToFileURL(file)
+  url.searchParams.set('mode', 'ro')
+  try {
+    const db = new DatabaseSync(url.href, { readOnly: true, timeout: 500 })
+    try {
+      db.exec('BEGIN')
+      const cols = db.prepare('PRAGMA table_info(session)').all() as Array<{ name?: unknown }>
+      const colNames = new Set(cols.map((c) => str(c.name)))
+      if (!colNames.has('parent_id')) return { status: 'error' }
+      const hasDir = colNames.has('directory')
+      const stmt = db.prepare(
+        hasDir
+          ? 'SELECT parent_id, directory FROM session WHERE id = ?'
+          : 'SELECT parent_id FROM session WHERE id = ?',
+      )
+      const readRow = (targetId: string): { parentId?: string; cwd?: string } | null => {
+        const row = stmt.get(targetId) as Record<string, unknown> | undefined
+        if (!row) return null
+        return {
+          parentId: str(row.parent_id).trim() || undefined,
+          cwd: hasDir ? str(row.directory).trim() || undefined : undefined,
+        }
+      }
+
+      const first = readRow(id)
+      if (!first) {
+        const rootRow = expectedRootId ? readRow(expectedRootId) : null
+        return {
+          status: 'missing',
+          ...(expectedRootId !== undefined && { rootExists: rootRow !== null && !rootRow.parentId }),
+        }
+      }
+      const { parentId: directParent, cwd } = first
+      if (!directParent) return { status: 'root', ...(cwd && { cwd }) }
+
+      // Walk parent_id upward with cycle protection and depth cap to find the owning root session.
+      // A dangling parent_id whose target session row does not exist fails closed as 'invalid'.
+      const visited = new Set<string>([id])
+      let currentId = directParent
+      for (let depth = 0; depth < 8; depth++) {
+        if (visited.has(currentId)) return { status: 'invalid' }
+        visited.add(currentId)
+        const ancestor = readRow(currentId)
+        if (!ancestor) return { status: 'invalid' }
+        if (!ancestor.parentId) {
+          return { status: 'ok', rootId: currentId, parentId: directParent, ...(cwd && { cwd }) }
+        }
+        currentId = ancestor.parentId
+      }
+      return { status: 'invalid' }
+    } finally {
+      db.close()
+    }
+  } catch (err) {
+    debug('transcript', 'lineage_failed', err)
+    return { status: 'error' }
+  }
 }
 
 function metadata(db: DatabaseSync, id: string) {

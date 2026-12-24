@@ -5,7 +5,7 @@
     {
       "name": "zcode-advisor",
       "source": "./",
-      "version": "0.2.9",
+      "version": "0.3.0",
       "description": "Consult an independent model or review work automatically before delivery.",
       "displayName": "Advisor",
       "displayName_i18n": { "zh-CN": "顾问 · Advisor" },

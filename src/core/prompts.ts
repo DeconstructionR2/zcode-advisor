@@ -30,7 +30,7 @@ const RULES = {
   prevModelThink:
     "Text inside <prev_model_think> is the agent's own reasoning; it may be wrong, so do not treat it as verified fact.",
   omittedMessages:
-    'A long transcript may leave out earlier messages; a marker shows where. Do not conclude the agent skipped something only because you cannot see it.',
+    'Earlier messages may be omitted across one or more gaps (marked inline, summarized after </transcript>), and earlier user messages may be truncated. Do not conclude the agent skipped something just because it is absent.',
   imageCheck:
     "When the transcript contains images of the result, study the most recent ones before you answer and check them against the user's own words: is every subject they named present, recognisable and drawn correctly (for a real-world object, its real shape and the real layout of its parts); does the opening view show what the request says should come first; is the interface in the user's language; are there visible defects such as blank areas, cut-off or overlapping text, or missing assets? Each mismatch you can see in an image counts, even when the agent says the work is done.",
   imagesOverDescription:
@@ -64,6 +64,7 @@ Rules:
 - Disagree directly when the evidence warrants it, even if the agent already stated a preference; do not pad agreement or invent findings just to fill a section.
 - When recommending one viable option over another, briefly state what evidence would change your recommendation.
 - ${RULES.omittedMessages}
+- Optional context request (at most once): if omitted context is essential, omit \`Verdict:\`/sections and reply ONLY with \`## Context request\` + 1–3 JSON lines: \`{"kind":"message_range","fromId":"...","toId":"..."}\` (opt \`maxChars\`) or \`{"kind":"file","path":"relative/path"}\` (opt \`offsetBytes\`,\`maxBytes\`). Allowlisted workspace source/config/doc files only (no \`.mod\`/\`.lock\`/\`.sum\`, \`.env\`, keys, secrets, or external paths).
 ${seesImages ? TOOL_IMAGE_RULES : TOOL_NO_IMAGE_RULES}
 - Keep the advice under 300 words unless the situation genuinely needs more.`
 }
@@ -106,6 +107,7 @@ Rules:
 - Address the agent directly and be concrete: name files, functions, commands and sources.
 - ${RULES.onlyVisible}. ${RULES.prevModelThink}
 - Separate verified transcript facts from assumptions; disagree directly when evidence contradicts the agent, and never invent concerns just to say something.
+- When new evidence overturns your earlier advice, explicitly retract or revise it instead of repeating or defending the outdated concern.
 - ${RULES.omittedMessages}
 ${seesImages ? IMAGE_RULES : NO_IMAGE_RULES}`
 }
@@ -120,9 +122,13 @@ export type PreFlightReason =
   | 'same_model'
   | 'unsupported_effort'
   | 'busy'
+  | 'global_busy'
   | 'consult_limit'
   | 'consecutive_consult_limit'
   | 'consecutive_failure_limit'
+  | 'subagent_consult_limit'
+  | 'subagent_turn_limit'
+  | 'subagent_failure_limit'
 
 const NO_REVIEW_CLAIM = 'Do not claim to the user that the advisor reviewed this work.'
 
@@ -131,19 +137,27 @@ export function preflightFallback(reason: PreFlightReason): string {
     case 'missing_model':
       return 'No advisor model is selected for this session. Ask the user to select an advisor model in the Advisor panel or with /advisor model, and continue with your own judgement.'
     case 'missing_key':
-      return 'The selected advisor provider has no API key configured. Ask the user to add credentials in the Advisor panel (never read config files or request secrets in chat), and continue with your own judgement.'
+      return 'The selected advisor provider has no API key configured (or only a placeholder value). Ask the user to add credentials in the Advisor panel (never read config files or request secrets in chat), and continue with your own judgement.'
     case 'same_model':
       return 'The configured advisor matches the active main model without a distinct higher reasoning effort, so consultation is unavailable. Ask the user to choose a stronger model or higher effort, and continue with your own judgement.'
     case 'unsupported_effort':
       return 'The configured reasoning effort is not supported by the selected advisor model. Ask the user to adjust the effort in the Advisor panel, and continue with your own judgement.'
     case 'busy':
       return 'Another advisor consultation is already in progress for this session. Continue with your own judgement.'
+    case 'global_busy':
+      return 'Too many advisor consultations are already running across sessions. Continue with your own judgement.'
     case 'consult_limit':
       return 'The advisor consultation soft limit for this turn has been reached. Continue with your own judgement, or let the user run /advisor ask if another review is needed.'
     case 'consecutive_consult_limit':
       return 'Advisor was already consulted consecutively without new tool steps in between. Act on the existing advice or gather new evidence first, or let the user run /advisor ask.'
     case 'consecutive_failure_limit':
       return 'Recent advisor consultations failed repeatedly without intervening tool steps, so automatic retries are paused for now. Continue with your own judgement, adjust advisor settings, or let the user run /advisor ask.'
+    case 'subagent_consult_limit':
+      return 'This subagent has reached its advisor consultation limit for its delegated task. Finalize and return your own conclusion to the main agent.'
+    case 'subagent_turn_limit':
+      return 'The subagent advisor consultation limit for the current parent turn has been reached. Finalize and return your own conclusion to the main agent.'
+    case 'subagent_failure_limit':
+      return 'Recent advisor consultations for this subagent failed repeatedly, so retries are paused until advisor settings are updated in the parent session. Finalize and return your own conclusion to the main agent.'
   }
 }
 
@@ -161,6 +175,8 @@ export function fallback(outcome: string): string {
     case 'unavailable':
     case 'model_unavailable':
       return 'The advisor model selected for this session is currently unavailable. Continue with your own judgement.'
+    case 'session_unbound':
+      return 'This advisor tool call could not be bound to an active session (for example, the PreToolUse binding expired or host session metadata was missing or mismatched), so no advisor model request was sent. Continue with your own judgement.'
     case 'busy':
       return preflightFallback('busy')
     case 'consult_limit':
@@ -179,6 +195,10 @@ export function fallback(outcome: string): string {
       return 'Cancelled.'
     case 'withheld':
       return 'The advisor could not answer this request. Continue with your own judgement.'
+    case 'context_request_denied':
+      return 'The advisor requested disallowed or unavailable context, so no additional files were read and no advice was returned. Continue with your own judgement.'
+    case 'context_request_recursive':
+      return 'The advisor requested additional context a second time after supplemental context was already provided, so no advice was returned. Continue with your own judgement.'
     case 'rate_limited':
       return 'The advisor returned no advice (rate limit exceeded). Continue with your own judgement.'
     case 'timeout':

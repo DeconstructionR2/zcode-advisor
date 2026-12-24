@@ -18,6 +18,7 @@ const outcomes = new Map(
     model_unavailable: '模型不可用',
     busy: '当时已有评审在进行',
     review_cooldown: '当时处于超时冷却期',
+    rate_limit_cooldown: '当时处于限流冷却期',
     final_capped: '已达终审打回上限',
     consult_limit: '已达咨询上限',
     provider_error: '供应商错误',
@@ -34,17 +35,25 @@ const outcomes = new Map(
 )
 
 export function reviewWarning(view: View) {
-  const { finalNotice, reviewHalt, reviewCooldownUntil } = view
+  const { finalNotice, reviewHalt, reviewCooldownUntil, reviewCooldownReason } = view
   const warnings: string[] = []
   if (reviewHalt) {
     const check = reviewHalt === 404 ? '模型名称和服务地址' : '供应商凭据和访问权限'
-    warnings.push(`自动评审已暂停（HTTP ${reviewHalt}）。请检查${check}，修正配置或成功手动咨询后恢复。`)
+    const manual = view.selection.mode === 'tool' || view.selection.mode === 'hybrid'
+    const recovery = manual
+      ? '修正配置、测试连通通过、重新启用或成功手动咨询后恢复'
+      : '修正配置、测试连通通过或重新启用后恢复'
+    warnings.push(`自动评审已暂停（HTTP ${reviewHalt}）。请检查${check}，${recovery}。`)
   } else if (finalNotice === 'review_halted') {
     warnings.push('上次自动评审未完成。')
   } else if (finalNotice) warnings.push(`上次终审未完成（${outcomes.get(finalNotice) ?? '请查看账本'}）。`)
   if (reviewCooldownUntil && reviewCooldownUntil > Date.now()) {
     const resume = new Date(reviewCooldownUntil).toLocaleTimeString('zh-CN')
-    warnings.push(`自动评审超时，${resume} 后可再次巡检或终审。`)
+    const label = reviewCooldownReason === 'rate_limited' ? '自动评审触发限流' : '自动评审超时'
+    warnings.push(`${label}，${resume} 后可再次巡检或终审。`)
+  }
+  if (!reviewHalt && view.reviewHealth?.alert) {
+    warnings.push(`自动评审异常告警（${view.reviewHealth.alert.summary}）：${view.reviewHealth.alert.action}`)
   }
   return warnings.join(' ')
 }
@@ -83,6 +92,7 @@ export function ledger(ui: UI, compact: boolean, run: Run) {
   let oldest = Infinity, newest = 0
   const loaded = {
     calls: 0,
+    tests: 0,
     duration: 0,
     input: 0,
     output: 0,
@@ -131,7 +141,7 @@ export function ledger(ui: UI, compact: boolean, run: Run) {
     const row = el('li')
     const skipped = outcome === 'final_capped'
     const title = [
-      kinds[kind],
+      kind === 'tool' && entry.subagent ? '子智能体咨询' : kinds[kind],
       outcomes.get(outcome) ?? outcome,
       verdict ? (verdictLabels[verdict] ?? verdict) : '',
       skipped ? '' : duration(entry.duration),
@@ -159,6 +169,10 @@ export function ledger(ui: UI, compact: boolean, run: Run) {
     known.add(seq)
     newest = Math.max(seq, newest)
     if (skipped) return
+    if (kind === 'test') {
+      loaded.tests++
+      return
+    }
     loaded.calls++
     loaded.duration += entry.duration
     if (verdict && verdict in loaded.verdicts) loaded.verdicts[verdict]++
@@ -187,12 +201,16 @@ export function ledger(ui: UI, compact: boolean, run: Run) {
     const missing = sum.calls - sum.reported
     const coverage = missing ? ` · ${count(missing)} 次用量未知` : ''
     const verdictStats = verdictSummary(sessionTotals?.verdicts ?? loaded.verdicts)
+    const testCount = sessionTotals?.tests ?? loaded.tests
+    const testNote = testCount ? `（另含 ${count(testCount)} 次连接测试）` : ''
     text(
       totals,
       sum.calls
-        ? `${scope} ${count(sum.calls)} 次 · 总耗时 ${duration(sum.duration)}${coverage}${verdictStats}\n` +
+        ? `${scope} ${count(sum.calls)} 次 · 总耗时 ${duration(sum.duration)}${coverage}${verdictStats}${testNote}\n` +
           (sum.reported ? `${missing ? '已报告：' : ''}${tokens(sum)}` : '输入、输出和缓存命中率未知')
-        : '本会话暂无顾问记录。',
+        : testCount
+          ? `本会话暂无顾问咨询记录（含 ${count(testCount)} 次连接测试）。`
+          : '本会话暂无顾问记录。',
     )
   }
   let sessionTotals: View['totals']

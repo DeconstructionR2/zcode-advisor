@@ -1,0 +1,233 @@
+# zcode-advisor 路线图与裁决记录
+
+> **定位**：本文件是仓库后续改进的唯一权威待办清单，统一记录未完成事项、实现约束、验收标准、产品决策裁决、宿主行为约束和已否决方案。
+> **维护规则**：某一项落地并通过验收后，把它移入第 1 节的「已闭环索引」（一行简述即可）或直接从待办中删除；新产生的提案必须先对照第 6 节「已否决 / 不吸收清单」，避免重复论证已经否决的方案。
+> **当前基线**：基于 `da10583` 演进至版本 `0.3.0`，2026-12-23 已完成批次 1–3、D1、三轮复验阻塞项（P0–P2）及外部三模型复核全部 16 项成立缺陷的修复与独立复验（Node 26 / 22 均为 **355 tests / 346 pass / 0 fail / 9 skipped**，详录见 [2026-12-23-round3-review-backlog.md](./2026-12-23-round3-review-backlog.md)）。
+> **历史回溯**：2026-12-22 文档清理删除了 8 份旧文档（完整清单见第 7.4 节）。它们的原文仍保存在 git 提交 `da10583` 中，但其中的待办状态和测试计数大多已经过期，**不要**用 `git show` 把它们恢复进 `docs/` 继续当排期依据。
+
+## 0. 证据分级与验证门禁
+
+本文使用以下证据标签：
+
+- **【实测】**：2026-12-22 主会话直接阅读当前源码，或在临时数据目录中运行最小只读探针、测试命令核实；探针临时目录均已清理。
+- **【子代理直读】**：外部仓库源码或 API 元数据由只读调研子代理读取核对，未在本机执行外部代码；外部结论附带精确 commit SHA 或 permalink。
+- **【静态推断】**：根据当前代码分支、调用顺序或定时器语义推导，未在对应平台或真实宿主中复现。
+- **【未核实】**：尚未取得足够一手证据，实施或引用前必须先核实。
+
+每次代码改动的本地确定性门禁：
+
+```bash
+npm run typecheck
+npm run build
+npm test
+```
+
+- 涉及深度嵌套、序列化、解析器或正则的改动，必须额外用 Node `22.24.0` 跑一轮全量测试（nvm 路径通常为 `~/.local/share/nvm/versions/node/v22.24.0/bin/node`）。Node 22 输出 TAP 汇总（`# pass`），Node 26 输出 spec 汇总（`ℹ pass`），过滤汇总行时两种格式都要匹配。
+- 每条新增逻辑测试必须包含至少一个反向误伤用例（不该触发的场景不触发）和一个边界或绕过用例。安全守卫与资源上限守卫建议做局部变异验证（手动删除或反转守卫条件，确认测试会变红）。
+- 历史基线（`da10583`）【实测】：`npm run typecheck` 通过；Node `26.3.0` 与 Node `22.24.0` 下 `npm test` 均为 **329 项测试 / 320 通过 / 0 失败 / 9 平台跳过**（9 项为 Linux 下跳过的 Windows 专属用例；12-19 台账记录 Windows x64 Node `22.24.0` 对应该批次全量通过：329 项 / 316 通过 / 13 项 POSIX 跳过 / 0 失败，见提交 `da10583` 中的 `docs/2026-12-17-fix-review-record.md:85-90`）。`v0.3.0` 最新门禁【实测】：Node `26.3.0` 与 Node `22.24.0` 均为 **355 项测试 / 346 通过 / 0 失败 / 9 平台跳过**。
+
+---
+
+## 1. 已闭环索引（已实现，不再排期）
+
+以下事项经常被旧文档列为「待办」或「缺口」，但当前源码已经实现。后续会话不要重复施工：
+
+| 事项 | 当前实现与测试锚点 |
+|---|---|
+| 工具模式限次三闸与意图空转拦截 | 每回合软上限 4、连续零工具步 2、连续失败 3（含发送前预检失败），`/advisor ask` 与真实新回合重置预算：`src/core/consultation.ts:35-37,220-236,501-510`、`src/hooks/dispatch.ts:609-612`。`isIntentStub` 与降档重试：`src/core/prompts.ts:280-310`、`consultation.ts:97-125,369-375`。 |
+| `Verdict:` 三态结论与 `unknown` 容错、防伪造 | `parseVerdict` 双通道（标签行 + 标题节）交叉校验、矛盾降 `unknown`、代码围栏与引用块排除、Pass C 首行裸词：`src/core/prompts.ts:326-487`。`test/transcript.test.ts` 有对应测试。 |
+| review 模式哨兵放宽与防伪（旧 P1-7 / L2） | `reviewText` 接受精确 `NO_CONCERNS` 及 `NO_CONCERNS. All verified.` 等完整无问题短答，`NO_CONCERNS but verify this.` 仍按建议处理；截断与限定词不静默：`src/core/prompts.ts:495-509`。 |
+| 细粒度预检文案与侧写降级提示 | `PreFlightReason` 12 种原因分别给出可操作提示；`toolFallback` 只对工具模式的无建议结局追加「不得声称已复核」；侧写回退时在 `opening` 写入 `SIDECAR_NOTE`：`src/core/prompts.ts:119-219`、`src/core/transcript-serializer.ts:45-46,291-300`。 |
+| 巡检失败后漏终审修复（旧 1.1 / P0-4 前置） | `State.pendingFinal` 与统一的 `finalDue(state)`（含 `steps`、`pendingFinal`、`compacted`）；非中断的 `proactive` 失败设置 `pendingFinal=true`，不干扰步数间隔；失败的 `tool` 咨询返还未审 `reserved.steps`：`src/core/consultation.ts:53-62,465-481`。 |
+| 终审打回上限与到顶告知（旧 P0-1） | `MAX_STOP_BLOCKS = 2`、`stopBlocks` 计数与 `stop_hook_active` 双拼写防御、`final_capped` 零计费审计与一次性 UPS 告知：`src/core/consultation.ts:201-215,483-484`、`src/hooks/dispatch.ts:594-605`。 |
+| 超时冷却与确定性停机（旧 P0-2、B1-1、B1-2） | `timed_out` 触发 3 / 10 / 30 分钟跨回合冷却，`rate_limited` 触发 1 / 5 / 15 分钟跨回合限流冷却（带 `reason` 字段同步面板/浮层文案与 `reviewEverySteps` 清除）；HTTP 429/408/502/503/504 及限流业务码单次请求内退避重试（解析并封顶 `Retry-After`、共享 `signal` deadline）；HTTP 401/403/404 停机支持通过连接测试成功（`resetProviderFailures` 同步撤销过期 `testing` 租约防迟到覆盖）、`/advisor on`、面板「恢复自动评审」按钮、修改目标配置或 `tool`/`hybrid` 手动咨询恢复，且按模式渲染文案。 |
+| 占位符 API Key 守卫（旧 P1-3 / B1-3） | `src/core/credential.ts` 提供共享线性占位符判定（不按长度拦截，保留 `local`/`test`/`none`），直接用于 `importer.ts`、`config.ts`（`saveProvider` 与 `usableKey`）和前端 `provider-editor.ts`，并经 `usableKey()` 间接作用于 `consultation.ts` 与 `actions.ts`。 |
+| 会话绑定错误区分与匿名兜底收紧（B1-4） | `src/hooks/binding.ts` 的 `consume()` 要求明确 `_session_id`（移除匿名兜底），保持一次性票据与防重放；`src/mcp/server.ts` 将绑定失败拆为独立 `session_unbound` 提示文案，明确说明未发送模型请求。 |
+| `off` 状态优先、账本口径统一与撤回规则（B1-5） | `eligibilityOf` 优先返回 `'off'`，同时 `actions.ts` 的 `test` 改用 `canAdvise` 保持 `off` 模式下 `same_model` 提示；`Store.summary()` 与前端 `ledger.ts` 统一排除 `kind === 'test'` 与 `final_capped` 并单列 `tests` 计数（`entries` 保持总行数）；`reviewSystemPrompt` 补充新证据推翻旧建议时明确撤回/修正规则。 |
+| 极小窗口 `keptTail === 1` 滑窗缓存稳定（B3-0） | 正文省略标记改为静态 `[... earlier messages omitted ...]` 并仅在末段省略空隙 `lastGapStart` 处显式 `endBlock()`（若前一条消息在 `boundaries` 内则推迟至该省略标记处合并切块，避免双切块），精确省略数移入非缓存 `trailer`，保证 `keptTail === 1` 跨追加首块逐字节不变且 Anthropic `cache_control` 命中。 |
+| 版本号一致性测试门禁 | `test/package.test.ts` 已补齐 `package.json`、`package-lock.json`（2 处）、`.zcode-plugin/plugin.json`、`marketplace.json`、`src/mcp/server.ts` 与 `src/ui/panel.ts` 共 6 文件 7 处版本号校验。 |
+| 状态、审计账本与侧写自动回收（旧 P1-4 / B2-1） | `Store` 新增 `PRAGMA user_version = 2` 一次性迁移（v1 给 `sessions` 补 `updated_at` 并同步 `update`/`deleteProvider`/`resetProviderFailures`；v2 经 `json_valid(s.state)` 守卫防坏行启动崩溃，为已有历史审计记录的老会话初始化 `healthSinceSeq` 避免升级后误告警）、SQLite `meta` 表 24 小时节流与 `Store.prune()`/`pruneSafe()`：回收 30 天超龄无租约会话及级联 `audit`/`audit_original`/`seen`/侧写 `.jsonl`、活跃会话按最新 500 条裁剪 `audit`、按 `digest(id)` 匹配关闭缓存 fd 后清理孤儿 `<64hex>.jsonl`（`lstatSync` 不跟随 symlink）与 24h 孤儿 UUID `.tmp`；在 MCP 启动与 `SessionStart` 静默调用。 |
+| 卡关检查点（旧 P0-3 / B2-2） | `src/hooks/dispatch.ts` 新增线性时间 `failureSignature()`（兼容对象/字符串/details 形态，归一化 ISO 时间戳、8+ 位十六进制、数字与空白，截断 512 字符）与 `State.fail` 计数；在 `tool`/`hybrid` 模式下同签名连续失败 `>= 2` 次注入简短 `<advisor-hint>`（上限 2 次、不含原始错误、不 `deny`、零付费调用），与 `hybrid` 同一步巡检结果合并返回；同工具成功、新用户回合清零，跳过中断与插件自身工具。 |
+| 失败分类统计与滑窗告警（旧 P0-5 / B2-3） | 新增共享分类模块 `src/core/failure-health.ts` 与 `Store.reviewHealth()`（SQL 先过滤非供应商中断/短路白名单再 `LIMIT 10`，并按 `State.healthSinceSeq` 随配置修复重置水位而不删账本）；连续失败 `>= 3` 或近 10 次失败 `>= 6` 且占比 `>= 50%` 时按主因类别给出修复指引，经 `UserPromptSubmit` 按 `1h / 3h / 6h / 24h` 每会话 SQLite 节流提醒，并同步 `/advisor status`、面板与快捷按钮。 |
+| 超预算保留真实用户消息与非缓存完整性自述（旧 P1-1 + P1-2 / B3-1） | `src/core/transcript-serializer.ts` 改为 O(N) 增量成本与空隙计量：超预算时按优先级钉住中途真实用户消息（最新优先、先脱敏再代理对安全限幅、固定预算份额回填），每段省略空隙输出静态 `[... earlier messages omitted ...]` 并在末段空隙后切出稳定缓存前缀块，在非缓存 `trailer` 输出 `Transcript coverage`（含收录数、省略数、空隙数、省略 ID 区间、截断用户消息数、来源与 200k/窗口/overflow 预算档位）；区分 `completeCoverage` 快速路径并按实际最大可能空隙数构造 `worstRanges`，最终 `overflow` 在真实 `system` + `blocks` 组装后按实际成本重算，彻底消除假 `overflow` 且 4 项包络变异测试全杀；`redact.ts`/`config.ts`/`transcript-serializer.ts` 已完成跨块脱敏结构性重写（`redactParts` + `redactMessageSlots`，覆盖 `user`/`assistant`/`tool` 及夹图跨槽原位投影，不乱序、不误转义合法包装、线性时间 O(N)）。 |
+| 宿主侧单轮 `Context request` 补料（旧 P2-4 / B3-3） | 新增 `src/core/context-request.ts` 并在 `tool` 模式下开放最多 1 轮非递归补料：支持从已读 `Transcript` 切片的 `message_range`（与主路径共用 `formatMessageLines`/`redactMessageSlots`）与经 `realpath` 严格限定在会话 `cwd` 内、扩展名白名单、敏感路径/文件名黑名单（支持空格/复数 `service-accounts`、`kubeconfig*`/`htpasswd` 一律拦截，`credential`/`secret`/`vault`/`tokens.*`/`auth.*` 拦截配置与数据文件并放行 `.ts`/`.js`/`.py` 等源码且读出仍全量脱敏）、`fstatSync` 与 64 KiB 读上限保护的 `file` 补料（`<=256 KiB` 整文件、`>256 KiB` 经 `MAX_PEM_SPAN + 1024`（33 KiB）前后补读 + 最多 32 KiB 行首回溯并严格校验行首锚定，落在超长单行内部或无头多行 PEM 内部时 fail-closed 拒读；`collectPemSpans` 改为无 32 KiB 截断悬崖的 O(N) 线性扫描；`diffSpans` 按标记游标缓存保持 O(N) 并合并相邻替换标记，仅从 `cleanText` 映射原文字节区间实现零漂移切片；`truncateSurrogateSafe` 对 `NaN`/非有限数 fail-closed；围栏按 CommonMark 字符与长度严格匹配；围栏外存在 `## Context request` 且缺少正式 `1. Requirements`/`2. Risks` 建议节时一律按 `withheld` 拒答；二轮重复补料使用独立 `context_request_recursive` 文案；`toolSystemPrompt` 明确 1–3 条上限、可选参数与白名单）；补料追加为新的非缓存块不破坏既有缓存前缀，越界或敏感请求零二次请求直接拒答；`binding.ts` 新增 `consumeBinding()` 将会话 `cwd` 传入 `consult()`。 |
+| 跨会话全局并发名额（旧 P2-5 / B3-4） | `Store` 新增 SQLite `leases` 表与 `acquireLease()`/`releaseLease()`（默认上限 `4`），在 `Store.atomic()`（`BEGIN IMMEDIATE`）内原子清理过期租约并准入；正常 `finalize` 及 `config.ts`（`select`/`deleteProvider`）与 `dispatch.ts`（`UserPromptSubmit`）三处提前释放路径同步删除租约行；超限非计费降级为 `busy`/`global_busy` 且不丢步数。 |
+| 子智能体受限双通道咨询（决策 D1） | 保留主会话 `PreToolUse` 一次性 `pending` 票据防重放语义不变；新增 `readSessionLineage()` 与 `resolveSubagentBinding()` 面向不跑 `PreToolUse` 的子智能体，严格区分宿主 DB 正常/缺失/损坏异常（DB 异常、缺 `parent_id`、悬空 `parent_id`、根会话、环链、无有效 `rootId`、带 `_session_id` 参数或 `runtime_scope: 'main'`、重复 `span_id` 一律 fail-closed；无 DB 父链回退路径强制要求 `runtime_scope: 'subagent'`、已校验 `root_session_id` 与一次性 `span_id`；注：当前本机宿主打包产物 `zcode.cjs` 仅在 `db.sqlite` 先行落库 `parent_id` 走 `ok` 态，MCP `trace` 暂不下发 `root_session_id`，因此 `missing`/`db_unavailable` 回退路径对当前宿主保持 fail-closed）；子智能体仅读取自身转录、继承顶层父会话配置（`off`/`proactive` 拒答）、受单子智能体上限 2 次、真实失败连败上限 2 次（0-HTTP 预检失败不计连败，且父会话经 `select`/`saveProvider`/`importProviders` 递增 `configGen` 时自动解锁，无关 `defaultAdvisor` 修改不会误清子连败）、父回合所有子智能体合计上限 8 次（新回合重置）与全局并发租约上限 4 重约束，审计入账父会话并标注 `subagent: true`（面板展示「子智能体咨询」），父会话改配置或关闭时即时撤销在途子智能体咨询。 |
+| 终审失败/跳过一次告知通道（旧 P0-4 主通道） | `finalNotice` 在真实 `UserPromptSubmit` 注入一次并删除，控制命令轮不消费，面板 `reviewWarning` 同步提示：`src/hooks/dispatch.ts:588-631`、`src/ui/ledger.ts:36-50`。 |
+| 标签伪造与合成消息信任收紧（旧 M1） | 合成消息只有在去掉前导 reminder 后精确匹配真实评审包装 `reviewTagOffsets` 时才保留外层四个标签，其余标签一律转义；非运行时来源转义 `runtimeTag`：`src/core/transcript-serializer.ts:50-102`。 |
+| 图片预算与 Prompt Cache 前缀稳定（旧 M2） | 图片槽位保留最老稳定前缀（最多 `MAX_IMAGES - 1` 张）加最新一张，失败槽位从新图回填：`src/core/transcript-reader.ts:210-242`。 |
+| 滑动窗口省略计数滞回主体（旧 L5 + B3-0） | `keptTail > 1` 时超预算窗口对 `omitted` 计数按 2–4 的量子向上取整并校验不溢出；正文省略分隔文本已改为静态 `[... earlier messages omitted ...]` 并在 `omitted > 0` 时独立切块，精确省略数移至非缓存 `trailer`，彻底解决 `keptTail === 1` 缓存前缀失效：`src/core/transcript-serializer.ts`、`test/transcript.test.ts`、`test/provider.test.ts`。 |
+| 单条超大 `tool_result` 截断与先脱敏后裁剪（旧 M5 等） | `formatToolText` 先调用 `options.redact` 再执行确定性首尾截断，代理对安全：`src/core/transcript-serializer.ts:24-37,120-123`。 |
+| `parseVerdict` 围栏边界（旧 L8、L10 等） | 缩进代码块不开围栏、引用块未闭合围栏退出块后恢复解析、后文引用独立、先标题后标签冲突降 `unknown`；其中未闭合引用块围栏问题由提交 `350bf4a` 修复，后续引号隔离由 `92a6a2b` 修复。对应测试均在 `test/transcript.test.ts` 且已通过【实测】。 |
+| 深嵌套侧写输入与序列化爆栈 | `sanitizePlain` 改为迭代遍历并在 200 层截断为 `[depth omitted]`；`sanitizeMedia` 深度上限 16 且节点预算 4096。200 层边界断言已存在于 `test/hooks.test.ts:3345-3353`【实测】，不再需要为旧交接简报补测试。 |
+| Linux Node Hook 回退、CI 与发布包（旧 P1-6 主体） | Linux 构建将 Hook 改写为 `node dist/hook.mjs`；`ci.yml:63-86` 已有 `test-linux-x64` 任务；`release.yml:147-232` 已有 `release-linux-x64` 打包任务。`v0.2.9` 的 Windows zip、Linux zip 和 `SHA256SUMS.txt` 均已发布，`da10583` 远端 CI run `50444138058` 为 `success`【实测·gh 查询】。macOS 不在项目支持范围内，不作为欠账。 |
+| 提示词快照锁形式 | 早期针对 MiniMax Code 提示词的 `SHA-256` 哈希锁已替换为行为与结构断言：`test/transcript.test.ts:36-85`。其中断言 `proactive` 与 `final` 共享相同的 `system` 与 `trailer` 之前的全部 `blocks`（同 `system` 的连续自动评审可复用缓存前缀；未发生裁剪时 `tool` 的正文块结构也一致，触发裁剪或升档时允许按模式独立预算重切）。 |
+| `retryLocked` 退避后信号复查与面板世代校验 | `retryLocked` 在循环开头执行 `signal?.throwIfAborted()`，且 `node:timers/promises` 的 `delay` 传入 `{ signal }`，中止会在退避中立即抛出：`src/core/consultation.ts:135-145`【实测】。面板 `run()` 用 `version` 与 `edits` 防止过期连接测试结果覆盖新编辑：`src/ui/controls.ts:360-455`【实测】。旧 TODO 中的这两条残留已关闭。 |
+
+---
+
+## 2. 未完成事项与暂缓保留项
+
+> 批次 1（`B1-1` 至 `B1-5`）、`B3-0`、批次 2（`B2-1` 至 `B2-3`）、批次 3 的 `B3-1`/`B3-3`/`B3-4`、决策 `D1`（子智能体受限双通道）、三轮复验遗留的 **P0–P2 全部阻塞与收尾项**以及外部三模型复核发现的 **16 项成立问题（1 High / 7 Medium / 8 Low）**均已于 2026-12-23 完成落地、双版本门禁（Node 26 / 22）及独立安全复验（见第 1 节索引与 [2026-12-23-round3-review-backlog.md](./2026-12-23-round3-review-backlog.md)）。当前无未闭环代码阻塞项，后续仅余第 3 节的真机/跨平台验收与历史测试债清理。
+
+### 三轮复验收口状态（2026-12-23，P0–P2 已闭环）
+
+完整实施记录、复验闭环详情与剩余发版前检查见 [2026-12-23-round3-review-backlog.md](./2026-12-23-round3-review-backlog.md)：
+
+- [x] **P0（生产阻塞）结构性重写 P2 跨块脱敏**（`transcript-serializer.ts`、`redact.ts`、`config.ts`、`consultation.ts`、`context-request.ts`）：已废除 `redactMessageTextBlocks` 启发式早退与 `role === 'tool'` 特判，落地原生 `redactParts` + `redactMessageSlots` 原位区间投影、全路径统一与出站级/5,000 块线性压测测试，定向安全复验 `APPROVED`。
+- [x] **P1（中危）根治残留假 `overflow`**（`transcript-serializer.ts`）：已引入 `completeCoverage` 快速路径、按实际最大可能空隙数构建 `worstRanges`，并在 `serialize()` 末尾按实际渲染成本重算 `overflow`，4 项 M5 变异全杀且零溢出不变量成立。
+- [x] **P1（中危）大文件（`> 256 KiB`）补读窗口对齐与超长安全边界**（`context-request.ts`、`redact.ts`）：`REDACT_PAD_BYTES` 扩大至 `MAX_PEM_SPAN + 1024`（33 KiB）+ 32 KiB 向前行首回溯，并对无行首超长单行（>65 KiB）与无头多行 PEM（含超宽行、前跳 1–3 行未闭 PEM 及 256 KiB 深度回溯封顶）强制 fail-closed；`collectPemSpans` 去除 32 KiB 截断悬崖；`diffSpans` 改为 O(N) 游标缓存并合并相邻替换标记。
+- [x] **P2（低危与外部三模型复核收尾）**：已收紧 `CONFIG_BARE_TOKEN_RE`、敏感文件名黑名单、`splitPreservingIndent`、占位符 Key 守卫边界（M7）、`toolSystemPrompt` 补料契约（M4）、无正式建议节的 `## Context request` 混排拦截（M5）、二轮重复补料独立文案（M6）、自定义回调按图像屏障分组与单次吐标记投影（M3）、`truncateSurrogateSafe` 非有限数 fail-closed（L2）、CommonMark 围栏严格匹配（L3）、YAML 列表项凭据脱敏（L4）、冷却原因切换测试与全套窄断言修复（L5–L6）以及文档口径修正（L7–L8）。
+- [x] **P3（本地门禁与定向复验）**：`typecheck`、`build`、Node `26.3.0` 与 Node `22.24.0` 全量测试均通过（**355 tests / 346 pass / 0 fail / 9 skipped**），14 项核心安全/包络/回溯/冷却变异体全杀，已并入 `v0.3.0` 发布分支。
+
+### 暂缓观察项（D4 拍板暂不实施，保留设计规格备查）
+
+#### B3-2 review 输出严重度分级（旧 P2-1，已由 D4 拍板暂缓观察）
+
+- **当前状态**：2026-12-23 所有者拍板 D4 选「先保持现状观察」，暂不改动 `reviewSystemPrompt` 的 `NO_CONCERNS` 主契约；待后续实测确认「小毛病导致 Stop 误打回」成为高频痛点后再按以下规格立项。
+- **目标**：把「小毛病（nit）」与「必须返工的问题（concern/blocker）」分开，避免 `dispatch.ts:688-691` 目前在 `Stop` 终审对任何非空 `advice`/`truncated` 一律返回 `decision: 'block'`（中途 `PostToolUse` 巡检返回的是 `additionalContext`）。
+- **设计约束**（沿用旧路线图已裁决方案与 S 的 JSON 帧经验）：
+  - 输出帧：`{"severity":"none|nit|concern|blocker","note":"..."}`，`NO_CONCERNS` 作为兼容兜底解析为 `none`。`note` 码点长度设上限（例如 200 词/2000 字符内，复用现有截断逻辑并防切断代理对）。
+  - 新增独立的 `parseReview`：先尝试整文 JSON → 有界线性花括号配平提取（限制起点扫描数与跨度上限）→ 散文救回时一律降为最低非零级 `nit`（若原本像 blocker 但格式坏了也不得直接 block）。严禁对现有行式 `Verdict:` 采用 take-last（转录中引用的 `Verdict:` 会覆盖真实判定）；JSON 帧若出现多帧取末帧前必须做对抗测试确认行为。
+  - `Audit` 增加可选 `severity` 字段入账并透传到 `View.history` 供面板展示。`dispatch.ts` 只在 `severity` 为 `concern` 或 `blocker`（以及未降级前的 `truncated` 保守策略明确化）时返回 `decision: 'block'`；`nit` 可写入 `additionalContext` 的非阻断提示或仅入账展示（推荐只入账并在账本与最近建议中可见，避免巡检也频繁打断主模型；具体策略在实现时写明并测试）。
+  - 包装 `<advisor-review>` 时继续使用 `reviewContext` 的标签转义，不模仿 `chatgpt-headless` 把换行压平成一行。
+- **验收**：整文 JSON、包裹散文 JSON、双帧对抗、半截 JSON、NO_CONCERNS 兼容、NO_CONCERNS but verify 防伪、`nit` 不触发 Stop `block` 而 `concern`/`blocker` 触发等用例全部覆盖；超长 `note` 不切断代理对；`summary()` 可按 `severity` 统计（注意同步前端 `loaded` 兼容）。
+
+---
+
+## 3. 测试债与真机验收清单（尚未完成）
+
+### 3.1 变异验证测试债
+
+旧 `v0.2.6` 审计的变异实验（共 225 个变异体）中，`M3`（6 组安全守卫删除后测试仍全绿）、`L6`（16 个资源上限守卫）、`L7`（28 个行为守卫与 10 个纵深防御单层）在 PR #1 中只补了基础用例，**没有重新跑变异确认存活守卫已被杀死**【实测·源码核实有基础用例；变异重跑无记录】。完整变异体清单与候选断言原文保留在提交 `da10583` 的 `docs/2026-12-16-v0.2.6-full-audit.md`（§3.4、§3.6 与附录 F）中，实施时可按需读取该历史文件中的对应条目，不需要恢复整份文档。
+
+重点核对以下具体守卫（若已通过现有测试自然覆盖可跳过）：
+
+- [ ] 按真实文件归属核对历史存活安全守卫：`src/mcp/bridge.ts:79`（仅监听 `127.0.0.1` 回环）、`src/core/artifact-loader.ts:40`（附件文件符号链接拒绝）、`src/hooks/binding.ts:21-35`（`pending.length !== 1` 与匿名 `cwd` 拒绝）及 `src/mcp/server.ts:101`（`host !== input._session_id` 拒绝）；其余历史存活项按旧审计附录 F 各自文件归属逐项核对。
+- [ ] `src/core/prompts.ts` 的 `isIntentStub`：单词元分支（无标点、带破折号、动词后跟用户指代等，见 `prompts.ts:280-310`）逐一做删除/放宽变异，确认测试能区分。
+- [ ] 对本次批次 1–3 新增或调整的阈值守卫（如 `leases` 名额、限流冷却、每会话审计保留上限），以及既有的 `reviewCooldown`、`stopBlocks`、200 层深度上限，顺带做一次「改阈值 +1」或「删 `if`」变异验证，确认对应测试失败。
+
+### 3.2 历史工作流快照中未展开的评审报告（非代码阻塞项）
+
+- [ ] **可选的历史档案抽查**：12-17 第 5 轮被手动停止的工作流 `dwfrun-ca597879-f961-4bed-b956-fb52595cf069` 的停止预览中有 14 份评审报告当时未逐份展开（对应旧停止快照第 10 项）。此后代码已历经 12-19 独立复核与根因修复、`da10583` 以及 2026-12-22 本轮审查，因此原停止快照**不再作为代码验收的权威依据**，也不阻塞当前版本。本仓库 `.zcode/workflow-runs/dwfrun-*.mjs` 只是运行前生成的启动脚本（文件头注明 `Generated by @zcode/dynamic-workflow-runtime before every launch`），不是完整报告库；**严禁 Resume、Amend、重建或用 Node 执行该工作流快照**。若所有者未来希望把历史档案本身闭环，只从宿主的工作流运行历史存储中只读提取报告文本，把仍对当前代码成立的新主张逐条验证后并入本文件；在此之前保持本项未勾但标注为非阻塞。
+
+### 3.3 真实 ZCode Desktop 与真实供应商端到端验收
+
+单元测试使用了本地假服务与桩 `send`；以下宿主内行为尚未在实机上完整跑通：
+
+- [ ] **Windows 真实桌面链路**：在真实 ZCode Desktop（4.2.x）中验证 Windows 命名管道 `relay.exe` 路径以及 MCP 未就绪时 Node CLI 回退路径；确认原生 `relay.exe` 的 ACL/凭据握手在真实宿主 Hook 调用下工作（Linux 下 9 项跳过用例只代表单测在 Windows 通过，不等于宿主内完整链路）。
+- [ ] **Stop 与 UPS 宿主语义**：在真实宿主触发连续 `block`，核对 `stop_hook_active` 字段名与取值、`stopBlocks` 在第 2 次打回后到顶写 `final_capped`、宿主第 3 次续跑兜底行为；确认非续跑路径的终审失败告知在**下一条真实用户消息**送达一次（不在 Stop 上做多付一轮的通知）。
+- [ ] **PreToolUse 注入语义**：确认真实宿主对 `updatedInput: { _session_id, question }` 是合并还是整体替换参数（目前 `bind()` 返回的新对象至多含这两个键，`question` 非空时才包含；若宿主是整体替换，模型传入的其他合法字段会被丢弃——当前 `advisor` 正式参数只有 `question`，风险受控，但仍需实机确认）。
+- [ ] **Linux 9335 冷启动**：在真实 Linux ZCode Desktop 环境中验证 `dist/start-advisor.sh` 冷启动查找可执行文件、拉起调试端口与挂载挂件的全流程（`README.md`「对话栏快捷按钮」已声明该路径尚未在真实环境端到端验证）。
+- [ ] **四种模式与恢复真机流程**：真实供应商下验证 `hybrid` 防重复终审（1 条 `tool` 记录、无多余 `final`）、`proactive` 步数触发与超时 3/10/30 分钟冷却、HTTP 401/403/404 真实停机与修复恢复（B1-2 落地后按新流程验收）。
+- [ ] **七种协议与缓存计费**：用真实外部供应商（非本地 HTTP 桩）分别验证 OpenAI Chat、Responses、Anthropic Messages、MiniMax（Chat 与 Anthropic Messages 两种协议）、Kimi、Gemini 协议适配的端点拼接、鉴权、推理参数与 usage 字段；观测长会话在稳态追加时的真实 Prompt Cache 命中率，验证滑动窗口滞回与图片槽位策略在真实供应商缓存上的收益。
+- [ ] **发版一致性门禁**（每次发新版前执行）：核对并同步 `package.json`、`package-lock.json`（2 处）、`.zcode-plugin/plugin.json`、`marketplace.json`、`src/mcp/server.ts`（`new Server` version）、`src/ui/panel.ts` 共 6 个文件、7 处版本号（已由 `test/package.test.ts` 单测锁定）；在 Windows 与 Linux 上分别执行 `npm run typecheck && npm run build && npm test`；校验发布 zip 内必需文件清单与 `SHA256SUMS.txt` 两条哈希均与 Release 页资产一致。
+
+---
+
+## 4. 产品决策裁决记录（2026-12-23 所有者已全部拍板）
+
+以下 6 项原开放产品决策已于 2026-12-23 全部经所有者拍板定案：
+
+| 编号 | 议题 | 裁决结论 | 落地状态 |
+|---|---|---|---|
+| **D1** | 子智能体是否允许调用顾问 | **允许受限调用**：为提升子智能体提交结论的水平，允许子智能体在受控频次与安全边界内调用顾问（双通道：主会话维持一次性 `PreToolUse` 票据不变；子智能体通过宿主 `com.zcode/request-context` + `db.sqlite` 父链校验 + `span_id` 防重放准入，单子智能体上限 2 次、单子智能体连败上限 2 次、父回合全部子智能体合计上限 8 次，受全局并发名额 4 约束，仅读自身转录、继承顶层父会话模式与模型配置并记账至父会话面板）。 | **已实现并闭环**（见第 1 节索引） |
+| **D2** | 纯 `proactive` 停机是否临时放开手动恢复咨询 | **不破例**：保持纯自动模式定位清晰，统一通过连接测试成功、面板「恢复自动评审」按钮、修正配置或 `/advisor on` 恢复。 | **已闭环**（沿用 B1-2 实现） |
+| **D3** | 卡关检查点是否升级为自动付费审查 | **保持免费提醒**：维持 B2-2 零额外 API 费用的简短提示，先观察实际纠偏效果。 | **已闭环**（沿用 B2-2 实现） |
+| **D4** | review 输出契约是否切换为四级 JSON severity 帧（B3-2） | **先保持现状观察**：沿用 `NO_CONCERNS` 文本哨兵与撤回规则，暂不实施 B3-2；保留规格于第 2 节备查。 | **暂缓观察** |
+| **D5** | 非超时、非限流的 `provider_error`（如 5xx）是否进入跨次冷却 | **先不加硬冷却**：保留 B1-1 单次请求内退避重试 + B2-3 滑窗健康告警，避免临时抖动导致长时间停摆。 | **已闭环**（沿用 B1-1 / B2-3） |
+| **D6** | `hybrid` 模式下纯只读问答是否跳过 `Stop` 终审 | **保持现状**：纯阅读分析结论同样属于用户交付物，继续纳入 `Stop` 终审把关，不做脆弱的命令只读猜测。 | **已闭环**（保持现有语义） |
+
+---
+
+## 5. 宿主行为与平台约束（实现前必须遵守或复核）
+
+以下来自旧路线图 §3 对 ZCode 宿主源码快照（2026-12-13，桌面版 4.2.0）的逐行核对，以及当前项目测试锁定值。宿主升级后若行为相关，需对照当前安装包（Linux `/opt/ZCode/resources/...` 或官方仓库固定 commit）复核：
+
+1. **Stop 续跑硬上限为每轮 3 次**（宿主 `MAX_STOP_HOOK_CONTINUATIONS = 3`，每轮新 turn 归零）。本插件自建上限 `MAX_STOP_BLOCKS = 2` 是为了留出返工后复核并提前给出 `final_capped` 告知，不是宿主只有一个上限。
+2. **非续跑路径宿主不持久化 Stop 钩子的 `additionalContext`**：只有 `decision: 'block'` 触发续跑时，宿主才会把 Stop 的上下文写入后续 turn。因此终审失败/跳过的告知必须记到 `State.finalNotice` 等状态里，在下一次真实 `UserPromptSubmit` 注入，**不能**在返回 `{}` 的 Stop 响应里塞 `additionalContext` 指望模型看到。
+3. **异步 `command` 型 Hook 的输出不回流到当前 turn**：宿主约定异步 command 生命周期独立于当前 turn。本项目 Hook 均为同步 `type: "process"` 调用；不要用异步后台进程输出替代同步终审决策。
+4. **Hook 自身出错默认 fail-open**：`cli.ts` 捕获运行时异常输出 `{}` 并保持退出码 0（参数解析非法时 `exitCode = 1` 由宿主 fail-open 处理）；`relay.ts` 在 dispatch 异常时也回复 `'{}'`。修改错误处理时保持「绝不因插件内部故障卡死用户主会话」的方向，同时区分鉴权失败（fail-closed，中继直接断连）与运行时异常（fail-open）。
+5. **Hook 超时时间不被压缩**：宿主按 `hooks.json` 的 `timeoutMs` 原值生效。当前 `hooks.json` 中 `SessionStart`/`UserPromptSubmit`/`PreToolUse` 为 5000ms，`PostToolUse`/`PostToolUseFailure`/`Stop` 为 600000ms；MCP `advisor` 超时为 610000ms（`test/package.test.ts:27,44` 锁定）。`MAX_TIMEOUT_MS=600000`、`MAX_HOOK_TIMEOUT_MS=597000`、`MAX_RELAY_TIMEOUT_MS=599000`（`src/core/types.ts:41-44`）的 1–3 秒梯度是给插件内部超时结算和管道回包预留余量的，**不要**把它们改成相等或颠倒。
+6. **工具注入上下文长度上限**：`PostToolUse` 等 Hook 的 `additionalContext` 宿主上限约为 10,000 字符（宿主 `TOOL_HOOK_CONTEXT_MAX_CHARS`），`src/hooks/dispatch.ts:22` 已按 `text.slice(0, 10000)` 截断。任何新增提示都必须精炼且不含原始错误全文。若未来计划通过 `PreToolUse` 的 `updatedInput` 往子代理 `prompt` 回传大段文本，需先核对当前宿主对 Hook stdout JSON 的总字节上限，不要直接照搬外部项目写死的 32768/30000 字节数值。
+7. **事件全集**：宿主有 7 个 Hook 事件（含 `PermissionRequest`），本项目注册并使用其中 6 个（`src/hooks/events.ts:4-11`，`test/package.test.ts` 锁定六键结构与 matcher）。新增事件必须同步改 `events.ts`、构建脚本改写逻辑和 `package.test.ts`，并先证明不与现有 Hook 重复触发。
+8. **平台与边界定位**：官方支持目标为 Windows x64 与 Linux x64 上的 ZCode Desktop。核心架构走「MCP Server + 同步 Hooks + 只读宿主 SQLite (`mode=ro`) + 本地 Hook 侧写回退 + MCP Apps 侧栏」，不修改 ZCode 安装文件，不写宿主会话数据库，不向主模型暴露面板专用工具（`_meta.ui.visibility: ['app']`）。
+
+---
+
+## 6. 已否决与不吸收清单
+
+下表汇总了 12-16 多模型评审裁决、早期 Wave 1–3 评审裁决，以及 2026-12-22 外部生态对比中新确认的反面方案。**除非出现表中注明的新证据或前提变化，否则不要再提这些提案**。
+
+| 方案 | 来源 | 否决理由与边界 |
+|---|---|---|
+| 终审异步化（detached worker + 转录快照）或用异步 Hook 承载审查 | S `advisor-hook.js` | 插件承诺「交付前复核」，异步等于交付后才出结果；宿主异步 command Hook 输出不回流当前 turn；本项目直读第一方 SQLite 不存在 S 临时转录每轮即删的问题。 |
+| 中途巡检立即异步化 | S；GLM 裁决「暂缓」 | 默认 `midTurn` 关闭，痛点未实测。这是「暂缓」而非永久禁止：若未来实测同步巡检阻塞工具链严重，只能采用「PostToolUse 同步序列化快照→后台发起→结果存 State→下一次 PostToolUse/UPS 的 `additionalContext` 送达」的形态，且 `Stop` 终审必须保持同步权威。 |
+| 超时软停 salvage（打断正在生成的流拿半截建议） | 早期 survey 提案 D3 | 本项目全协议均走非流式单次 HTTP 请求（非 Gemini 协议传 `stream: false`，Gemini 走非流式 `:generateContent` 端点，`src/core/provider-client.ts:48,91-101`），没有中途插话取部分流的通道；超时已统一收敛为明确的 `timed_out` fallback 与冷却。 |
+| 意见正文哈希去重环（如 20 条 ring） | S `NOTE_DEDUPE_RING` | 换措辞即绕过；真问题被误驳一次后 20 轮内无法重提；被挤掉的意见撤回哈希机制复杂且脆弱。改用 B1-5 的语义撤回规则和提示词纪律。 |
+| 文件哈希钉死的批准状态机 | J、St | 本项目是转录级审查而非纯 diff 审查；Hook 只看得见 Write/Edit，Bash 改文件不可见；J 还有「删文件产生空哈希跳过检查」的洞。 |
+| jannotix 三道 `PreToolUse` deny 门禁 | J `advisor-hook.mjs` | 把「顾问建议」变成硬门禁，违背主模型保留最终决定权的产品立场；Bash 盲区仍在；其「调用 advisor 一次即解锁、不看裁决内容」的逻辑是反面教材。 |
+| 给纯 `tool` 模式加 `Stop` 强拦 nudge（旧 C2） | faker-kit 类提案；Q3 裁决 | `hybrid` 已覆盖「按需咨询 + 交付前兜底」；纯 `tool` 强拦会多烧一轮主模型与一轮顾问。D6 已拍板保持现状（纯阅读分析结论同样属于交付物），不复活 `tool` 强拦。 |
+| 顾问 tool-use 循环 / 给顾问 `Bash` 让其自己翻页查文件 | St `fullTranscript` 模式 | 在同步 Hook 下成倍放大等待与 token（St README 自报单次真实咨询约 25 万 tokens / 6 分 40 秒）；破坏顾问只读建议的安全边界（Bash 可写文件）；7 种协议也无法统一承载工具循环。需要补料只做 B3-3 宿主侧单轮补料。 |
+| 跳掉 `<prev_model_think>` 或暴力蒸馏（原版 D1：参数 300 字 / 结果 500 字截断） | 外部 `external-advisor` 等；Q4 裁决 | Claude Code JSONL 被宿主剥掉思考正文的前提在 ZCode SQLite 不成立，ZCode 保留了完整 reasoning；丢掉推理过程与工具细节会显著降低顾问判断质量。只保留超大单条 `tool_result` 的先脱敏后确定性首尾截断（128k/32k 阈值）。 |
+| 6 字段 Confidence 模板 / 单句 120 字压缩提示词 / S 的 take-last 用于行式 `Verdict` | S 提示词与解析器；Q2 裁决 | 6 字段模板在 300 词上限内挤占实质建议；120 字上限与三段式契约冲突；行式 `Verdict` 做 take-last 会被转录中引用的 `Verdict: stop` 劫持（保持现有矛盾降 `unknown`）。take-last 只允许在 B3-2 的 JSON 帧形态下讨论。 |
+| 原样照搬 oracle 硬负向清单（禁「问是否 ready to ship」） | oracle | 与本项目 `guidance` 的「When you believe the task is complete」正面冲突。只允许软化后的反橡皮图章示例（已实现于 `guidance`）。 |
+| relay 跨平台 Unix socket / 通用 C 中继抽象 | 旧 P1-6 候选 | 非 Windows 已有 Node CLI 回退且已上 Linux CI；多平台原生 IPC 维护成本为负 ROI。缺的是 Windows 真机链路验收，不是抽象层。 |
+| 文件锁状态协议 / 非原子 JSON 状态文件 / 全局 `/tmp` 冷却文件 / 先扣冷却再调 API | S `state.js`；chatgpt-headless；St | 本项目已有 SQLite `BEGIN IMMEDIATE` + WAL + 会话租约，强于无事务文件锁。chatgpt-headless 的全局 tmp 状态文件造成跨会话互相冷却、请求失败白扣冷却、并发写覆盖；St 非原子 `writeFileSync` 丢更新。一律用 SQLite 事务按会话记账，且只在确认进入执行后占用额度。 |
+| 对 Bash 加 `PreToolUse` 拦截 | — | 命令语义猜测脆弱、误报多，并与用户已有的 secret-guard / Mimosa 钩子重叠。 |
+| 用 `PermissionRequest` 或返回 `block` 做通知 | — | `PermissionRequest` 用于越权审批而非顾问提示；`block` 会强制多付一轮主模型续跑。通知统一走下一次真实 `UserPromptSubmit` 的一次性 `additionalContext`。 |
+| 给非 advisor 工具返回 `permissionDecision: 'allow'` 以附带风险警告 | chatgpt-headless `guard-dangerous-edits.mjs`【子代理直读】 | 在 ZCode Hook 契约下 `allow` 表示允许工具执行，可能绕过用户本应看到的权限确认弹窗。本项目 `PreToolUse` 返回 `allow` 必须永远严格限定在精确 `^mcp__plugin_zcode-advisor_advisor__advisor$` matcher 内。 |
+| 先按长度/字节截断，再做正则脱敏 | St `buildBriefWithExcerpt`；早期 survey 勘误 #3【子代理直读 + 实测】 | 密钥被截成片段后不再匹配 `sk-` 长度正则或固定长度匹配，残段明文发给外部模型。任何限幅、切片、分页之前都必须先对完整单条内容执行脱敏。 |
+| 把随轮变化的转录计数放进 `opening` 或缓存块头部 | St header；旧 P1-2 陷阱 | 会改变 Anthropic `cache_control` 覆盖的前缀或 OpenAI 系公共前缀，击穿 Prompt Cache。变化的统计只能放非缓存 `trailer`。 |
+| 把子代理「异步启动回执」计为已完成顾问咨询 | St `lastConsultSeq`【子代理直读】 | 子代理还在后台跑、零建议返回时 `Stop` 门禁已放行。门禁只能认真实顾问回答到达（本项目同步 `consult` 落账后才算数）。 |
+| 依赖宿主私有 Hook 字段并 fail-closed `exit 2` / 硬编码宿主小版本 / `.sh` 依赖 `jq`+`shasum` | `atebites-hub/advisor` `enforce.sh`【子代理直读】 | 其强读的 `runtimeAttestation`、`childRuntimeEvidence` 不在官方 ZCode Hook 契约中，装到官方 ZCode 会因 `exit 2` 拒绝全部匹配 Agent 调用；硬编码 `"0.16.3"` 随宿主升级失效；shebang 直跑 `.sh` 与外部命令依赖破坏 Windows 与精简 PATH。如需核对模型/终态，直接读现有直连 HTTP 响应字段（`matchesModel`、`finishReason`/`stop_reason`）。 |
+| 宽松的首/尾 token 斜杠命令识别 | St `detectCommand`【子代理直读】 | 用户正文结尾写「怎么用 /advisor on」也可能被误判执行。保持本项目 `src/hooks/command.ts:10-12` 的 `raw` 全串锚定正则与 `expanded` 斜杠命令展开模板首段匹配。 |
+| 读写共享的 `~/.codex/auth.json` 管理 OAuth refresh token | chatgpt-headless `loadAuth`【子代理直读】 | 与同时运行的 Codex CLI 发生 refresh token 轮换互相覆盖；其 SessionStart JWT 本地预检对本项目也不适用——本项目不导入 OAuth/密钥链 token，只支持独立 API Key 与 `${ENV_VAR}`。除非单独立项隔离凭据存储，否则不引入。 |
+| 默认开启含 prompt/reply 正文的第二套 transcript 日志或弱脱敏 debug 落盘 | chatgpt-headless `CHATGPT_HL_TRANSCRIPTS` 默认 on；A `hooks.go`【子代理直读 + 旧裁决】 | 在 SQLite 审计账本之外再写一套日志会造成隐私暴露面与磁盘膨胀双倍化，且外部正则脱敏覆盖不全。继续只写受控 `redactor` 清洗后的侧写（用于回退重建）和 SQLite `audit`（原文单独放 `audit_original` 按需读取）。 |
+| 无上限的「每条发现派一个 validator 子代理」并发扇出 / 用提示词禁止工具自检 | `compota334/code-review`【子代理直读】 | finder 多报时瞬间扇出 N 个并发子代理烧 token；强制声明「工具不会出错、不要试探」会压制必要的验证命令。若需复核，优先顾问单次自检提示，或至多 1 个受 B3-4 全局名额约束的复核，不做无界扇出。 |
+| 把 `chatgpt_panel` 式多模型并发拼接作为默认能力 | chatgpt-headless `chatgpt_panel`【子代理直读】 | 并行 N 个模型直接翻倍 token 成本，输出只是把各模型字符串拼在一起、无收敛裁决。如未来确有「多顾问合议」需求，需作为独立产品特性立项（带全局名额、结构化裁决与成本开关），不作为顺手借鉴。 |
+| 引入无 LICENSE 或非兼容许可证代码/文本 | A `at-least`（无 LICENSE）、`Amer-CN/collab-mode`（无 LICENSE）、`trailofbits/skills`（CC BY-SA 4.0）、`compota334`（NOASSERTION） | 无 LICENSE 的仓库禁止复制任何代码或长段文本；CC BY-SA 与 NOASSERTION 材料只借抽象思想，用自己的话重写实现。 |
+
+---
+
+## 7. 参考源码索引与历史回溯
+
+### 7.1 上游标杆：MiniMax Code（MIT）
+
+- 固定参考提交：`787f87af8420e55fb7f3c51e254db696e6eb3ab2`（与 `README.md`、`THIRD_PARTY_NOTICES.txt` 声明一致）。
+- 关键源码路径（链接均固定到该提交）：
+  - [`advisor-config.ts`](https://github.com/MiniMax-AI/minimax-code/blob/787f87af8420e55fb7f3c51e254db696e6eb3ab2/packages/config/src/advisor-config.ts)、[`advisor-switch.ts`](https://github.com/MiniMax-AI/minimax-code/blob/787f87af8420e55fb7f3c51e254db696e6eb3ab2/packages/config/src/advisor-switch.ts)：模式、默认配置与开关。
+  - [`advisor-call.ts`](https://github.com/MiniMax-AI/minimax-code/blob/787f87af8420e55fb7f3c51e254db696e6eb3ab2/packages/shared/src/advisor-call.ts)：超时常量与 `<advisor-review>` 标签常量。
+  - [`advisor-agent-product.ts`](https://github.com/MiniMax-AI/minimax-code/blob/787f87af8420e55fb7f3c51e254db696e6eb3ab2/packages/local-runtime-v2/src/application/session/advisor-agent-product.ts)：模型冻结绑定与禁止静默回退主模型。
+  - [`advisor-capture.ts`](https://github.com/MiniMax-AI/minimax-code/blob/787f87af8420e55fb7f3c51e254db696e6eb3ab2/packages/local-runtime-v2/src/application/session/advisor-capture.ts)：调用指南与多模态 `imagesKept` 判定。
+  - [`advisor-transcript.ts`](https://github.com/MiniMax-AI/minimax-code/blob/787f87af8420e55fb7f3c51e254db696e6eb3ab2/packages/local-runtime-v2/src/application/session/advisor-transcript.ts)：`transcript` 序列化、思考隔离、闭合标签转义与缓存边界（本项目 `transcript-serializer.ts` 改编自该文件，修改时保留版权头与 `THIRD_PARTY_NOTICES.txt`）。
+  - [`advisor-tool.ts`](https://github.com/MiniMax-AI/minimax-code/blob/787f87af8420e55fb7f3c51e254db696e6eb3ab2/packages/local-runtime-v2/src/application/session/advisor-tool.ts)、[`advisor-review.ts`](https://github.com/MiniMax-AI/minimax-code/blob/787f87af8420e55fb7f3c51e254db696e6eb3ab2/packages/local-runtime-v2/src/application/session/advisor-review.ts)：工具与自动评审提示词、结果分类。
+
+### 7.2 宿主契约参考：ZCode 官方仓库
+
+- 仓库：https://github.com/zai-org/ZCode （`main` 路径可能随重构漂移；README 当前对照提交为 `82a618d43999f50b22115cfba5d602ec2c6b9e8b`，查历史结论用该固定提交，查当前宿主行为则优先对照本机已安装版本的发行产物）。
+- 关键文件（旧设计文档核实用过的路径，引用时若 404 请用 GitHub 代码搜索按文件名重新定位）：
+  - Hook 契约与输出解析：`docs/hooks-runtime-contract.md`、`apps/zcode-cli/packages/contracts/src/hooks/index.ts`、`apps/zcode-cli/packages/core/src/hooks/configured-runner-input.ts`、`apps/zcode-cli/packages/core/src/hooks/output.ts`、`apps/zcode-cli/packages/core/src/runtime/methods/hooks.ts`（Stop 续跑上限）。
+  - Hook 输入注入与超时配置：`apps/zcode-cli/packages/core/src/tool/executor/call-runner.ts`（`updatedInput` 规范化与失败路由）、`apps/zcode-cli/packages/core/src/tool/executor/hook-flow.ts`（`additionalContext` 上限）、`packages/shared/src/workspace-hook-config.ts`（`timeoutMs` 解析）。
+  - MCP、UI 与存储：`apps/zcode-cli/packages/core/src/mcp/index.ts`、`UI_PLUGIN.md`、`apps/zcode-cli/packages/adapters/src/storage/session-store/schema.baseline.sql`、`apps/zcode-cli/packages/bootstrap/src/plugins.ts`。
+  - 前端挂件锚点：`packages/shared/src/test-ids.ts`（`chat-model-select-trigger`）、`packages/ui/src/v4/SessionPane.tsx`（`data-session-id`）。
+
+### 7.3 早期思想参考仓库与许可证边界
+
+以下仓库来自 2026-12-16 非 ZCode 专项调研（快照 SHA 当时浅克隆记录，非 ZCode 插件，仅作设计思想出处）：
+
+- MIT（借鉴片段需保留版权声明并更新 `THIRD_PARTY_NOTICES.txt`）：`martinthommesen/oracle`（`c1aaae0`）、`tsnanh/faker-kit`（`3864940`）、`faridyusof727/opencode-plugin-advisor`（`6c4f67a`）、`DannyMac180/sol-advisor`（`37b75ca`）、`cathrynlavery/codex-skill`（`f8e5aaa`）、`antonbabenko/deliberation`（`e833668`）、`raine/consult-llm`（`614e787`，B3-3 文本补料出处）、`alphainfinitus/claude-code-external-advisor`（`f6c0c98`）、`OtherVibes/mcp-as-a-judge`（`896d48a`）。
+- **只借思想、禁止复制代码或文本**（无 LICENSE 或非标准/强传染许可）：`at-least/zcode-advisor`（无 LICENSE）、`Amer-CN/collab-mode`（无 LICENSE）、`trailofbits/skills`（CC BY-SA 4.0，`c8b8821`，仅借「空结果仅在完整结束后才算无问题」等抽象思想）、`compota334/code-review`（NOASSERTION）。
+
+### 7.4 2026-12-22 删除的旧文档回溯入口
+
+以下 8 个文件已于 2026-12-22 经所有者批准从工作区删除。需要查阅历史原文（如旧审计的完整变异体附录或初始设计推导过程）时，运行 `git show da10583:docs/<文件名>` 读取，不要恢复到 `docs/`：
+
+1. `2026-12-16-optimization-survey.md`（Wave 1–3 提案与 Q1–Q7 裁决；核心裁决已并入第 1、6 节）
+2. `2026-12-16-sibling-review-roadmap.md`（四仓库对比与 P0–P2 路线图；未落地项、否决清单与宿主约束已并入本文件）
+3. `2026-12-16-v0.2.6-full-audit.md`（v0.2.6 审计与 225 变异体附录；发现的缺陷均已修复，附录 F 供 §3.1 变异抽查回溯）
+4. `2026-12-17-full-audit.md`（v0.2.8 + Linux 未提交改动审计；10 项发现均已修复）
+5. `2026-12-17-fix-review-record.md`（12-17 修复台账与 12-19 独立复核补录；其 Windows/WSL 测试通过记录已摘录到第 0 节）
+6. `2026-12-17-review-resume-brief.md`（针对 12-17 第 5 轮中断的续跑简报；已被 12-19 独立复核和 `da10583` 取代）
+7. `TODO-followup.md`（基于 `03c3a4d` 的待办清单，未再同步后续提交）
+8. `2026-12-implementation-plan.md`（v0.2.6 初始架构设计文档；其上游参考索引已并入本节）

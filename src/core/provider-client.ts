@@ -154,6 +154,10 @@ export function unavailableStatus(status: unknown): status is 401 | 403 | 404 {
   return status === 401 || status === 403 || status === 404
 }
 
+export function transientStatus(status: unknown): status is 408 | 429 | 502 | 503 | 504 {
+  return status === 408 || status === 429 || status === 502 || status === 503 || status === 504
+}
+
 function failure(status: number, data: Record<string, unknown>, raw: string): Failure | undefined {
   if (unavailableStatus(status)) return 'unavailable'
   const base = record(data.base_resp)
@@ -218,7 +222,7 @@ function matchesModel(requested: string, actual: unknown): boolean {
 
 /** Input is total prompt tokens (including cache reads and writes); cached
  * is the read subset. Gemini bills thought tokens separately from candidates. */
-function parse(protocol: Protocol, model: string, status: number, body: string): Advice {
+function parse(protocol: Protocol, model: string, status: number, body: string, retryAfterMs?: number): Advice {
   let data: Record<string, unknown> = {}
   let parsed = false
   try {
@@ -236,7 +240,10 @@ function parse(protocol: Protocol, model: string, status: number, body: string):
   if (error) {
     debug(`provider.${protocol}`, error, { code: status })
     const err = new Error(error)
-    if (unavailableStatus(status)) Object.assign(err, { httpStatus: status })
+    if (unavailableStatus(status) || transientStatus(status)) Object.assign(err, { httpStatus: status })
+    if (retryAfterMs !== undefined && (error === 'rate_limited' || transientStatus(status))) {
+      Object.assign(err, { retryAfterMs })
+    }
     if (error === 'failed' && status === 400 && /max[_ ]?(?:output[_ ]?)?tokens/i.test(errorDetail(data, body))) {
       Object.assign(err, { retryableMaxTokens: true })
     }
@@ -395,7 +402,7 @@ export async function request(
     if (record(err).code === 'ETIMEDOUT' || record(err).message === 'timeout') throw new Error('timeout')
     throw new Error(record(err).message === 'failed' ? 'failed' : 'unavailable')
   }
-  const result = parse(protocol, modelId, response.status, response.body)
+  const result = parse(protocol, modelId, response.status, response.body, response.retryAfterMs)
   // A placeholder key of a local gateway (local, test, none) is an ordinary
   // word: only a reply that is exactly the key echoes it. A real key is a leak
   // wherever it appears.
