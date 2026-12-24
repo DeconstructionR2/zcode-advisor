@@ -3775,7 +3775,11 @@ test('default off mode reports status off rather than missing_model, while off-m
 
 test('Store migrates legacy 2-column sessions table once and keeps update() and deleteProvider() working', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'advisor-migrate-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const closers: Array<() => void> = []
+  t.after(() => {
+    for (const close of closers) close()
+    rmSync(dir, { recursive: true, force: true })
+  })
   // Build a pre-migration state.sqlite with 2-column sessions and user_version = 0.
   const raw = new DatabaseSync(join(dir, 'state.sqlite'))
   raw.exec(`
@@ -3804,8 +3808,11 @@ test('Store migrates legacy 2-column sessions table once and keeps update() and 
 
   const store = new Store(dir, join(dir, 'isolated'))
   let storeOpen = true
-  t.after(() => {
-    if (storeOpen) store.close()
+  closers.push(() => {
+    if (storeOpen) {
+      store.close()
+      storeOpen = false
+    }
   })
   assert.equal(Number(store.db.prepare('PRAGMA user_version').get()?.user_version), SCHEMA_VERSION)
   const migratedRow = store.db.prepare('SELECT updated_at FROM sessions WHERE id=?').get('legacy')
@@ -3835,7 +3842,7 @@ test('Store migrates legacy 2-column sessions table once and keeps update() and 
   store.close()
   storeOpen = false
   const reopened = new Store(dir, join(dir, 'isolated'))
-  t.after(() => reopened.close())
+  closers.push(() => reopened.close())
   assert.equal(Number(reopened.db.prepare('PRAGMA user_version').get()?.user_version), SCHEMA_VERSION)
   assert.equal(Number(reopened.db.prepare('SELECT updated_at FROM sessions WHERE id=?').get('legacy')?.updated_at), sentinelTs)
 })
@@ -4436,7 +4443,9 @@ test('D1 subagent binding verifies host DB lineage / runtime_scope, deduplicates
     INSERT INTO session VALUES ('s-pending', 's-main', '/work/p');`)
   hostDb.close()
   const store = new Store(join(dir, 'data'), home)
+  const extraStores: Store[] = []
   t.after(() => {
+    for (const extra of extraStores) extra.close()
     store.close()
     rmSync(dir, { recursive: true, force: true })
   })
@@ -4549,7 +4558,7 @@ test('D1 subagent binding verifies host DB lineage / runtime_scope, deduplicates
   mkdirSync(join(badHome, 'cli', 'db'), { recursive: true })
   writeFileSync(join(badHome, 'cli', 'db', 'db.sqlite'), 'not a sqlite file')
   const badStore = new Store(join(dir, 'bad-data'), badHome)
-  t.after(() => badStore.close())
+  extraStores.push(badStore)
   assert.deepEqual(readSessionLineage(badHome, 's-sub', 's-main'), { status: 'error' })
   assert.equal(
     resolveSubagentBinding(
@@ -4566,7 +4575,7 @@ test('D1 subagent binding verifies host DB lineage / runtime_scope, deduplicates
   oldDb.exec('CREATE TABLE session(id TEXT PRIMARY KEY);')
   oldDb.close()
   const oldSchemaStore = new Store(join(dir, 'old-schema-data'), oldSchemaHome)
-  t.after(() => oldSchemaStore.close())
+  extraStores.push(oldSchemaStore)
   assert.deepEqual(readSessionLineage(oldSchemaHome, 's-sub', 's-main'), { status: 'error' })
   assert.equal(
     resolveSubagentBinding(
@@ -4693,7 +4702,9 @@ test('D1 subagent consults inherit parent selection, isolate state, enforce per-
   hostDb.close()
 
   const store = new Store(join(dir, 'data'), home)
+  const extraStores: Store[] = []
   t.after(() => {
+    for (const extra of extraStores) extra.close()
     store.close()
     rmSync(dir, { recursive: true, force: true })
   })
