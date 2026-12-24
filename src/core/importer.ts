@@ -1,12 +1,21 @@
 import { lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { basename, isAbsolute, join, relative, sep } from 'node:path'
-import { config, providerSchema, resetProviderFailures, resolveKey, secrets, type ProviderChanges } from './config.ts'
+import {
+  config,
+  isPlaceholderKey,
+  providerSchema,
+  resetProviderFailures,
+  resolveKey,
+  secrets,
+  usableKey,
+  type ProviderChanges,
+} from './config.ts'
 import { debug } from './debug.ts'
 import type { Store } from './state-ledger.ts'
 import type { Effort, Model, Protocol, Provider } from './types.ts'
 
 type Row = Record<string, unknown>
-type Candidate = { provider: Provider; credential?: string }
+type Candidate = { provider: Provider; credential?: string; placeholderCredential?: boolean }
 const row = (x: unknown): Row => (x && typeof x === 'object' && !Array.isArray(x) ? (x as Row) : {})
 const text = (x: unknown) => (typeof x === 'string' ? x.trim() : '')
 const rows = (x: unknown): Row[] => (Array.isArray(x) ? x.map(row) : [])
@@ -111,7 +120,7 @@ function protocol(type: string, url: string, family: string): Protocol | undefin
   }
 }
 
-function credential(raw: unknown) {
+function parseCredential(raw: unknown): { value?: string; placeholder?: boolean } {
   const key = text(raw)
   if (
     !key ||
@@ -120,11 +129,15 @@ function credential(raw: unknown) {
       key,
     )
   )
-    return
+    return {}
   const ref = /^\{env:([A-Za-z_]\w*)\}$/.exec(key)
-  if (ref) return '${' + ref[1] + '}'
-  if (/^\$\{[A-Za-z_]\w*\}$/.test(key)) return key
-  if (!/[$\{\}]|:\/\//.test(key)) return key
+  if (ref) return { value: '${' + ref[1] + '}' }
+  if (/^\$\{[A-Za-z_]\w*\}$/.test(key)) return { value: key }
+  if (!/[$\{\}]|:\/\//.test(key)) {
+    if (isPlaceholderKey(key)) return { placeholder: true }
+    return { value: key }
+  }
+  return {}
 }
 
 function efforts(values: string[], aliases: Row = {}) {
@@ -234,9 +247,11 @@ function legacy(id: string, p: Row): Candidate | undefined {
     )
   const env = strings(p.env)
   const ref = env.length === 1 && /^[A-Za-z_]\w*$/.test(env[0]) ? '${' + env[0] + '}' : undefined
+  const parsed = managed ? {} : parseCredential(options.apiKey ?? p.apiKey ?? ref)
   return {
     provider: { id, name: text(p.name) || id, protocol: api, baseURL: url, models: [...models.values()] },
-    credential: managed ? undefined : credential(options.apiKey ?? p.apiKey ?? ref),
+    credential: parsed.value,
+    ...(parsed.placeholder && { placeholderCredential: true }),
   }
 }
 
@@ -434,12 +449,23 @@ function collect(root: string) {
     const access = row(c.access),
       authType = access.type ?? row(inherited.access).type
     let key: string | undefined
+    let placeholderCredential = false
     if (!id.startsWith('account:') && c.access !== null) {
-      if (authType === 'api-key' || authType === 'zhipu-coding-plan-api-key') key = credential(access.apiKey)
-      if ((authType === 'api-key' || authType === undefined) && access.apiKey === undefined)
+      if (authType === 'api-key' || authType === 'zhipu-coding-plan-api-key') {
+        const parsed = parseCredential(access.apiKey)
+        key = parsed.value
+        placeholderCredential = !!parsed.placeholder
+      }
+      if ((authType === 'api-key' || authType === undefined) && access.apiKey === undefined) {
         key = compatible?.credential
+        placeholderCredential = !!compatible?.placeholderCredential
+      }
     }
-    candidates.push({ provider, credential: key })
+    candidates.push({
+      provider,
+      credential: key,
+      ...(placeholderCredential && { placeholderCredential: true }),
+    })
   }
   candidates.push(...old.values())
   return { candidates, skipped }
@@ -484,6 +510,7 @@ export function importProviders(store: Store): string {
           newLevels = 0,
           newSwitches = 0,
           missing = 0,
+          placeholders = 0,
           filled = 0
         for (const entry of candidates) {
           const result = providerSchema.safeParse(entry.provider)
@@ -540,10 +567,11 @@ export function importProviders(store: Store): string {
             }
             if (changed.size) changes.set(p.id, changed)
           }
-          if (!keys[p.id] && entry.credential) {
+          if ((!keys[p.id] || isPlaceholderKey(keys[p.id])) && entry.credential) {
             const value = resolveKey(entry.credential)
             const origin = new URL(p.baseURL).origin
             const reused = Object.entries(keys).some(([id, key]) => {
+              if (id === p.id) return false
               if (key !== entry.credential && (!value || resolveKey(key) !== value)) return false
               const bound = c.providers.filter((v) => v.id === id)
               return bound.length !== 1 || new URL(bound[0].baseURL).origin !== origin
@@ -554,7 +582,10 @@ export function importProviders(store: Store): string {
               filled++
             }
           }
-          if (!resolveKey(keys[p.id])?.trim()) missing++
+          if (!usableKey(keys[p.id])) {
+            missing++
+            if (entry.placeholderCredential) placeholders++
+          }
         }
         resetProviderFailures(store, c, changes)
         // Publish the catalog first: an interrupted import can leave a missing credential, never an unbound one.
@@ -562,7 +593,8 @@ export function importProviders(store: Store): string {
         if (filled) store.write('secrets.json', keys, secretsWrite)
         const extra =
           (newLevels ? `、${newLevels} 个推理档位` : '') + (newSwitches ? `、${newSwitches} 个思考开关` : '')
-        return `新增 ${added} 个供应商、${models} 个模型${extra}；跳过 ${skipped} 项；${missing} 个供应商缺少凭据${missing ? '，请手动填写或配置环境变量' : ''}。`
+        const placeholderNote = placeholders ? `（已忽略 ${placeholders} 个占位符凭据）` : ''
+        return `新增 ${added} 个供应商、${models} 个模型${extra}；跳过 ${skipped} 项；${missing} 个供应商缺少凭据${placeholderNote}${missing ? '，请手动填写或配置环境变量' : ''}。`
       })
     } finally {
       secretsWrite?.discard()

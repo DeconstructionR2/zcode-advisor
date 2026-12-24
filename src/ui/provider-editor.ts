@@ -1,3 +1,4 @@
+import { isPlaceholderKey } from '../core/credential.ts'
 import { text, type Run, type UI } from './dom.ts'
 import { capability, levels, protocols, wireOption } from './reasoning-ui.ts'
 import type { Model, Provider } from '../core/types.ts'
@@ -266,6 +267,10 @@ export function providerEditor(ui: UI, run: Run) {
       }
       const args: Record<string, unknown> = { provider }
       const value = credential.value.trim()
+      if (value && !/^\$\{[A-Za-z_]\w*\}$/.test(value) && isPlaceholderKey(value)) {
+        clearSecret()
+        return text(feedback, '请填写真实的 API Key，不要填写占位符。')
+      }
       if (!value && original?.hasKey && clearKey.checked) args.clearCredential = true
       clearSecret()
       save.disabled = true

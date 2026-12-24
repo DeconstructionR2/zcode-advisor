@@ -1,8 +1,11 @@
 import { z } from 'zod'
+import { isPlaceholderKey } from './credential.ts'
 import { supportsEffort } from './reasoning.ts'
-import { redactCredentials, redactMedia } from './redact.ts'
+import { redactCredentials, redactMedia, redactParts, type RedactFn } from './redact.ts'
 import { releaseReview, sessionId, type State, type Store } from './state-ledger.ts'
 import { MAX_TIMEOUT_MS, type Provider, type Selection } from './types.ts'
+
+export { isPlaceholderKey }
 
 const name = z
   .string()
@@ -83,7 +86,12 @@ export function target(c: Config, s: Selection) {
     throw Error('unavailable')
   return { provider, model }
 }
-export function select(store: Store, id: string, patch: Partial<Selection>) {
+export function select(
+  store: Store,
+  id: string,
+  patch: Partial<Selection>,
+  options: { clearHalt?: boolean } = {},
+) {
   const apply = (state?: State) => {
     const c = config(store)
     const old = current(c, id)
@@ -97,22 +105,50 @@ export function select(store: Store, id: string, patch: Partial<Selection>) {
         changed ||
         old.mode !== next.mode ||
         (old.mode === 'hybrid' && old.midTurn && !next.midTurn && state.busy?.kind === 'proactive')
+      const revokeSubagents =
+        changed || (old.mode !== next.mode && !['tool', 'hybrid'].includes(next.mode))
       const revokeTest = changed || next.mode === 'off'
       const clearHalt =
-        state.reviewHalt !== undefined && (changed || (old.mode === 'off' && next.mode !== 'off'))
-      if (clearHalt || (revokeReview && state.busy) || (revokeTest && state.testing))
+        state.reviewHalt !== undefined &&
+        (changed ||
+          (old.mode === 'off' && next.mode !== 'off') ||
+          (options.clearHalt === true && next.mode !== 'off'))
+      if (
+        clearHalt ||
+        (revokeReview && state.busy) ||
+        (revokeSubagents && state.subagentActive?.length) ||
+        (revokeTest && state.testing)
+      )
         state.rev = (state.rev ?? 0) + 1
       if (revokeReview) {
         // Revoke the exact lease in the same critical section as selection. Even
         // an off/on round trip between two polls must invalidate the old call.
+        const prevOwner = state.busy?.owner
         releaseReview(state)
+        store.releaseLease(prevOwner)
+      }
+      if (revokeSubagents && state.subagentActive?.length) {
+        for (const entry of state.subagentActive) store.releaseLease(entry.owner)
+        delete state.subagentActive
       }
       if (changed) {
         state.consecutiveToolConsults = 0
         state.consecutiveToolFailures = 0
       }
-      if (changed || old.mode !== next.mode || old.timeoutMs !== next.timeoutMs) delete state.reviewCooldown
+      if (
+        changed ||
+        old.mode !== next.mode ||
+        old.timeoutMs !== next.timeoutMs ||
+        (state.reviewCooldown?.reason === 'rate_limited' && old.reviewEverySteps !== next.reviewEverySteps)
+      )
+        delete state.reviewCooldown
       if (clearHalt) delete state.reviewHalt
+      if (changed || clearHalt || old.mode !== next.mode || old.timeoutMs !== next.timeoutMs) {
+        state.healthSinceSeq = store.latestAuditSeq(id)
+        delete state.alertThrottle
+        state.configGen = (state.configGen ?? 0) + 1
+        delete state.subagentFailPending
+      }
       if (state.busy && old.timeoutMs !== next.timeoutMs) state.busy.settingsChanged = true
       if (revokeTest) delete state.testing
       c.sessionOverrides[id] = next
@@ -131,6 +167,10 @@ export function secrets(store: Store) {
 export function resolveKey(value?: string) {
   const env = value?.match(/^\$\{([A-Za-z_]\w*)\}$/)
   return env ? process.env[env[1]] : value
+}
+export function usableKey(value?: string) {
+  const resolved = resolveKey(value)?.trim()
+  return resolved && !isPlaceholderKey(resolved) ? resolved : undefined
 }
 // A corrected provider can be used again even if the session selection did
 // not change. Display names and edits to unrelated models do not affect retries.
@@ -151,27 +191,54 @@ export function resetProviderFailures(store: Store, c: Config, changes: Provider
   if (!changes.size) return
   const candidates = store.db.prepare(`SELECT id, state FROM sessions
     WHERE json_extract(state,'$.consecutiveToolFailures') > 0
+       OR json_extract(state,'$.subagentFailPending') = 1
        OR json_type(state,'$.reviewCooldown') IS NOT NULL
        OR json_type(state,'$.reviewHalt') IS NOT NULL
-       OR json_type(state,'$.busy') IS NOT NULL`)
-  const reset = store.db.prepare('UPDATE sessions SET state=? WHERE id=?')
+       OR json_type(state,'$.busy') IS NOT NULL
+       OR json_type(state,'$.testing') IS NOT NULL
+       OR json_type(state,'$.alertThrottle') IS NOT NULL
+       OR EXISTS (SELECT 1 FROM audit a WHERE a.id = sessions.id AND a.seq > COALESCE(json_extract(state,'$.healthSinceSeq'), 0))`)
+  const reset = store.db.prepare('UPDATE sessions SET state=?, updated_at=? WHERE id=?')
+  const now = Date.now()
   for (const { id, state } of candidates.all()) {
-    const selected = current(c, String(id))
+    const sid = String(id)
+    const session: State = JSON.parse(String(state))
+    // Subagent failure counters track their parent session's `configGen`, never `defaultAdvisor`.
+    if (session.subagentFailGen !== undefined) continue
+    const selected = current(c, sid)
     const models = changes.get(selected.provider ?? '')
     if (models !== 'all' && !models?.has(selected.model ?? '')) continue
-    const session: State = JSON.parse(String(state))
     if (session.consecutiveToolFailures) session.consecutiveToolFailures = 0
     delete session.reviewCooldown
     delete session.reviewHalt
-    // A late failure from the previous settings must not pause the repaired provider.
+    session.healthSinceSeq = store.latestAuditSeq(sid)
+    delete session.alertThrottle
+    session.configGen = (session.configGen ?? 0) + 1
+    delete session.subagentFailPending
+    // A late failure from the previous settings must not pause the repaired provider,
+    // and a stale in-flight connection test must not clear a later halt.
     if (session.busy) session.busy.settingsChanged = true
-    reset.run(JSON.stringify(session), id)
+    if (session.testing) {
+      session.rev = (session.rev ?? 0) + 1
+      delete session.testing
+    }
+    reset.run(JSON.stringify(session), now, sid)
   }
 }
 // Never rebind a saved credential to a newly edited origin.
 export function saveProvider(store: Store, input: Provider, credential?: string, clearCredential = false) {
   const p = providerSchema.parse(input)
-  const secretsWrite = credential?.trim() || clearCredential ? store.prepareWrite('secrets.json') : undefined
+  const trimmedCredential = credential?.trim()
+  const parsedCredential = trimmedCredential
+    ? z
+        .string()
+        .max(8192)
+        .regex(/^[^\r\n]+$/)
+        .parse(trimmedCredential)
+    : undefined
+  if (parsedCredential && !/^\$\{[A-Za-z_]\w*\}$/.test(parsedCredential) && isPlaceholderKey(parsedCredential))
+    throw Error('Placeholder API key is not allowed')
+  const secretsWrite = parsedCredential || clearCredential ? store.prepareWrite('secrets.json') : undefined
   try {
     store.atomic(() => {
       const c = config(store)
@@ -180,12 +247,8 @@ export function saveProvider(store: Store, input: Provider, credential?: string,
       if (keys[p.id] && prev?.baseURL !== p.baseURL) throw Error('Use a new provider ID for another endpoint')
       const priorKey = keys[p.id]
       let secretsChanged = false
-      if (credential?.trim()) {
-        keys[p.id] = z
-          .string()
-          .max(8192)
-          .regex(/^[^\r\n]+$/)
-          .parse(credential.trim())
+      if (parsedCredential) {
+        keys[p.id] = parsedCredential
         secretsChanged = true
       } else if (clearCredential && Object.hasOwn(keys, p.id)) {
         delete keys[p.id]
@@ -237,13 +300,25 @@ export function deleteProvider(store: Store, providerId: string, activeSession?:
         affected.add(activeSession)
       for (const sid of affected) {
         const state = store.state(sid)
-        if (state.busy || state.testing) state.rev = (state.rev ?? 0) + 1
+        if (state.busy || state.testing || state.subagentActive?.length) state.rev = (state.rev ?? 0) + 1
+        const prevOwner = state.busy?.owner
         releaseReview(state)
+        store.releaseLease(prevOwner)
+        if (state.subagentActive?.length) {
+          for (const entry of state.subagentActive) store.releaseLease(entry.owner)
+          delete state.subagentActive
+        }
+        state.configGen = (state.configGen ?? 0) + 1
+        delete state.subagentFailPending
         delete state.testing
         delete state.reviewCooldown
         delete state.reviewHalt
+        state.healthSinceSeq = store.latestAuditSeq(sid)
+        delete state.alertThrottle
         state.guidanceInjected = false
-        store.db.prepare('INSERT OR REPLACE INTO sessions VALUES (?,?)').run(sid, JSON.stringify(state))
+        store.db
+          .prepare('INSERT OR REPLACE INTO sessions(id, state, updated_at) VALUES (?,?,?)')
+          .run(sid, JSON.stringify(state), Date.now())
       }
       const keys = secrets(store)
       const hadKey = Object.hasOwn(keys, id)
@@ -262,16 +337,19 @@ export function deleteProvider(store: Store, providerId: string, activeSession?:
 // this they are ordinary words and are not redacted as substrings; an explicit
 // credential context (Bearer, api_key=, authorization:) still redacts any length.
 export const MIN_REDACTED_SECRET_LENGTH = 8
-export function redactor(store: Store) {
+export function redactor(store: Store): RedactFn {
   const keys = [...new Set(Object.values(secrets(store)).map(resolveKey).filter((k): k is string => !!k))]
     .filter((key) => key.length >= MIN_REDACTED_SECRET_LENGTH)
     // Longest first: a key extending another must not leave its suffix behind.
     .sort((a, b) => b.length - a.length)
-  return (text: string) => {
+  const fn: RedactFn = (text: string) => {
     let output = redactMedia(text)
     for (const key of keys) output = output.replaceAll(key, '[REDACTED]')
     return redactCredentials(output)
   }
+  fn.redactParts = (parts: string[], afterBreak?: readonly boolean[]) =>
+    redactParts(parts, { keys, afterBreak })
+  return fn
 }
 export function redact(store: Store, text: string) {
   return redactor(store)(text)

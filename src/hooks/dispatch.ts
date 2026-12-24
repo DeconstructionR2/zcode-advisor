@@ -9,6 +9,7 @@ import {
   redactHiddenImageJson,
 } from '../core/transcript-reader.ts'
 import { debug } from '../core/debug.ts'
+import { ALERT_THROTTLE_HOURS } from '../core/failure-health.ts'
 import { digest, sessionId, type State, type Store } from '../core/state-ledger.ts'
 import { guidance, reviewContext } from '../core/prompts.ts'
 import { consult, finalDue, toolMode, midTurn, reviewing, type Engine } from '../core/consultation.ts'
@@ -17,6 +18,41 @@ import { bind } from './binding.ts'
 import { command } from './command.ts'
 
 export const toolName = 'mcp__plugin_zcode-advisor_advisor__advisor'
+const MAX_STUCK_NUDGES = 2
+const STUCK_NUDGE =
+  '<advisor-hint>The same tool failure has repeated consecutively. Pause to inspect the root cause rather than retrying the same step, or call advisor({}) for a second opinion.</advisor-hint>'
+const ISO_TIMESTAMP_RE = /\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?/g
+const HEX_HASH_RE = /(^|[^0-9a-zA-Z])(?:0x)?[0-9a-f]{8,}(?![0-9a-zA-Z])/gi
+const NUMBER_RE = /\b\d+\b/g
+const WHITESPACE_RE = /\s+/g
+
+function extractErrorText(h: Hook): string {
+  const errObj = object(h.error)
+  if (typeof errObj?.message === 'string' && errObj.message) return errObj.message
+  if (typeof h.error === 'string' && h.error) return h.error
+  const detailsObj = object(h.error_details)
+  if (typeof detailsObj?.message === 'string' && detailsObj.message) return detailsObj.message
+  if (errObj) {
+    try {
+      return JSON.stringify(errObj)
+    } catch {
+      return ''
+    }
+  }
+  return ''
+}
+
+export function failureSignature(tool: string, h: Hook): string {
+  const raw = extractErrorText(h).slice(0, 4096)
+  const normalized = raw
+    .replace(ISO_TIMESTAMP_RE, '<timestamp>')
+    .replace(HEX_HASH_RE, '$1<hash>')
+    .replace(NUMBER_RE, '<num>')
+    .replace(WHITESPACE_RE, ' ')
+    .trim()
+    .slice(0, 512)
+  return normalized ? `${tool}:${normalized}` : ''
+}
 function context(h: Hook, text?: string) {
   return text
     ? { hookSpecificOutput: { hookEventName: h.hook_event_name, additionalContext: text.slice(0, 10000) } }
@@ -576,6 +612,7 @@ export async function dispatch(engine: Engine, h: Hook, signal?: AbortSignal) {
   const event = h.hook_event_name
   switch (event) {
     case 'SessionStart': {
+      store.pruneSafe()
       freeze(store, id)
       record(store, h)
       const instruction = store.update(id, (state) => takeGuidance(store, h, state))
@@ -587,12 +624,14 @@ export async function dispatch(engine: Engine, h: Hook, signal?: AbortSignal) {
       const result = command(engine, id, h.prompt)
       let recorded = false
       let notice: string | undefined
+      let healthAlert: string | undefined
       const instruction = store.update(id, (state) => {
         if (result && !result.ask) state.controlTurn = true
         else {
           delete state.controlTurn
           delete state.pendingFinal
           delete state.stopBlocks
+          delete state.fail
           if (state.finalNotice) {
             notice = 'The previous final advisor review did not complete. Do not report that it passed.'
             if (state.finalNotice === 'final_capped')
@@ -604,12 +643,37 @@ export async function dispatch(engine: Engine, h: Hook, signal?: AbortSignal) {
             }
             delete state.finalNotice
           }
+          const sel = current(config(store), id)
+          if (reviewing(sel) && !state.reviewHalt) {
+            const health = store.reviewHealth(id, state.healthSinceSeq ?? 0)
+            if (health.alert) {
+              const now = Date.now()
+              const key = health.alert.category
+              const throttle = state.alertThrottle
+              if (!throttle || throttle.key !== key || throttle.until <= now) {
+                const count =
+                  throttle?.key === key
+                    ? Math.min(throttle.count + 1, ALERT_THROTTLE_HOURS.length)
+                    : 1
+                state.alertThrottle = {
+                  key,
+                  count,
+                  until: now + ALERT_THROTTLE_HOURS[count - 1]! * 3_600_000,
+                }
+                healthAlert = `Advisor review health warning (${health.alert.enSummary}): ${health.alert.enAction}`
+              }
+            } else if (state.alertThrottle) {
+              delete state.alertThrottle
+            }
+          }
           state.steps = 0
           state.turn++
           // New user turns (including /advisor ask) start with a fresh consult budget.
           state.toolConsults = 0
           state.consecutiveToolConsults = 0
           state.consecutiveToolFailures = 0
+          state.subagentConsults = 0
+          store.releaseLease(state.busy?.owner)
           delete state.busy
           store.db.prepare('DELETE FROM seen WHERE id=?').run(id)
           store.db.prepare('DELETE FROM pending WHERE id=?').run(id)
@@ -622,13 +686,13 @@ export async function dispatch(engine: Engine, h: Hook, signal?: AbortSignal) {
         try {
           record(store, h)
         } catch (error) {
-          if (!notice) throw error
+          if (!notice && !healthAlert) throw error
           // The transaction already consumed this one-time notice.
           debug('hooks', 'sidecar_write_failed', error)
         }
       }
-      if (notice) engine.notify?.(id, 'changed')
-      return context(h, [notice, result?.feedback, instruction].filter(Boolean).join('\n'))
+      if (notice || healthAlert) engine.notify?.(id, 'changed')
+      return context(h, [notice, healthAlert, result?.feedback, instruction].filter(Boolean).join('\n'))
     }
     case 'PostToolUse':
     case 'PostToolUseFailure':
@@ -638,6 +702,7 @@ export async function dispatch(engine: Engine, h: Hook, signal?: AbortSignal) {
       return {}
   }
   const stop = event === 'Stop'
+  const isFailure = event === 'PostToolUseFailure'
   if (!stop && h.tool_name === toolName) {
     store.db.prepare('DELETE FROM pending WHERE call=?').run(digest(`${id}:${h.tool_use_id}`))
     return {}
@@ -647,7 +712,9 @@ export async function dispatch(engine: Engine, h: Hook, signal?: AbortSignal) {
   if (!stop && h.tool_name?.startsWith(`${toolName}_`)) return {}
   const s = current(config(store), id)
   const sample = !stop && midTurn(s) ? store.reader.sample(store.home, id) : undefined
-  const { shouldRecord, due, missedFinal } = store.update(id, (state) => {
+  const tool = !stop && typeof h.tool_name === 'string' ? h.tool_name : ''
+  const signature = isFailure && !h.is_interrupt && tool ? failureSignature(tool, h) : ''
+  const { shouldRecord, due, missedFinal, stuckNudge } = store.update(id, (state) => {
     if (
       !stop &&
       h.tool_use_id &&
@@ -655,12 +722,28 @@ export async function dispatch(engine: Engine, h: Hook, signal?: AbortSignal) {
     )
       return { shouldRecord: false, due: false }
     if (stop && state.controlTurn) return { shouldRecord: false, due: false }
+    let nudge: string | undefined
     if (!stop) {
       delete state.controlTurn
       state.consecutiveToolConsults = 0
       state.consecutiveToolFailures = 0
+      if (!h.is_interrupt && tool) {
+        if (!isFailure) {
+          if (state.fail?.tool === tool) delete state.fail
+        } else if (signature) {
+          if (state.fail && state.fail.tool === tool && state.fail.signature === signature) {
+            state.fail.count++
+          } else {
+            state.fail = { tool, signature, count: 1, nudged: 0 }
+          }
+          if (toolMode(s) && state.fail.count >= 2 && (state.fail.nudged ?? 0) < MAX_STUCK_NUDGES) {
+            state.fail.nudged = (state.fail.nudged ?? 0) + 1
+            nudge = STUCK_NUDGE
+          }
+        }
+      }
     }
-    if (!reviewing(s)) return { shouldRecord: true, due: false }
+    if (!reviewing(s)) return { shouldRecord: true, due: false, stuckNudge: nudge }
     if (stop) {
       // A running mid-turn review has reserved the steps but has not seen the final response.
       const busy = state.busy
@@ -676,17 +759,21 @@ export async function dispatch(engine: Engine, h: Hook, signal?: AbortSignal) {
     }
     updateProbe(state, sample)
     state.steps++
-    return { shouldRecord: true, due: midTurn(s) && (state.compacted || state.steps >= s.reviewEverySteps) }
+    return {
+      shouldRecord: true,
+      due: midTurn(s) && (state.compacted || state.steps >= s.reviewEverySteps),
+      stuckNudge: nudge,
+    }
   })
   // The sidecar can be megabytes. Append it once the write lock is released and
   // before any consultation reads the transcript back.
   if (shouldRecord) record(store, h)
   if (missedFinal) engine.notify?.(id, 'changed')
-  if (!due || h.is_interrupt) return {}
+  if (!due || h.is_interrupt) return context(h, h.is_interrupt ? undefined : stuckNudge)
   const kind = stop ? 'final' : 'proactive'
   const result = await consult(engine, id, kind, { live: h, signal })
-  if (result.outcome !== 'advice' && result.outcome !== 'truncated') return {}
-  const feedback = reviewContext(result.text, kind)
-  if (!feedback) return {}
-  return stop ? { decision: 'block', reason: feedback } : context(h, feedback)
+  const feedback =
+    result.outcome === 'advice' || result.outcome === 'truncated' ? reviewContext(result.text, kind) : ''
+  if (stop) return feedback ? { decision: 'block', reason: feedback } : {}
+  return context(h, [feedback, stuckNudge].filter(Boolean).join('\n\n'))
 }

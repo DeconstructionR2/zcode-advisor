@@ -7,6 +7,7 @@ import { debug } from './debug.ts'
 import ipaddr from 'ipaddr.js'
 
 const maxResponseBytes = 4 * 1024 * 1024
+export const MAX_RETRY_AFTER_MS = 5_000
 const localName =
   /(?:^|\.)(?:localhost|local|localdomain|lan|internal|home|arpa|invalid|test|example|onion)$/i
 const gateway = /^(?:127\.0\.0\.1|localhost|::1)$/
@@ -255,8 +256,22 @@ export async function post(
   }
 }
 
+function parseRetryAfter(header: string | string[] | undefined): number | undefined {
+  const value = (Array.isArray(header) ? header[0] : header)?.trim()
+  if (!value) return
+  if (/^\d+$/.test(value)) {
+    const seconds = Number(value)
+    if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1000, MAX_RETRY_AFTER_MS)
+    return
+  }
+  const at = Date.parse(value)
+  if (!Number.isFinite(at)) return
+  const delta = at - Date.now()
+  return delta > 0 ? Math.min(delta, MAX_RETRY_AFTER_MS) : 0
+}
+
 function send(transport: typeof http | typeof https, options: https.RequestOptions, body: string) {
-  return new Promise<{ status: number; body: string }>((resolve, reject) => {
+  return new Promise<{ status: number; body: string; retryAfterMs?: number }>((resolve, reject) => {
     // A transport failure carries only its system code, never the peer or the URL.
     const failed = (err: Error) => {
       debug('network', 'transport_failed', err)
@@ -264,6 +279,7 @@ function send(transport: typeof http | typeof https, options: https.RequestOptio
     }
     const req = transport.request(options, (res) => {
       const status = res.statusCode ?? 0
+      const retryAfterMs = parseRetryAfter(res.headers['retry-after'])
       const chunks: Buffer[] = []
       let size = 0
       res.on('error', failed)
@@ -283,7 +299,13 @@ function send(transport: typeof http | typeof https, options: https.RequestOptio
           chunks.push(chunk)
         }
       })
-      res.on('end', () => resolve({ status, body: Buffer.concat(chunks).toString('utf8') }))
+      res.on('end', () =>
+        resolve({
+          status,
+          body: Buffer.concat(chunks).toString('utf8'),
+          ...(retryAfterMs !== undefined && { retryAfterMs }),
+        }),
+      )
     })
     req.on('error', failed)
     req.end(body)

@@ -12,8 +12,8 @@ import { act, tools } from './actions.ts'
 import { bridge } from './bridge.ts'
 import { composerLoader } from '../../widget/loader.ts'
 import { startRelay } from '../hooks/relay.ts'
-import { consume } from '../hooks/binding.ts'
-import { consult, unavailable, type Engine } from '../core/consultation.ts'
+import { consumeBinding, resolveSubagentBinding } from '../hooks/binding.ts'
+import { consult, unbound, unavailable, type Engine } from '../core/consultation.ts'
 import { description } from '../core/prompts.ts'
 import { debug } from '../core/debug.ts'
 import { Store, sessionId } from '../core/state-ledger.ts'
@@ -38,6 +38,7 @@ const server = new Server(
   { capabilities: { tools: {}, resources: {} } },
 )
 const engine: Engine = { store: new Store() }
+engine.store.pruneSafe()
 const reply = (text: string) => ({ content: [{ type: 'text' as const, text }] })
 const resource = { uri: 'ui://advisor/panel.html', name: 'Advisor', mimeType: 'text/html;profile=mcp-app' }
 server.setRequestHandler(ListResourcesRequestSchema, () => ({ resources: [resource] }))
@@ -66,8 +67,9 @@ server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: [advisor, ...to
 server.setRequestHandler(CallToolRequestSchema, async ({ params }, extra) => {
   const input = params.arguments ?? {}
   const meta = params._meta
-  const nested = meta?.['com.zcode/request-context'] as { session_id?: string } | undefined
-  const host = meta?.session_id ?? nested?.session_id
+  const metaRecord = meta as Record<string, unknown> | undefined
+  const nested = metaRecord?.['com.zcode/request-context'] as Record<string, unknown> | undefined
+  const host = (metaRecord?.session_id ?? nested?.session_id) as string | undefined
   const signal = AbortSignal.any([extra.signal, shutdown.signal])
   if (params.name !== 'advisor') {
     if (!tools.some((t) => t.name === params.name)) throw Error('Unknown tool')
@@ -98,13 +100,33 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }, extra) => {
   }
   const heartbeat = setInterval(pulse, 5000)
   try {
-    if (host && input._session_id && host !== input._session_id) return reply(unavailable().text)
-    const id = consume(engine.store, host ? { ...input, _session_id: sessionId(host) } : input)
-    if (!id) return reply(unavailable().text)
+    if (host && input._session_id && host !== input._session_id) return reply(unbound().text)
+    let boundInput: Record<string, unknown>
+    try {
+      boundInput = host
+        ? { ...input, _session_id: sessionId(host) }
+        : input._session_id !== undefined
+          ? { ...input, _session_id: sessionId(input._session_id) }
+          : input
+    } catch {
+      return reply(unbound().text)
+    }
+    const binding =
+      consumeBinding(engine.store, boundInput) ??
+      resolveSubagentBinding(engine.store, input, {
+        sessionId: host,
+        runtimeScope: nested?.runtime_scope ?? metaRecord?.runtime_scope,
+        rootSessionId: nested?.root_session_id ?? metaRecord?.root_session_id,
+        workspacePath: nested?.workspace_path ?? metaRecord?.workspace_path,
+        spanId: nested?.span_id ?? metaRecord?.span_id,
+      })
+    if (!binding) return reply(unbound().text)
     pulse()
-    const result = await consult(engine, id, 'tool', {
+    const result = await consult(engine, binding.id, 'tool', {
       signal,
       question: typeof input.question === 'string' ? input.question : undefined,
+      cwd: binding.cwd,
+      ...(binding.subagent ? { subagent: binding.subagent } : {}),
     })
     return reply(result.text)
   } catch {

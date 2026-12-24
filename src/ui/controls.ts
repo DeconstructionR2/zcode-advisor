@@ -33,6 +33,9 @@ export function mount(
   const reviewNotice = el('p', 'hint review-notice')
   reviewNotice.setAttribute('aria-live', 'polite')
   reviewNotice.hidden = true
+  const resumeReview = button('恢复自动评审', () => change({ clearHalt: true }))
+  const resumeRow = box('row', resumeReview)
+  resumeRow.hidden = true
   const header = box(
     'row split',
     box('row', el(compact ? 'h2' : 'h1', '', '顾问'), state),
@@ -40,7 +43,7 @@ export function mount(
   )
   const content = box('stack')
   content.hidden = true
-  app.append(header, error, reviewNotice, content)
+  app.append(header, error, reviewNotice, resumeRow, content)
   root.replaceChildren(style, app)
 
   const modeGroup = el('fieldset', 'stack')
@@ -261,6 +264,8 @@ export function mount(
     text(reviewNotice, notice)
     reviewNotice.hidden = !notice
     reviewNotice.classList.toggle('warning', !!notice)
+    resumeRow.hidden = !v.reviewHalt || s.mode === 'off'
+    resumeReview.disabled = v.busy || edits > 0 || testing > 0
     text(counters, `· 已执行 ${v.steps} 步`)
     sourceInfo.classList.toggle('warning', v.source === 'sidecar')
     text(
@@ -316,7 +321,7 @@ export function mount(
           ? '请先导入或新增供应商和模型。'
           : '请先选择模型，再启用顾问。'
         : !provider?.hasKey
-          ? '缺少凭据。请在「供应商与凭据」中编辑，系统密钥链无法直接导入。'
+          ? '缺少凭据（或当前为占位符）。请在「供应商与凭据」中编辑，系统密钥链无法直接导入。'
           : eligibility === 'unsupported_effort'
             ? '当前选择的推理档位不受支持，请调整推理强度或恢复默认。'
             : eligibility === 'same_model'

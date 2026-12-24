@@ -1,9 +1,11 @@
 import { z } from 'zod'
 import { generateKeyPairSync, privateDecrypt } from 'node:crypto'
-import { config, current, deleteProvider, saveProvider, secrets, resolveKey, select, providerSchema } from '../core/config.ts'
+import { config, current, deleteProvider, saveProvider, secrets, select, providerSchema, usableKey } from '../core/config.ts'
 import { consult, eligibilityOf, type Engine } from '../core/consultation.ts'
 import { importProviders } from '../core/importer.ts'
+import { canAdvise } from '../core/reasoning.ts'
 import { sessionId } from '../core/state-ledger.ts'
+import { readMain } from '../core/transcript-reader.ts'
 import { actions, type View } from '../ui/contract.ts'
 import { MAX_MCP_TIMEOUT_MS } from '../core/types.ts'
 
@@ -49,9 +51,12 @@ export async function act(
     case 'history':
       before = z.int().positive().parse(args.before)
       break
-    case 'select':
-      select(store, id, args.effort === null ? { ...args, effort: undefined } : args)
+    case 'select': {
+      const { clearHalt, ...patch } = args
+      const clear = z.boolean().optional().parse(clearHalt)
+      select(store, id, patch.effort === null ? { ...patch, effort: undefined } : patch, { clearHalt: clear })
       break
+    }
     case 'save': {
       // App calls also pass through host hooks; never send a literal credential through MCP.
       const ref = z
@@ -96,23 +101,32 @@ export async function act(
   const state = store.state(id)
   const selection = current(c, id)
   const eligibility = eligibilityOf(store, id, c, selection, state)
-  if (action === 'test' && message === '连接成功' && eligibility === 'same_model') {
-    message = '连接成功，但顾问与当前主模型没有独立的推理档位，实际咨询不可用。'
+  if (action === 'test' && message === '连接成功') {
+    const provider = c.providers.find((p) => p.id === selection.provider)
+    const model = provider?.models.find((m) => m.id === selection.model)
+    const main = id === 'draft' ? undefined : (readMain(store.home, id) ?? state.main)
+    if (provider && model && !canAdvise(provider, model, selection.effort, main)) {
+      message = '连接成功，但顾问与当前主模型没有独立的推理档位，实际咨询不可用。'
+    }
   }
+  const activeCooldown =
+    state.reviewCooldown && state.reviewCooldown.until > Date.now() ? state.reviewCooldown : undefined
+  const health = id === 'draft' ? undefined : store.reviewHealth(id, state.healthSinceSeq ?? 0)
   return {
     publicKey: keyPair().jwk,
     selection,
     eligibility,
     ...store.summary(id),
     original,
-    providers: c.providers.map((p) => ({ ...p, hasKey: !!resolveKey(keys[p.id])?.trim() })),
+    providers: c.providers.map((p) => ({ ...p, hasKey: !!usableKey(keys[p.id]) })),
     history: store.history(id, before),
     busy: !!(state.busy || state.testing),
     source: state.source,
     finalNotice: state.finalNotice,
     reviewHalt: state.reviewHalt,
-    reviewCooldownUntil: state.reviewCooldown && state.reviewCooldown.until > Date.now()
-      ? state.reviewCooldown.until : undefined,
+    reviewCooldownUntil: activeCooldown?.until,
+    reviewCooldownReason: activeCooldown ? (activeCooldown.reason ?? 'timed_out') : undefined,
+    reviewHealth: health && health.failed > 0 ? health : undefined,
     steps: state.steps,
     message,
   }

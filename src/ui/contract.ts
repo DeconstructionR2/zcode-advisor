@@ -1,5 +1,6 @@
 import type { Selection, Provider } from '../core/types.ts'
-import type { Audit, State, VerdictCounts } from '../core/state-ledger.ts'
+import type { ReviewHealth } from '../core/failure-health.ts'
+import type { Audit, CooldownReason, State, VerdictCounts } from '../core/state-ledger.ts'
 export const actions = ['state', 'select', 'import', 'test', 'save', 'delete', 'history', 'original'] as const
 export type Action = (typeof actions)[number]
 export type View = {
@@ -11,6 +12,7 @@ export type View = {
   totals?: {
     entries?: number
     calls: number
+    tests?: number
     duration: number
     input: number
     output: number
@@ -25,6 +27,8 @@ export type View = {
   finalNotice?: string
   reviewHalt?: State['reviewHalt']
   reviewCooldownUntil?: number
+  reviewCooldownReason?: CooldownReason
+  reviewHealth?: ReviewHealth
   steps: number
   message?: string
 }

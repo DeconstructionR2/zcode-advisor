@@ -56,13 +56,25 @@ export function command(engine: Engine, id: string, prompt: string): CommandResu
       return help
   }
   try {
-    const next = patch ? select(store, id, patch) : s
+    const next = patch ? select(store, id, patch, { clearHalt: cmd === 'on' }) : s
     if (patch) engine.notify?.(id, 'changed')
     const state = store.state(id)
     const status = eligibilityOf(store, id, config(store), next, state)
+    const health = store.reviewHealth(id, state.healthSinceSeq ?? 0)
+    const reviewHealth = health.failed
+      ? {
+          failed: health.failed,
+          window: health.window,
+          streak: health.streak,
+          categories: health.categories,
+          ...(health.alert && { alert: health.alert.category, action: health.alert.enAction }),
+        }
+      : undefined
     const note = cmd === 'mid' && next.mode !== 'hybrid'
       ? ' This preference applies only to Hybrid. Proactive always runs mid-turn reviews.' : ''
-    return { feedback: `Advisor: ${JSON.stringify({ ...next, status, steps: state.steps, reviewHalt: state.reviewHalt })}${note}` }
+    return {
+      feedback: `Advisor: ${JSON.stringify({ ...next, status, steps: state.steps, reviewHalt: state.reviewHalt, reviewHealth })}${note}`,
+    }
   } catch {
     return { feedback: `Advisor: invalid or unavailable selection. ${help.feedback}` }
   }
