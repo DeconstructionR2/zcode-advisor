@@ -9,3 +9,4 @@ bridge.json
 *.sqlite*
 *.jsonl
 coverage/
+decisions.tsv
