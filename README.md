@@ -37,7 +37,7 @@
 
 ### 方式二：从源码构建
 
-需要 Node.js 22.x 和 npm。Windows 编译原生中继 `native/relay.c` 还需 `x86_64-w64-mingw32` MinGW-w64 GCC（可用 `CC` 指定 `gcc.exe` 路径）；Linux 不需要编译器：
+需要 Node.js 22.x 和 npm（跑测试需要 22.22.2 或更新的 22.x；`npm test` 会先自动构建）。Windows 编译原生中继 `native/relay.c` 还需 `x86_64-w64-mingw32` MinGW-w64 GCC（可用 `CC` 指定 `gcc.exe` 路径）；Linux 不需要编译器：
 
 ```bash
 npm ci
@@ -143,7 +143,7 @@ npm test
 - **占位符 Key 守卫**：导入或保存凭据时会自动拦截 `sk-REPLACE-ME`、`YOUR API KEY`、`change me`、`api-key-here` 等常见占位符，同时放行 `local`、`test`、`none` 这类本地网关短密钥。
 - **接口地址与网络代理**：
   - Base URL：Chat / Responses 一般带 `/v1`；Anthropic / MiniMax Messages 填服务根或 `/anthropic`（自动补 `/v1/messages`）；Gemini 默认 `/v1beta`。已存密钥的供应商想换地址，请新建 ID 或先删旧项。
-  - 支持 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`；显式本机网关（`127.0.0.1` / `localhost` / `[::1]`）直连，拦截未放行私网、云元数据地址和 HTTP 重定向。
+  - 支持 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`；显式本机网关（`127.0.0.1` / `localhost` / `[::1]`）直连，拦截未放行私网、云元数据地址和 HTTP 重定向。代理本身也必须是回环或公网地址：指向局域网或内网主机名的代理会被直接拒绝，不会回退直连。
 - **中继与排障**：
   - Windows 用私有命名管道 `relay.exe` 转发 Hook（MCP 未就绪时自动退回 Node CLI）；Linux 直接走 Node CLI（每事件约 80 ms；短 Hook 超时 5 秒，评审 Hook 超时 10 分钟）。`PreToolUse` 仅对 `advisor` 工具自动放行。
   - 排障设 `ZCODE_ADVISOR_DEBUG=1`，只在 `stderr` 输出错误码与标识符，不打印密钥、正文或本机路径。
@@ -157,6 +157,7 @@ npm test
 - 权威总账（已闭环功能、产品裁决、测试债、发版前真机验收项与已否决方案）：[docs/roadmap.md](docs/roadmap.md)
 - 代码审查、同类插件调研与近期阶段记录：[生态对比与审查](docs/2026-12-22-review-and-ecosystem.md)、[Phase 1](docs/2026-12-23-phase1-fixes.md)、[Phase 2](docs/2026-12-23-phase2-storage-resilience.md)、[Phase 3](docs/2026-12-23-phase3-context-concurrency.md)、[D1 子智能体实现](docs/2026-12-23-decisions-and-d1-subagent.md)、[三轮复验与收口记录](docs/2026-12-23-round3-review-backlog.md)。
 - 早期历史记录（`2026-12-16` 至 `2026-12-17`）已归档清理，需要时可用 `git show da10583:docs/<文件名>` 查看。
+- 工程面调优（依赖升级、版本号单一来源、构建与测试门禁、CI）的交接记录：[2026-12-27-engineering-tuning-handoff.md](docs/2026-12-27-engineering-tuning-handoff.md)。
 
 ---
 

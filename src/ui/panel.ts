@@ -2,10 +2,11 @@ import { App, applyDocumentTheme, applyHostStyleVariables } from '@modelcontextp
 import type { Call, View } from './contract.ts'
 import { mount } from './controls.ts'
 import { MAX_MCP_TIMEOUT_MS } from '../core/types.ts'
+import { version } from '../core/version.ts'
 
 const root = document.getElementById('app')!
 const app = new App(
-  { name: 'zcode-advisor', version: '0.3.0' },
+  { name: 'zcode-advisor', version },
   { availableDisplayModes: ['fullscreen'] },
   { autoResize: false },
 )
@@ -36,8 +37,8 @@ function applyContext(context: ReturnType<typeof app.getHostContext>) {
 let snapshot: string | undefined
 let lastBusy = false
 const call: Call = async (action, args) => {
-  // SDK 1.x retains the abort listener after a successful call. Don't let every
-  // completed poll retain its payload or emit a cancellation during teardown.
+  // Some SDK versions retain the abort listener after a successful call. Don't let
+  // every completed poll retain its payload or emit a cancellation during teardown.
   const request = new AbortController()
   const cancel = () => request.abort()
   lifetime.signal.addEventListener('abort', cancel, { once: true })
@@ -60,7 +61,8 @@ const call: Call = async (action, args) => {
       { name: `advisor_${action}`, arguments: args ?? {} },
       { signal: request.signal, timeout: action === 'test' ? MAX_MCP_TIMEOUT_MS : 60000 },
     )
-    const data = result.structuredContent
+    // structuredContent is `unknown` to ext-apps; the advisor_* tools return the View.
+    const data = result.structuredContent as View | undefined
     if (
       result.isError ||
       !data?.selection ||

@@ -1,19 +1,21 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { spawnSync } from 'node:child_process'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
+import { built, market } from './built.ts'
 import { toolName } from '../src/hooks/dispatch.ts'
 import { toolFallback } from '../src/core/prompts.ts'
 import { act, tools } from '../src/mcp/actions.ts'
 import { actions } from '../src/ui/contract.ts'
 import { secrets } from '../src/core/config.ts'
 import { Store } from '../src/core/state-ledger.ts'
+import { version } from '../src/core/version.ts'
 
 test('app tools mark only delete as destructive; the sealing key is made on demand, published and stable', async (t) => {
   assert.deepEqual(
@@ -90,17 +92,17 @@ test(
       PATH: process.env.PATH!,
       SystemRoot: process.env.SystemRoot ?? '',
       ZCODE_PLUGIN_DATA: join(root, 'data'),
-      ZCODE_PLUGIN_ROOT: resolve('dist/marketplace'),
+      ZCODE_PLUGIN_ROOT: market,
       ZCODEPRO_CDP_PORT: String(address.port),
       // Diagnostics stay on for the whole production test: both protocol
       // channels below must remain parseable while they are being written.
       ZCODE_ADVISOR_DEBUG: '1',
     }
     assert.ok(
-      existsSync('dist/marketplace/.zcode-plugin/plugin.json'),
-      'Run `npm run build` before `npm test` (missing dist/marketplace)',
+      existsSync(join(market, '.zcode-plugin/plugin.json')),
+      `Run \`npm run build\` before \`npm test\` (missing ${market})`,
     )
-    const manifest = JSON.parse(readFileSync('dist/marketplace/.zcode-plugin/plugin.json', 'utf8'))
+    const manifest = JSON.parse(readFileSync(join(market, '.zcode-plugin/plugin.json'), 'utf8'))
     assert.deepEqual(manifest.mcpServers.advisor.args, [
       '--disable-warning=ExperimentalWarning',
       '${ZCODE_PLUGIN_ROOT}/dist/server.mjs',
@@ -111,7 +113,7 @@ test(
       command: process.execPath,
       args: [
         '--disable-warning=ExperimentalWarning',
-        resolve('dist/marketplace/dist/server.mjs'),
+        built('marketplace', 'dist', 'server.mjs'),
         '--composer',
       ],
       env,
@@ -122,6 +124,12 @@ test(
       rmSync(root, { recursive: true, force: true, maxRetries: 6 })
     })
     await client.connect(transport)
+    // The staged bundle is what ships; a version typed into a source file only shows up here.
+    assert.deepEqual(
+      client.getServerVersion(),
+      { name: 'zcode-advisor', version },
+      'the shipped server must announce the package.json version',
+    )
     let diagnostics = ''
     transport.stderr?.on('data', (chunk: Buffer) => {
       diagnostics += chunk.toString('utf8')
@@ -163,7 +171,7 @@ test(
     function hook(event: string, fields: Record<string, unknown> = {}) {
       const result = spawnSync(
         process.execPath,
-        ['--disable-warning=ExperimentalWarning', resolve('dist/hook.mjs')],
+        ['--disable-warning=ExperimentalWarning', built('hook.mjs')],
         {
           encoding: 'utf8',
           env: { ...env, ZCODE_SESSION_ID: 's-a' },
@@ -282,7 +290,7 @@ test('panel snapshots expire after ten minutes without a read', { timeout: 30_00
     args: [
       '--disable-warning=ExperimentalWarning',
       '--import', 'data:text/javascript,' + encodeURIComponent(clock),
-      resolve('dist/server.mjs'),
+      built('server.mjs'),
     ],
     env: {
       USERPROFILE: root,

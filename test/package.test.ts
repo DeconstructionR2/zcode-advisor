@@ -1,21 +1,26 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { test } from 'node:test'
-import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, relative, resolve } from 'node:path'
 import { JSDOM } from 'jsdom'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { setTimeout as wait } from 'node:timers/promises'
 import { defaults } from '../src/core/config.ts'
 import { toolName } from '../src/hooks/dispatch.ts'
 import { hookEvents } from '../src/hooks/events.ts'
+import { version } from '../src/core/version.ts'
 import { install } from '../widget/extension.ts'
+import { market } from './built.ts'
 
-const root = 'dist/marketplace'
+// The marketplace staged by the pretest build, wherever that build wrote it.
+const root = market
 const json = (path: string) => JSON.parse(readFileSync(join(root, path), 'utf8'))
 test('distribution: metadata, discoverable commands/hooks, exact official matcher, host timeouts, UI resource', () => {
   assert.ok(
     existsSync(join(root, '.zcode-plugin/plugin.json')),
-    'Run `npm run build` before `npm test` (missing dist/marketplace)',
+    `npm test builds first; ${root} is missing`,
   )
   const manifest = json('.zcode-plugin/plugin.json')
   const market = json('marketplace.json')
@@ -24,19 +29,23 @@ test('distribution: metadata, discoverable commands/hooks, exact official matche
     assert.equal(market.plugins[0][field], manifest[field])
   const pkg = JSON.parse(readFileSync('package.json', 'utf8'))
   const lock = JSON.parse(readFileSync('package-lock.json', 'utf8'))
-  const serverSource = readFileSync('src/mcp/server.ts', 'utf8')
-  const panelSource = readFileSync('src/ui/panel.ts', 'utf8')
-  assert.equal(pkg.version, manifest.version)
-  assert.equal(lock.version, manifest.version)
-  assert.equal(lock.packages[''].version, manifest.version)
-  assert.equal(
-    serverSource.match(/new Server\(\s*\{\s*name:\s*'zcode-advisor',\s*version:\s*'([^']+)'/)?.[1],
-    manifest.version,
-  )
-  assert.equal(
-    panelSource.match(/new App\(\s*\{\s*name:\s*'zcode-advisor',\s*version:\s*'([^']+)'/)?.[1],
-    manifest.version,
-  )
+  // package.json is the only hand-written copy. The checkout manifests and the staged
+  // manifests must all carry it; the shipped server must announce it (mcp.test.ts reads
+  // it back from the initialize handshake, which is the only proof for a bundle).
+  assert.equal(pkg.version, version)
+  assert.equal(lock.version, version)
+  assert.equal(lock.packages[''].version, version)
+  const checkoutPlugin = JSON.parse(readFileSync('.zcode-plugin/plugin.json', 'utf8'))
+  const checkoutMarket = JSON.parse(readFileSync('marketplace.json', 'utf8'))
+  assert.equal(checkoutPlugin.version, version)
+  assert.equal(checkoutMarket.plugins[0].version, version)
+  assert.equal(manifest.version, version)
+  assert.equal(market.plugins[0].version, version)
+  // The panel has no handshake to read, so its source is held to the same rule as the server's.
+  for (const file of ['src/mcp/server.ts', 'src/ui/panel.ts']) {
+    const typed = readFileSync(file, 'utf8').match(/["'`]\d+\.\d+\.\d+["'`]/)?.[0]
+    assert.equal(typed, undefined, `${file} writes ${typed} by hand; import it from src/core/version.ts`)
+  }
   assert.equal(market.plugins[0].source, './')
   assert.equal(manifest.ui.surfaces[0].availability, 'session')
   assert.equal(manifest.mcpServers.advisor.timeoutMs, 610000)
@@ -343,14 +352,192 @@ test('composer widget synchronizes tooltip, popover motion origin and rolling tr
   assert.equal(exit.textContent, '')
 })
 
-test('staging starts from an empty tree, so a file dropped from the package never ships again', async (t) => {
-  assert.ok(existsSync(root), 'Run `npm run build` before `npm test` (missing dist/marketplace)')
+test('staging starts from an empty tree and stamps the package.json version', (t) => {
+  // A private copy of what the build reads. Both manifests are left a version behind,
+  // so a build that only copied them would ship that stale version.
+  const dir = mkdtempSync(join(tmpdir(), 'advisor-build-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }))
+  const checkout = join(dir, 'checkout')
+  const out = join(dir, 'out')
+  for (const name of [
+    'scripts',
+    'src',
+    'widget',
+    'hooks',
+    'commands',
+    'native',
+    'package.json',
+    'tsconfig.json',
+    'LICENSE',
+    'THIRD_PARTY_NOTICES.txt',
+  ])
+    cpSync(name, join(checkout, name), { recursive: true })
+  symlinkSync(
+    resolve('node_modules'),
+    join(checkout, 'node_modules'),
+    process.platform === 'win32' ? 'junction' : 'dir',
+  )
+  for (const file of ['.zcode-plugin/plugin.json', 'marketplace.json']) {
+    const text = readFileSync(file, 'utf8')
+    const staleText = text.replace(`"version": "${version}"`, '"version": "0.0.1-stale"')
+    assert.notEqual(staleText, text, `${file} does not spell the version as this test expects`)
+    mkdirSync(dirname(join(checkout, file)), { recursive: true })
+    writeFileSync(join(checkout, file), staleText)
+  }
+  // Pre-existing files in the checkout's own dist/ must neither be read nor modified.
+  const checkoutHook = join(checkout, 'dist', 'hook.mjs')
+  const checkoutMarket = join(checkout, 'dist', 'marketplace', 'keep.txt')
+  mkdirSync(dirname(checkoutMarket), { recursive: true })
+  writeFileSync(checkoutHook, 'preexisting-hook')
+  writeFileSync(checkoutMarket, 'preexisting-market')
   // Left behind by an earlier build of a previous version.
-  const stale = join(root, 'dist', 'stale-from-an-earlier-build.mjs')
+  const stale = join(out, 'marketplace', 'dist', 'stale-from-an-earlier-build.mjs')
+  mkdirSync(dirname(stale), { recursive: true })
   writeFileSync(stale, 'stale')
-  t.after(() => rmSync(stale, { force: true }))
-  // The build script resolves its paths from the working directory, as `npm run build` does.
-  await import('../scripts/build.mjs')
+  const snapshotTree = (base: string, ignore: string) => {
+    const entries = new Map<string, string>()
+    const skip = resolve(ignore)
+    const walk = (current: string) => {
+      for (const name of readdirSync(current).sort()) {
+        const full = join(current, name)
+        if (resolve(full) === skip) continue
+        const rel = relative(base, full)
+        const st = lstatSync(full, { bigint: true })
+        if (st.isSymbolicLink()) {
+          entries.set(rel, `link:${readlinkSync(full)}`)
+        } else if (st.isDirectory()) {
+          entries.set(rel, 'dir')
+          walk(full)
+        } else if (st.isFile()) {
+          const digest = createHash('sha256').update(readFileSync(full)).digest('hex')
+          entries.set(rel, `file:${st.size}:${st.ino}:${st.mtimeNs}:${digest}`)
+        } else {
+          entries.set(rel, `other:${st.mode}`)
+        }
+      }
+    }
+    walk(base)
+    return entries
+  }
+  const before = snapshotTree(dir, out)
+  // The build script resolves its paths from the working directory, as `npm run build`
+  // does. A child process gives it that environment exactly once.
+  const build = spawnSync(process.execPath, ['scripts/build.mjs'], {
+    cwd: checkout,
+    encoding: 'utf8',
+    env: { ...process.env, ZCODE_ADVISOR_DIST: out },
+  })
+  assert.equal(build.status, 0, build.stderr)
   assert.equal(existsSync(stale), false)
-  assert.ok(existsSync(join(root, 'dist', 'hook.mjs')))
+  assert.ok(existsSync(join(out, 'marketplace', 'dist', 'hook.mjs')))
+  assert.equal(
+    readFileSync(join(out, 'marketplace', 'dist', 'hook.mjs'), 'utf8'),
+    readFileSync(join(out, 'hook.mjs'), 'utf8'),
+  )
+  // Stamped with the package.json version, and nothing else about them changed.
+  for (const file of ['.zcode-plugin/plugin.json', 'marketplace.json'])
+    assert.equal(readFileSync(join(out, 'marketplace', file), 'utf8'), readFileSync(file, 'utf8'), file)
+  // Nothing outside the declared output root was created, removed or modified.
+  assert.deepEqual(snapshotTree(dir, out), before)
+})
+
+test('the output root override resolves once, for both build scripts', (t) => {
+  // The relay build only runs on Windows, so its path logic is read here instead of built.
+  const probe = (env: NodeJS.ProcessEnv) =>
+    spawnSync(
+      process.execPath,
+      ['--input-type=module', '-e', "import('./scripts/output-root.mjs').then((m) => console.log(m.out))"],
+      { encoding: 'utf8', env },
+    ).stdout.trim()
+  const dir = mkdtempSync(join(tmpdir(), 'advisor-root-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }))
+  // An absolute root stays absolute: a Windows temp path must not end up nested in the checkout.
+  assert.equal(probe({ ...process.env, ZCODE_ADVISOR_DIST: dir }), resolve(dir))
+  assert.equal(probe({ ...process.env, ZCODE_ADVISOR_DIST: 'build-private' }), resolve('build-private'))
+  const plain = { ...process.env }
+  delete plain.ZCODE_ADVISOR_DIST
+  assert.equal(probe(plain), resolve('dist'))
+  for (const script of ['scripts/build.mjs', 'scripts/build-relay.mjs'])
+    assert.match(
+      readFileSync(script, 'utf8'),
+      /from '\.\/output-root\.mjs'/,
+      `${script} must take the output root from scripts/output-root.mjs`,
+    )
+})
+
+test('the npm version script moves both manifests, keeps their formatting and stages them', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'advisor-sync-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }))
+  const plugin = readFileSync('.zcode-plugin/plugin.json', 'utf8')
+  const marketText = readFileSync('marketplace.json', 'utf8')
+  const target = (file: string) => join(dir, file)
+  const write = (files: Record<string, string>) => {
+    for (const [file, text] of Object.entries(files)) {
+      mkdirSync(dirname(target(file)), { recursive: true })
+      writeFileSync(target(file), text)
+    }
+  }
+  const run = () =>
+    spawnSync(process.execPath, [resolve('scripts/sync-version.mjs')], { cwd: dir, encoding: 'utf8' })
+  const moved = (text: string) => text.replace(`"version": "${version}"`, '"version": "9.9.9"')
+  // Outside a git checkout npm commits nothing, and the script still moves the manifests.
+  write({
+    'package.json': JSON.stringify({ version: '9.9.9' }),
+    '.zcode-plugin/plugin.json': plugin,
+    'marketplace.json': marketText,
+  })
+  const bare = run()
+  assert.equal(bare.status, 0, bare.stderr)
+  assert.equal(readFileSync(target('.zcode-plugin/plugin.json'), 'utf8'), moved(plugin))
+  assert.equal(readFileSync(target('marketplace.json'), 'utf8'), moved(marketText))
+  // A checkout of its own, with no hooks and no signing from the machine running the test.
+  const git = (...args: string[]) =>
+    spawnSync('git', ['-c', `core.hooksPath=${join(dir, 'no-hooks')}`, '-c', 'commit.gpgsign=false', ...args], {
+      cwd: dir,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'advisor test',
+        GIT_AUTHOR_EMAIL: 'advisor@example.invalid',
+        GIT_COMMITTER_NAME: 'advisor test',
+        GIT_COMMITTER_EMAIL: 'advisor@example.invalid',
+      },
+    })
+  write({
+    'package.json': JSON.stringify({ version }),
+    '.zcode-plugin/plugin.json': plugin,
+    'marketplace.json': marketText,
+  })
+  for (const args of [
+    ['init', '-q'],
+    ['add', '.'],
+    ['commit', '-q', '-m', 'base'],
+  ]) {
+    const step = git(...args)
+    assert.equal(step.status, 0, step.stderr)
+  }
+  // npm bumps package.json first and commits only it and the lockfile; the script has
+  // to stage what it rewrote, or the tagged commit ships the manifests a version behind.
+  write({ 'package.json': JSON.stringify({ version: '9.9.9' }) })
+  const bumped = run()
+  assert.equal(bumped.status, 0, bumped.stderr)
+  assert.equal(readFileSync(target('.zcode-plugin/plugin.json'), 'utf8'), moved(plugin))
+  assert.equal(readFileSync(target('marketplace.json'), 'utf8'), moved(marketText))
+  // `M ` in the index column and nothing in the work-tree column.
+  const staged = git('status', '--porcelain', '--', '.zcode-plugin/plugin.json', 'marketplace.json')
+  assert.equal(staged.stdout, 'M  .zcode-plugin/plugin.json\nM  marketplace.json\n')
+  // Already in sync: the files are not touched at all.
+  const paths = [target('.zcode-plugin/plugin.json'), target('marketplace.json')]
+  const before = paths.map((path) => statSync(path, { bigint: true }).mtimeNs)
+  assert.equal(run().status, 0)
+  assert.deepEqual(
+    paths.map((path) => statSync(path, { bigint: true }).mtimeNs),
+    before,
+  )
+  // Two places carry the old version: nothing is moved.
+  const twice = '{"name":"x","version":"9.9.8","extra":{"version":"9.9.8"}}'
+  write({ '.zcode-plugin/plugin.json': twice })
+  const stuck = run()
+  assert.notEqual(stuck.status, 0)
+  assert.equal(readFileSync(target('.zcode-plugin/plugin.json'), 'utf8'), twice)
 })

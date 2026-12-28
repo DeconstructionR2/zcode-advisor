@@ -1,14 +1,16 @@
 import { build } from 'esbuild'
 import { chmodSync, copyFileSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, join, relative } from 'node:path'
 import './build-relay.mjs'
+import { out } from './output-root.mjs'
+import { withVersion } from './manifest-version.mjs'
 
 const options = {
   bundle: true,
   platform: 'node',
   format: 'esm',
   target: 'node22',
-  outdir: 'dist',
+  outdir: out,
   outExtension: { '.js': '.mjs' },
   logLevel: 'info',
   metafile: true,
@@ -39,7 +41,7 @@ const widget = await build({
   ...browser,
   entryPoints: ['widget/extension.ts'],
   globalName: 'AdvisorExtension',
-  outfile: 'dist/extension.js',
+  outfile: join(out, 'extension.js'),
 })
 const panel = await build({
   ...browser,
@@ -49,19 +51,23 @@ const panel = await build({
 })
 const js = panel.outputFiles[0].text.replace(/<\/script/gi, '<\\/script')
 writeFileSync(
-  'dist/panel.html',
+  join(out, 'panel.html'),
   `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Advisor</title></head><body><main id="app"></main><script>${js}</script></body></html>`,
 )
 
-copyFileSync('widget/start-advisor.cmd', 'dist/start-advisor.cmd')
-copyFileSync('widget/start-advisor.sh', 'dist/start-advisor.sh')
-if (process.platform !== 'win32') chmodSync('dist/start-advisor.sh', 0o755)
+copyFileSync('widget/start-advisor.cmd', join(out, 'start-advisor.cmd'))
+copyFileSync('widget/start-advisor.sh', join(out, 'start-advisor.sh'))
+if (process.platform !== 'win32') chmodSync(join(out, 'start-advisor.sh'), 0o755)
 
 // Marketplace installs copy the whole tree. Stage a positive list, never the checkout.
-const stage = 'dist/marketplace'
+const stage = join(out, 'marketplace')
 // Start from an empty tree so a file removed or renamed since the last build
 // cannot ship inside the package.
 rmSync(stage, { recursive: true, force: true })
+// package.json is the only place the version is written by hand. The two manifests
+// in the package take it from there, as the server and the panel do.
+const { version } = JSON.parse(readFileSync('package.json', 'utf8'))
+const manifests = new Set(['marketplace.json', '.zcode-plugin/plugin.json'])
 for (const path of [
   'marketplace.json',
   '.zcode-plugin/plugin.json',
@@ -79,10 +85,14 @@ for (const path of [
   'dist/extension.js',
 ]) {
   mkdirSync(join(stage, dirname(path)), { recursive: true })
-  copyFileSync(path, join(stage, path))
+  // Files keep their installation paths; built files are read from `out`.
+  const source = path.startsWith('dist/') ? join(out, path.slice('dist/'.length)) : path
+  if (manifests.has(path))
+    writeFileSync(join(stage, path), withVersion(readFileSync(source, 'utf8'), version))
+  else copyFileSync(source, join(stage, path))
 }
 if (process.platform !== 'win32') chmodSync(join(stage, 'dist/start-advisor.sh'), 0o755)
-if (process.platform === 'win32') copyFileSync('dist/relay.exe', join(stage, 'dist/relay.exe'))
+if (process.platform === 'win32') copyFileSync(join(out, 'relay.exe'), join(stage, 'dist/relay.exe'))
 else {
   const file = join(stage, 'hooks/hooks.json')
   const { hooks } = JSON.parse(readFileSync(file, 'utf8'))
@@ -104,10 +114,10 @@ for (const bundle of [backend, panel, widget])
   }
 let notices = readFileSync('THIRD_PARTY_NOTICES.txt', 'utf8')
 for (const pkg of [...packages].sort()) {
-  const { name, version } = JSON.parse(readFileSync(join(pkg, 'package.json'), 'utf8'))
+  const { name, version: release } = JSON.parse(readFileSync(join(pkg, 'package.json'), 'utf8'))
   const license = readdirSync(pkg).find((f) => /^licen[cs]e(\.(md|txt))?$/i.test(f))
   if (!license) throw Error(`Missing license: ${name}`)
-  notices += `\n${name} ${version}\n${readFileSync(join(pkg, license), 'utf8')}\n`
+  notices += `\n${name} ${release}\n${readFileSync(join(pkg, license), 'utf8')}\n`
 }
 writeFileSync(join(stage, 'THIRD_PARTY_NOTICES.txt'), notices)
-console.log(`Built MCP Apps panel, Composer extension and ${stage} (${packages.size} dependency notices).`)
+console.log(`Built MCP Apps panel, Composer extension and ${relative(process.cwd(), stage)} (${packages.size} dependency notices).`)

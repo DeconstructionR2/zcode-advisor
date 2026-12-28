@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync } from 'node:fs'
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { out } from './output-root.mjs'
 
 // Build on Windows with x64 MinGW-w64. CC may point to a standalone gcc.exe.
 if (process.platform === 'win32') {
@@ -27,7 +28,8 @@ if (process.platform === 'win32') {
   if (execFileSync(gcc, ['-dumpmachine'], options).toString().trim() !== 'x86_64-w64-mingw32') {
     throw Error('CC must target x86_64-w64-mingw32')
   }
-  mkdirSync(join(root, 'dist'), { recursive: true })
+  // Same output root as build.mjs, so a test never writes into the checkout.
+  mkdirSync(out, { recursive: true })
   // A console subsystem would start a conhost even for a hidden, piped hook.
   execFileSync(
     gcc,
@@ -43,7 +45,7 @@ if (process.platform === 'win32') {
       '-s',
       '-Wl,-e,start,--subsystem,windows,--no-insert-timestamp',
       '-o',
-      'dist/relay.exe',
+      join(out, 'relay.exe'),
       'native/relay.c',
       '-lkernel32',
     ],

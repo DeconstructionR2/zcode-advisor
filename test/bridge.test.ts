@@ -2,7 +2,7 @@ import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash, randomUUID, publicEncrypt, createPublicKey } from 'node:crypto'
 import { once } from 'node:events'
-import { createServer, Server } from 'node:http'
+import { createServer, request as httpRequest, Server } from 'node:http'
 import type { Duplex } from 'node:stream'
 import {
   chmodSync,
@@ -52,6 +52,24 @@ test('actual loopback: bearer required for SSE and API, encrypted app credential
       403,
     )
   }
+  // Only the exact loopback authority passes. fetch refuses to send a foreign
+  // Host, so ask http directly; a DNS-rebinding name must fail before any credential is read.
+  const forged = (host: string) =>
+    new Promise<number | undefined>((resolve, reject) => {
+      const req = httpRequest(
+        { host: '127.0.0.1', port, path: '/call', method: 'POST', headers: { host } },
+        (res) => {
+          res.resume()
+          resolve(res.statusCode)
+        },
+      )
+      req.on('error', reject)
+      req.end()
+    })
+  for (const host of ['evil.example', `localhost:${port}`, `127.0.0.1:${port + 1}`])
+    assert.equal(await forged(host), 403, host)
+  // The exact authority is not mistaken for a foreign one: it fails later, on the missing token.
+  assert.equal(await forged(`127.0.0.1:${port}`), 401)
   const call = async (action: string, args = {}) =>
     fetch(base + '/call', { method: 'POST', headers, body: JSON.stringify({ action, args, id: 'draft' }) })
   const response = await call('state')

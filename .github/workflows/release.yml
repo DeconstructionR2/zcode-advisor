@@ -22,13 +22,30 @@ jobs:
         shell: pwsh
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # A manual run names the tag it releases; otherwise the triggering ref is the tag itself.
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
           cache: 'npm'
+
+      # A tag must name the version it ships, whatever ref the run started from.
+      - name: Resolve and check the release tag
+        id: tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $expected = 'v' + (node -p "require('./package.json').version").Trim()
+          $tag = if ($env:EVENT_NAME -eq 'push') { $env:REF_NAME } elseif ($env:INPUT_TAG) { $env:INPUT_TAG } else { $expected }
+          # Git tags are case-sensitive: -cne, not the default case-insensitive -ne.
+          if ($tag -cne $expected) { throw "Tag $tag does not match package.json version $expected" }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Locate x64 MinGW-w64 GCC
         run: |
@@ -68,17 +85,9 @@ jobs:
       - name: Package Windows x64 marketplace archive
         id: pack
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF_NAME: ${{ github.ref_name }}
-          INPUT_TAG: ${{ inputs.tag }}
+          TAG: ${{ steps.tag.outputs.tag }}
         run: |
-          $tag = if ($env:EVENT_NAME -eq 'push') {
-            $env:REF_NAME
-          } elseif ($env:INPUT_TAG) {
-            $env:INPUT_TAG
-          } else {
-            'v' + (node -p "require('./package.json').version").Trim()
-          }
+          $tag = $env:TAG
           $outDir = Join-Path $PWD 'release-assets'
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
           $zipName = "zcode-advisor-$tag-win-x64.zip"
@@ -118,14 +127,13 @@ jobs:
           $hash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
           $sumsPath = Join-Path $outDir 'SHA256SUMS.txt'
           "$hash  $zipName`n" | Set-Content -Path $sumsPath -NoNewline -Encoding ascii
-          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "zip=$zipPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "sums=$sumsPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.pack.outputs.tag }}
+          TAG: ${{ steps.tag.outputs.tag }}
           ZIP: ${{ steps.pack.outputs.zip }}
           SUMS: ${{ steps.pack.outputs.sums }}
         run: |
@@ -149,13 +157,32 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
           cache: 'npm'
+
+      - name: Resolve and check the release tag
+        id: tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          expected="v$(node -p "require('./package.json').version")"
+          if [ "$EVENT_NAME" = 'push' ]; then tag="$REF_NAME"
+          elif [ -n "$INPUT_TAG" ]; then tag="$INPUT_TAG"
+          else tag="$expected"; fi
+          if [ "$tag" != "$expected" ]; then
+            echo "Tag $tag does not match package.json version $expected"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
       - name: Install dependencies
         run: npm ci
@@ -173,17 +200,9 @@ jobs:
       - name: Package Linux x64 marketplace archive
         id: pack
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF_NAME: ${{ github.ref_name }}
-          INPUT_TAG: ${{ inputs.tag }}
+          TAG: ${{ steps.tag.outputs.tag }}
         run: |
-          if [ "$EVENT_NAME" = 'push' ]; then
-            tag="$REF_NAME"
-          elif [ -n "$INPUT_TAG" ]; then
-            tag="$INPUT_TAG"
-          else
-            tag="v$(node -p "require('./package.json').version")"
-          fi
+          tag="$TAG"
           out_dir="$RUNNER_TEMP/release-assets"
           mkdir -p "$out_dir"
           name="zcode-advisor-$tag-linux-x64.zip"
@@ -213,13 +232,12 @@ jobs:
             exit 1
           fi
           echo "Verified $(wc -l <<< "$entries") files in $name"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "zip=$out_dir/$name" >> "$GITHUB_OUTPUT"
 
       - name: Publish Linux archive and checksums
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.pack.outputs.tag }}
+          TAG: ${{ steps.tag.outputs.tag }}
           ZIP: ${{ steps.pack.outputs.zip }}
         run: |
           sums="$RUNNER_TEMP/SHA256SUMS.txt"
