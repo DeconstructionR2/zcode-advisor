@@ -114,3 +114,47 @@
 ## 附录 B　复现探针
 
 2026-12-28 的三份探针直接导入源码，不碰 `dist/`，运行方式是 `node --experimental-strip-types probe3.mjs`：`probe.mjs`（四条根因的原始复现与反斜杠计时）、`probe2.mjs`（双重转义值的最小化、叶子到拼装再到兜底的管线模拟、单层花括号形态）、`probe3.mjs`（编码深度阶梯）。持久副本在施工方的 scratch 目录；`/tmp` 下的原件不保证长期保留。
+
+---
+
+## 5. 2026-12-28 拆批与范围增补（所有者拍板）
+
+> 以下为 2026-12-28 晚间所有者在三轮合并复验暂停后的正式增补裁决（不改写第 0–4 节与附录历史条款）；后续 PR 1 至 PR 4 均以原条款加本节增补为准。
+
+### 5.1 四批顺序拆 PR 交付
+
+原六项合并交付方案改为 **4 个小 PR 顺序交付与验收**（三轮合并试作快照已封存于本地分支 `wip/phase1-bundled-round3`，不推送）：
+
+1. **PR 1（P0-1 + P0-5 + 登记/勘误/本节增补）**：`redactMedia` 反斜杠线性扫描、`README.md` 第 66 行口径、交接文档勘误、`docs/roadmap.md` 第 1–3 节登记与本增补节。
+2. **PR 2（P0-4 + P0-6）**：多层转义引号栈（深度 1–3）、`isJsonValueBoundaryAfter` `</` 边界与 `compactText` 块尾 JSON 边界修复（防 `['{"r":"..."}', 'tail block']` 吞掉闭合引号与后槽）、深度 2 键后跟凭据键名裸值的回归修复。
+3. **PR 3（P0-3，按 5.3 方案 B）**：参数化 `Authorization` 折行续行。
+4. **PR 4（P0-2，按 5.2 增强版方案 A + 5.4 方案 C）**：Cookie 与 Set-Cookie 脱敏及单遍有界 O(N) 线性门禁。
+
+每个 PR 独立通过双 Node（`26.3.0` 与 `22.24.0`）隔离门禁（主检出 `dist/` 零变动）、针对本 PR 范围的新旧差分与定向变异验证后，再进入下一个 PR。
+
+### 5.2 对 2.2 节（P0-2）的增补：增强版方案 A（三通道正向文法）
+
+自由文本中无引号的 `cookie` 标识符在 TS/JS/YAML/散文中高频出现，继续通过散文/类型/函数白名单兜底会导致误伤与漏脱敏交替出现。P0-2 改为三通道正向匹配，**不再维护散文、类型标注、JS 函数签名和 YAML `cookie:` 映射块白名单**：
+
+1. **通道 1（结构化叶子）**：`secretKey` 匹配 `cookie`、`set-cookie`、`Set_Cookie`、`set_cookie`（含前缀段如 `x-cookie`），拒绝 `cookie_banner`、`cookieConsent`、`cookie_policy`、`max_cookie_size`、`enable_cookies`、`cookies.txt` 以及驼峰方法名 `setCookie` / `SetCookie` / `getCookie`。
+2. **通道 2（带引号字符串与 JSON 数组）**：在 `collectNamedSpans` 中，对 `cookie` / `set-cookie` 键**仅**脱敏带引号的值（如 `{"cookie": "…"}`、`headers: { Cookie: "…" }`、`document.cookie = "…"`，覆盖深度 0–3）与 JSON 数组值（如 `{"Set-Cookie": ["…", "…"]}`）；不匹配无引号的表达式、类型标注、标识符赋值或 YAML `cookie:` 映射块。
+3. **通道 3（显式 HTTP 头行）**：无引号全行脱敏**仅**在同时满足以下结构条件时触发：
+   - 键名精确为 `Cookie` 或 `Set-Cookie`（大小写不敏感，`cookie:`、`set-cookie:` 同样匹配；不含点号/复合前缀，分隔符严格为 `:`）；
+   - 位于行首（串首、真实换行后或同层深 JSON 转义换行后）或紧贴开引号内（如 `curl -H "Cookie: …"`、`-H 'Set-Cookie: …'`）；
+   - 头值满足以下任一结构特征：同行任意位置含无空格键名的 `name=value` 对（覆盖 `Cookie: session <密钥>; csrf=<密钥2>`）；或含 `;`-分隔的 RFC 6265 属性（如 `; Path=`、`; HttpOnly`、`; Secure`、`; SameSite=`、`; Max-Age=`、`; Domain=`）；或去掉首尾空白后整个头值是单个不透明令牌（不含空白、引号与 `;`，例如裸会话 ID 或 JWT）。折行的字面与 JSON 转义空格/制表符续行并入头值后一并判断。
+4. **新增反向用例**：`interface Req { cookie: Cookie }`、`interface Session { cookie: Cookie | undefined; id: string }`、`const cookie = await jar.get(url);`、`headers.cookie = readCookie(req);`、`const opts = { cookie: cookieValue, accept: acceptValue };`、`session:\n  cookie:\n    secure: true\n  rolling: true`（含 JSON 转义形态）、`To set a cookie: call document.cookie with name=value`、``Use the `Set-Cookie:` response header...`` 全部原样保留。
+5. **明确登记为已知限制（不进本批）**：无引号 YAML `cookie:` 映射块、不含 `=`、不含 RFC 6265 属性且由多个词组成的畸形 `Cookie:` 行（单令牌行首值已归入通道 3，不在此列）、`curl --cookie`/`-b`、复数键 `cookies:`、`res.cookie("sid", "…")` 位置参数。
+
+### 5.3 对 2.3 节（P0-3）的增补：方案 B（折行续行只走单串与 `nlText`）
+
+真实生产路径（`src/core/transcript-serializer.ts:redactMessageSlots`）传给 `redactParts` 的是按 `\n` 渲染的 `Message.blocks`，而非任意字节切分。P0-3 调整为：
+
+- 折行续行在**单串路径**与**换行拼接视图 `nlText`** 中完整覆盖（兼容 `\n` / `\r\n`、空格/制表符续行、带外层引号与不带两条分支、缩进键同宽续行与同级 `Key:` 头停止，并尊重 `afterBreak` 图像屏障，不在图像前后跨槽折行）。
+- **紧凑视图 `compactText` 不再做折行续行跨块判断**，保持单块截断，不再维护跨块折行启发式状态机；PR 2 同步为 `isJsonValueBoundaryAfter` 补上块尾边界识别，保证 `['{"r":"..."}', 'tail block']` 不吞闭合引号与后槽。
+- **拼接处不得制造人为空行**：`nlText` 拼接时，若上一块已以 `\n`、`\r` 或 `\r\n` 结尾，则不再补换行。该修正不引入任何内容启发式，随 PR 3 与折行一并交付，并补两条并入用例：`['Authorization: Digest a=1,\n', '  response="…"']` 与切在 `\r`、`\n` 之间的 `['Authorization: Digest a=1,\r', '\n  response="…"']`。
+- 2.3 节分块矩阵调整为贴合真实 `Message.blocks` 的切分：首行独立块 + 续行缩进块（`['Authorization: Digest a=1,', '  response="…"']`，分别验证 `afterBreak: [false]` 并入与 `afterBreak: [true]` 阻断）、首行内令牌拼接（`['Authori', 'zation: Digest …']`）、块尾 JSON 串与后续独立文本块隔离；以下两种切分登记为已知限制：缩进整段留在首块尾部、次块直接以值开头（`['Authorization: Digest a=1,\n  ', 'response="…"']`）；续行值中间被切开（`['Authorization: Digest a=1,\n  response="AB', 'CD"']`）。
+
+### 5.4 对第 3 节通用门禁的增补：方案 C（单遍有界线性扫描不变量）
+
+- `src/core/redact.ts` 中任何按锚点触发的前向检查都不得在未推进 `pattern.lastIndex` 且未计入全串 `O(N)` 预算的前提下扫描超过常数窗口（如 `<= 256` 字符）；PR 4 须采用单遍前向扫描（遇首个闭合引号或非折行转义换行即停并推进 `pattern.lastIndex`），禁止按锚点重复扫到外层 JSON 串尾。
+- PR 4 须新增线性耗时回归测试：单个 JSON 串内含 4,000 个 `Set-Cookie` / `Cookie` 锚点，进程内耗时低于 `250 ms`。

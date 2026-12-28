@@ -1618,9 +1618,11 @@ export function redactMediaDataUrls(text: string): string {
 
 const base64Body = /^[A-Za-z0-9+/]{64,}={0,2}$/
 const jsonBinaryField = /("(?:base64|blob|dataUrl)"\s*:\s*")((?:[^"\\\r\n]|\\.)*)"/gi
-// The same field inside an escaped JSON string (for example a nested payload
-// stored as a string) carries a backslash run of length 2^L - 1 before its quotes.
-const escapedJsonBinaryHead = /(\\+)"(?:base64|blob|dataUrl)(\\+)"\s*:\s*(\\+)"/gi
+// Anchor on the key literal rather than an unanchored leading `\\+` run so long
+// bare backslash runs stay O(N); backslash counts are measured linearly around
+// each candidate key while keeping exact maximal-run `k = 2^L - 1` semantics.
+const escapedJsonBinaryHead = /"(?:base64|blob|dataUrl)/gi
+const escapedJsonBinaryWs = /\s*/y
 
 function isJsonBinaryBody(raw: string, escapedBackslashes = 0): boolean {
   if (raw.length >= 4096) return true
@@ -1658,10 +1660,36 @@ function collectEscapedJsonBinarySpans(text: string): RedactSpan[] {
   escapedJsonBinaryHead.lastIndex = 0
   const spans: RedactSpan[] = []
   for (let match = escapedJsonBinaryHead.exec(text); match; match = escapedJsonBinaryHead.exec(text)) {
-    const k = match[1]!.length
-    if (match[2]!.length !== k || match[3]!.length !== k || k < 1 || ((k + 1) & k) !== 0) continue
+    const quotePos = match.index
+    // Count the maximal contiguous backslash run immediately before `"key`.
+    let kStart = quotePos
+    while (kStart > 0 && text[kStart - 1] === '\\') kStart--
+    const k = quotePos - kStart
+    if (k < 1) continue
+
+    let p = quotePos + match[0].length
+    let k2 = 0
+    while (p + k2 < text.length && text[p + k2] === '\\') k2++
+    if (k2 < 1 || text[p + k2] !== '"') continue
+    p += k2 + 1
+
+    escapedJsonBinaryWs.lastIndex = p
+    p += escapedJsonBinaryWs.exec(text)![0].length
+    if (text[p] !== ':') continue
+    p++
+    escapedJsonBinaryWs.lastIndex = p
+    p += escapedJsonBinaryWs.exec(text)![0].length
+
+    let k3 = 0
+    while (p + k3 < text.length && text[p + k3] === '\\') k3++
+    if (k3 < 1 || text[p + k3] !== '"') continue
+    const valStart = p + k3 + 1
+
+    if (k2 !== k || k3 !== k || ((k + 1) & k) !== 0) {
+      escapedJsonBinaryHead.lastIndex = valStart
+      continue
+    }
     const unit = 2 * (k + 1)
-    const valStart = match.index + match[0].length
     let i = valStart
     let valEnd = -1
     let after = -1
@@ -1689,7 +1717,10 @@ function collectEscapedJsonBinarySpans(text: string): RedactSpan[] {
       }
       i += slashes
     }
-    if (valEnd < 0) continue
+    if (valEnd < 0) {
+      escapedJsonBinaryHead.lastIndex = valStart
+      continue
+    }
     if (!isJsonBinaryBody(text.slice(valStart, valEnd), k)) {
       escapedJsonBinaryHead.lastIndex = after
       continue

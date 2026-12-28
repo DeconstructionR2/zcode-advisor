@@ -1857,3 +1857,166 @@ test('quoted comma params, escaped commas, wrapped payload edges, wrapped JSON b
     assert.ok(out.output.includes('[media omitted]'), callID)
   }
 })
+
+test('P0-1: redactMedia stays linear on bare backslash runs and matches reference escaped-JSON binary semantics', () => {
+  // Main timing case: bare backslash run (no trailing key) must stay linear (< 250 ms at 200k).
+  const bare200k = '\\'.repeat(200_000)
+  const tBare = performance.now()
+  assert.equal(redactMedia(bare200k), bare200k)
+  const bareMs = performance.now() - tBare
+  assert.ok(bareMs < 250, `200k bare backslashes took ${bareMs.toFixed(1)}ms (budget < 250ms)`)
+
+  // Secondary timing case: long run followed by a fake head.
+  const fakeHead = '\\'.repeat(100_000) + '\\"base64\\":\\"AAAA\\"'
+  const tFake = performance.now()
+  assert.equal(redactMedia(fakeHead), fakeHead)
+  assert.ok(performance.now() - tFake < 250)
+
+  const b64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGH'
+  // Maximal-run semantics: k=4 immediately before `"base64\"` is rejected outright (not retried as k=3).
+  for (const rejected of [
+    `\\\\\\\\"base64\\\\\\":\\\\\\"${b64}\\\\\\"`,
+    `\\\\\\\\"base64\\\\":\\\\"${b64}\\\\"`,
+    `\\\\\\"base64\\":\\"${b64}\\"`,
+    `\\\\"base64\\\\":\\\\"${b64}\\\\"`,
+    `\\\\\\\\\\"base64\\\\\\\\\\":\\\\\\\\\\"${b64}\\\\\\\\\\"`,
+    'C:\\\\Users\\\\dev\\\\base64\\\\file.txt',
+    '\\"base64\\":\\"hello world\\"',
+    '\\"blob\\":\\"short\\"',
+  ]) {
+    assert.equal(redactMedia(rejected), rejected, rejected)
+  }
+
+  // Case-insensitive keys and valid 2^L - 1 depths (k = 1, 3, 7) are redacted cleanly.
+  for (const valid of [
+    `\\"BASE64\\":\\"${b64}\\"`,
+    `\\"Blob\\":\\"${b64}\\"`,
+    `\\"DaTaUrL\\" \t:\n \\"${b64}\\"`,
+    JSON.stringify(JSON.stringify(JSON.stringify({ DataUrl: b64, keep: 'ok' }))),
+    JSON.stringify(JSON.stringify(JSON.stringify(JSON.stringify({ base64: b64, keep: 'ok' })))),
+  ]) {
+    const out = redactMedia(valid)
+    assert.equal(out.includes(b64), false, valid)
+    assert.ok(out.includes('[media omitted]'), valid)
+  }
+
+  // Differential equivalence against the original regex-based reference implementation
+  // on curated tricky shapes plus a fixed-seed corpus (seed 0x20261228).
+  const refBase64Body = /^[A-Za-z0-9+/]{64,}={0,2}$/
+  const refHead = /(\\+)"(?:base64|blob|dataUrl)(\\+)"\s*:\s*(\\+)"/gi
+  const refIsBinary = (raw: string, k: number) => {
+    if (raw.length >= 4096) return true
+    const nlSlashes = k + 1
+    const compact = raw.replace(/(\\+)([rn])|\s+/g, (m, sl: string | undefined) =>
+      !sl || sl.length === nlSlashes ? '' : m,
+    )
+    return refBase64Body.test(compact)
+  }
+  const refEscaped = (text: string): string => {
+    refHead.lastIndex = 0
+    const spans: Array<{ start: number; end: number }> = []
+    for (let match = refHead.exec(text); match; match = refHead.exec(text)) {
+      const k = match[1]!.length
+      if (match[2]!.length !== k || match[3]!.length !== k || k < 1 || ((k + 1) & k) !== 0) continue
+      const unit = 2 * (k + 1)
+      const valStart = match.index + match[0].length
+      let i = valStart
+      let valEnd = -1
+      let after = -1
+      while (i < text.length) {
+        const ch = text[i]
+        if (ch === '\r' || ch === '\n' || ch === '"') break
+        if (ch !== '\\') {
+          i++
+          continue
+        }
+        let slashes = 0
+        while (i + slashes < text.length && text[i + slashes] === '\\') slashes++
+        if (text[i + slashes] === '"') {
+          const mod = slashes % unit
+          if (mod === k) {
+            valEnd = i + slashes - k
+            after = i + slashes + 1
+            break
+          }
+          if (mod === 2 * k + 1) {
+            i += slashes + 1
+            continue
+          }
+          break
+        }
+        i += slashes
+      }
+      if (valEnd < 0) continue
+      if (!refIsBinary(text.slice(valStart, valEnd), k)) {
+        refHead.lastIndex = after
+        continue
+      }
+      spans.push({ start: valStart, end: valEnd })
+      refHead.lastIndex = after
+    }
+    if (!spans.length) return text
+    let out = ''
+    let copied = 0
+    for (const s of spans) {
+      out += text.slice(copied, s.start) + '[media omitted]'
+      copied = s.end
+    }
+    return out + text.slice(copied)
+  }
+
+  let seed = 0x20261228
+  const nextRand = () => {
+    seed = (seed + 0x6d2b79f5) >>> 0
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed)
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+  const pick = <T,>(arr: readonly T[]): T => arr[Math.floor(nextRand() * arr.length)]!
+  const keys = ['base64', 'BASE64', 'blob', 'Blob', 'dataUrl', 'DataUrl'] as const
+  const ws = ['', ' ', '\t', '\n', '\r\n', '\u00A0'] as const
+  const ks = [1, 1, 2, 3, 3, 4, 5, 7] as const
+  const bodies = [b64, b64 + '\\\\n' + b64, 'short', '', 'unclosed\nnext', 'x'.repeat(4096) + '\\\\'] as const
+  const corpus: string[] = [
+    `\\\\\\\\"base64\\\\":\\\\"base64\\":\\"${b64}\\"`,
+    `\\\\\\"base64\\":\\"base64\\":\\"${b64}\\"`,
+    `\\"base64\\":\\"short\\",\\"blob\\":\\"${b64}\\"`,
+    `\\"base64\\":\\"unclosed \\"blob\\":\\"${b64}\\"`,
+    `\\"base64\\":\\"unclosed\n\\"dataUrl\\":\\"${b64}\\"`,
+    JSON.stringify(JSON.stringify({ base64: `${b64}\n${b64}` })),
+    JSON.stringify(JSON.stringify(JSON.stringify({ base64: 'x'.repeat(4096) + '\\' }))),
+  ]
+  for (let i = 0; i < 800; i++) {
+    const segs = 1 + Math.floor(nextRand() * 3)
+    let sample = ''
+    for (let j = 0; j < segs; j++) {
+      const k1 = pick(ks)
+      const k2 = nextRand() < 0.75 ? k1 : pick(ks)
+      const k3 = nextRand() < 0.75 ? k1 : pick(ks)
+      const k4 = nextRand() < 0.8 ? k1 : pick(ks)
+      sample +=
+        '\\'.repeat(k1) +
+        '"' +
+        pick(keys) +
+        '\\'.repeat(k2) +
+        '"' +
+        pick(ws) +
+        ':' +
+        pick(ws) +
+        '\\'.repeat(k3) +
+        '"' +
+        pick(bodies) +
+        '\\'.repeat(k4) +
+        '"' +
+        pick([',', '}', '\n', ' '])
+    }
+    corpus.push(sample)
+  }
+  let redactedHits = 0
+  for (const sample of corpus) {
+    const expected = refEscaped(sample)
+    assert.equal(redactMedia(sample), expected, sample)
+    if (expected !== sample) redactedHits++
+  }
+  assert.ok(redactedHits >= 100, `expected >= 100 differential hits, got ${redactedHits}`)
+})
