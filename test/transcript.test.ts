@@ -2973,3 +2973,242 @@ test('audit regressions: H1 oversized deep slices, M1 >32 KiB PEMs, M2 linear di
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('P0-4: two-pass serialize plus fallback rescan preserves </tool_call> across 6-shape fixtures, S5 escaped shells, and compactText block-tail boundaries', () => {
+  const sNonce = 'P04NONCE111'
+  const sResp = 'P04RESP222'
+  const sAkia = 'P04AKIA333'
+  const sSig = 'P04SIG444'
+  const sCk = 'P04CK555'
+  const clean = redactCredentials
+
+  // Solidified 6-shape fixture table plus single-layer array (`]`) and quoted-value control.
+  const fixtures: ReadonlyArray<{ id: string; input: unknown; keepFragment?: string }> = [
+    {
+      id: 'S1-digest-unquoted',
+      input: {
+        command: `curl -H Authorization: Digest username="m", realm="r", nonce="${sNonce}", response="${sResp}" https://x`,
+      },
+    },
+    {
+      id: 'S2-digest-folded',
+      input: {
+        command: `Authorization: Digest username="m", realm="r", response="${sResp}"\n  nonce="${sNonce}", algorithm=SHA-256`,
+      },
+    },
+    {
+      id: 'S3-aws4-unquoted',
+      input: {
+        command: `curl -H Authorization: AWS4-HMAC-SHA256 Credential=${sAkia}/20261228/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=${sSig} https://x`,
+      },
+    },
+    {
+      id: 'S4-oauth-unquoted',
+      input: {
+        command: `curl -H Authorization: OAuth oauth_consumer_key="${sCk}", oauth_signature="${sSig}" https://x`,
+      },
+    },
+    {
+      id: 'S5-oauth-double-quoted-shell',
+      input: {
+        command: `curl -H "Authorization: OAuth oauth_consumer_key=${sCk}, oauth_signature=${sSig}" https://x`,
+      },
+    },
+    {
+      id: 'S6-oauth-single-quoted-shell',
+      input: {
+        command: `curl -H 'Authorization: OAuth oauth_consumer_key=${sCk}, oauth_signature=${sSig}' https://x`,
+      },
+      keepFragment: "' https://x",
+    },
+    {
+      id: 'S7-array-bracket-unquoted',
+      input: [`Authorization: OAuth oauth_consumer_key="${sCk}", oauth_signature="${sSig}"`],
+    },
+    {
+      id: 'S8-quoted-value-unchanged',
+      input: { headers: { Authorization: `OAuth oauth_signature="${sSig}"` }, keep: 'ok' },
+      keepFragment: '"keep":"ok"',
+    },
+  ]
+
+  for (const fx of fixtures) {
+    const tr = serialize(
+      {
+        system: ['Sys'],
+        askUser: false,
+        messages: [
+          { id: 'm1', role: 'user', blocks: [{ type: 'text', text: 'run' }] },
+          { id: 'm2', role: 'assistant', blocks: [{ type: 'call', callID: fx.id, name: 'Bash', input: fx.input }] },
+        ],
+      },
+      { kind: 'tool', supportsImages: false, contextWindow: 100_000, boundaries: [], redact: clean },
+    )
+    // Pass 2 mirrors src/core/consultation.ts fallback rescan on assembled transcript blocks.
+    const pass2 = tr.blocks.map((b) => (b.type === 'text' ? clean(b.text) : '')).join('\n')
+    const callLine = pass2.split('\n').find((l) => l.includes('<tool_call')) ?? ''
+    assert.ok(callLine.endsWith('</tool_call>'), `${fx.id} lost </tool_call>: ${callLine}`)
+    assert.equal(clean(callLine), callLine, `${fx.id} not idempotent`)
+    for (const sec of [sNonce, sResp, sAkia, sSig, sCk]) {
+      assert.equal(pass2.includes(sec), false, `${fx.id} leaked ${sec}`)
+    }
+    if (fx.keepFragment) assert.ok(callLine.includes(fx.keepFragment), `${fx.id} lost ${fx.keepFragment}: ${callLine}`)
+  }
+
+  // Escaped JSON (including standalone escaped S5 with inner `\\\"`, depth-2 escaped S5,
+  // `echo && Authorization`, and a preceding Windows `"C:\\"` value) + whitespace before `</tool_call>`.
+  for (const raw of [
+    String.raw`<tool_call name="Bash">{\"command\":\"Authorization: OAuth sig=${sSig}\"}</tool_call>`,
+    String.raw`<tool_call name="Bash">[\"Authorization: OAuth sig=${sSig}\"]</tool_call>`,
+    String.raw`<tool_call name="Bash">{\"command\":\"curl -H \\\"Authorization: OAuth sig=${sSig}\\\" https://x\"}</tool_call>`,
+    String.raw`<tool_call name="Bash">{\\\"command\\\":\\\"curl -H \\\\\\\"Authorization: OAuth sig=${sSig}\\\\\\\" https://x\\\"}</tool_call>`,
+    String.raw`<tool_call name="Bash">{\"command\":\"echo x && Authorization: OAuth sig=${sSig}\"}</tool_call>`,
+    `<tool_call name="Bash">{"path":"C:\\\\","command":"echo x && Authorization: OAuth sig=${sSig}"}</tool_call>`,
+    `<tool_call name="Bash">{"command":"curl -H 'Authorization: OAuth sig=${sSig}"}</tool_call>`,
+    `<tool_call name="Bash">{"command":"Authorization: OAuth sig=${sSig}"}  </tool_call>`,
+    `<tool_call name="Bash">["Authorization: OAuth sig=${sSig}"]\t</tool_call>`,
+  ]) {
+    const out = clean(clean(raw))
+    assert.equal(out.includes(sSig), false, raw)
+    assert.ok(out.endsWith('</tool_call>'), `${raw} -> ${out}`)
+  }
+
+  // Reverse: `}` followed by `,`, `}`, `]`, `\n` keeps valid JSON; `}` / `]` followed by ordinary `<`
+  // (NOT a `</` closing tag) must NOT truncate early or leak trailing authentication parameters.
+  assert.deepEqual(
+    JSON.parse(clean(`{"inner":{"h":"Authorization: OAuth sig=${sSig}"},"tail":"KEEP"}`)),
+    { inner: { h: 'Authorization: OAuth [REDACTED]' }, tail: 'KEEP' },
+  )
+  assert.deepEqual(
+    JSON.parse(clean(`[{"h":"Authorization: OAuth sig=${sSig}"}]`)),
+    [{ h: 'Authorization: OAuth [REDACTED]' }],
+  )
+  for (const plainLt of [
+    `msg="sent Authorization: OAuth token="} < 10", oauth_signature="${sSig}"`,
+    `msg="sent Authorization: OAuth token="}<tag>", oauth_signature="${sSig}"`,
+    `msg="sent Authorization: Digest realm="]<x>", response="${sResp}"`,
+  ]) {
+    const out = clean(plainLt)
+    assert.equal(out.includes(sSig), false, plainLt)
+    assert.equal(out.includes(sResp), false, plainLt)
+  }
+
+  // Documented §2.4 contract boundary trade-off: `}` followed by a closing tag `</tag>`
+  // stops at the closing quote even if same-line auth params appear after the closing tag
+  // (in contrast to ordinary `<` above, which never truncates).
+  assert.equal(
+    clean(`msg="sent Authorization: OAuth token="}</tag>", oauth_signature="${sSig}"`),
+    `msg="sent Authorization: OAuth [REDACTED]"}</tag>", oauth_signature="${sSig}"`,
+  )
+  assert.equal(
+    clean(`{"h":"Authorization: OAuth a=1"}</b> oauth_signature=${sSig}`),
+    `{"h":"Authorization: OAuth [REDACTED]"}</b> oauth_signature=${sSig}`,
+  )
+
+  // Finding #4 (rework): chunked two-pass S5 product (depth-2 opening `\\\"`, depth-1 closing `\"`)
+  // and depth-1 S5 product split mid-key must preserve closing quotes and `</tool_call>`.
+  const s5Depth2Line = `<tool_call name="Bash">${clean(
+    JSON.stringify(JSON.stringify({ command: `curl -H "Authorization: OAuth sig=${sSig}" https://x` })),
+  )}</tool_call>`
+  for (const idx of [26, 30]) {
+    const parts = [s5Depth2Line.slice(0, idx), s5Depth2Line.slice(idx)]
+    for (const afterBreak of [undefined, [false], [true]] as const) {
+      const joined = redactParts(parts, { afterBreak }).map((p) => p.text).join('')
+      assert.equal(joined, s5Depth2Line, `S5 two-pass split@${idx} ab=${JSON.stringify(afterBreak)}`)
+    }
+  }
+  const s5Depth1Line = `<tool_call name="Bash">${clean(
+    JSON.stringify({ command: `curl -H "Authorization: OAuth sig=${sSig}" https://x` }),
+  )}</tool_call>`
+  assert.equal(
+    redactParts([s5Depth1Line.slice(0, 29), s5Depth1Line.slice(29)]).map((p) => p.text).join(''),
+    s5Depth1Line,
+  )
+
+  // compactText block-tail JSON boundary: independent trailing text blocks must never strip
+  // closing `"}` / `"]` / `\"}` / `"` or absorb the following slot.
+  for (const [label, parts, afterBreak, expected] of [
+    [
+      'json object + tail (ab=false)',
+      ['{"r":"Authorization: Digest a=1"}', 'tail block'],
+      [false],
+      ['{"r":"Authorization: Digest [REDACTED]"}', 'tail block'],
+    ],
+    [
+      'json object + tail (ab=true)',
+      ['{"r":"Authorization: Digest a=1"}', 'tail block'],
+      [true],
+      ['{"r":"Authorization: Digest [REDACTED]"}', 'tail block'],
+    ],
+    [
+      'json object trailing spaces + tail',
+      ['{"r":"Authorization: Digest a=1"}  ', 'tail block'],
+      [false],
+      ['{"r":"Authorization: Digest [REDACTED]"}  ', 'tail block'],
+    ],
+    [
+      'json object + tail with leading spaces',
+      ['{"r":"Authorization: Digest a=1"}', '   tail block'],
+      [false],
+      ['{"r":"Authorization: Digest [REDACTED]"}', '   tail block'],
+    ],
+    [
+      'json object + tail with leading tab',
+      ['{"r":"Authorization: Digest a=1"}', '\ttail block'],
+      [false],
+      ['{"r":"Authorization: Digest [REDACTED]"}', '\ttail block'],
+    ],
+    [
+      'curl double quote + tail with leading spaces',
+      [`curl -H "Authorization: Digest a=1, response=${sResp}"`, '   Next text block.'],
+      [false],
+      ['curl -H "Authorization: Digest [REDACTED]"', '   Next text block.'],
+    ],
+    [
+      'json oauth + tail',
+      [`{"r":"Authorization: OAuth sig=${sSig}"}`, 'tail block'],
+      [false],
+      ['{"r":"Authorization: OAuth [REDACTED]"}', 'tail block'],
+    ],
+    [
+      'escaped json object + tail',
+      [String.raw`{\"r\":\"Authorization: Digest a=1\"}`, 'tail block'],
+      [false],
+      [String.raw`{\"r\":\"Authorization: Digest [REDACTED]\"}`, 'tail block'],
+    ],
+    [
+      'json array + tail',
+      ['["Authorization: Digest a=1"]', 'tail block'],
+      [false],
+      ['["Authorization: Digest [REDACTED]"]', 'tail block'],
+    ],
+    [
+      'curl double quote + tail',
+      [`curl -H "Authorization: Digest a=1, response=${sResp}"`, 'Next text block.'],
+      [false],
+      ['curl -H "Authorization: Digest [REDACTED]"', 'Next text block.'],
+    ],
+  ] as const) {
+    const res = redactParts(parts, { afterBreak })
+    assert.deepEqual(
+      res.map((p) => p.text),
+      [...expected],
+      label,
+    )
+    assert.deepEqual(
+      res.map((p) => p.absorbed),
+      [false, false],
+      label,
+    )
+  }
+
+  // Reverse for block-tail boundary: a chunk split right after an OPENING quote of a JSON value
+  // must NOT be mistaken for a closing string boundary and must still redact the value in chunk 2.
+  for (const parts of [
+    ['{"api_key":"', `${sSig}","keep":"ok"}`],
+    ['"{\\"api_key\\":\\"', `${sSig}\\",\\"keep\\":\\"ok\\"}"`],
+  ]) {
+    const res = redactParts(parts)
+    assert.equal(res.map((p) => p.text).join('').includes(sSig), false, JSON.stringify(parts))
+  }
+})

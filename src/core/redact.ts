@@ -22,53 +22,99 @@ export const secretKey = new RegExp(String.raw`^(?:[A-Za-z0-9._-]*[._-])?(?:${CR
 const TOKEN_SCHEMES = String.raw`(?:Bearer|Basic|Token|Api[_-]?Key|Negotiate|NTLM|SharedKey|DPoP)`
 const PARAMETERIZED = String.raw`(?:Digest|OAuth|Hawk|AWS4-HMAC-SHA256)`
 const AUTH = String.raw`(?:${TOKEN_SCHEMES}|${PARAMETERIZED})`
-// Inside a JSON string or source code a quote is still escaped (\" or \'). Both
-// single-escaped and double-encoded JSON strings (\\\" and \\\\) are recognized:
-// the backslash stays with its quote, and the closing quote of a complete value
-// is left in place.
-function quoted(consume = false) {
-  const close = (quote: string) => (consume ? quote : `(?=${quote})`)
-  const escaped = String.raw`\\"`
-  const escapedSingle = String.raw`\\'`
-  const escapedDoubleBody = String.raw`(?:[^"\\\r\n]|\\\\\\\\|\\\\\\"|\\\\(?![\\"])|\\[^"\\\r\n])*`
-  const escapedSingleBody = String.raw`(?:[^'\\\r\n]|\\\\\\\\|\\\\\\'|\\\\(?![\\'])|\\[^'\\\r\n])*`
-  return String.raw`(?:"(?:[^"\\\r\n]|\\.)*${close('"')}|'(?:[^'\\\r\n]|\\.)*${close("'")})|(?:\\(?:"${escapedDoubleBody}${close(escaped)}|'${escapedSingleBody}${close(escapedSingle)}))`
+// Valid JSON-escaped quote backslash counts at nesting depths 0..4: 0, 1, 3, 7, 15 (2^L - 1).
+// Even counts (e.g. `\\"`, `\\\\"`) represent escaped literal backslashes followed
+// by a real quote and are intentionally excluded.
+function isEscapedQuoteSlashCount(k: number): boolean {
+  return k === 0 || (k >= 1 && k <= 15 && ((k + 1) & k) === 0)
 }
-// Only a complete escaped value is recognized. An escaped quote that nothing
-// closes may belong to the text of another value, so it is never taken for the
-// start of one.
+
+// Determine the unique JSON quote nesting level (0, 1, 3, 7, 15) represented by a
+// run of `slashes` backslashes immediately before `"`, or -1 beyond depth 4.
+// Every non-negative `slashes` equals `2^d - 1 + m * 2^(d+1)` for a unique `d >= 0`:
+// even runs (`0, 2, 4, ...`) carry literal backslashes before a depth-0 quote (`0`),
+// `1, 5, 9, ...` end in a depth-1 quote (`1`), `3, 11, ...` in depth-2 (`3`), etc.
+function quoteLevelOfSlashes(slashes: number): number {
+  let lvl = 0
+  let rem = slashes
+  while ((rem & 1) === 1 && lvl < 15) {
+    lvl = (lvl << 1) | 1
+    rem = Math.floor(rem / 2)
+  }
+  return (rem & 1) === 1 ? -1 : lvl
+}
+
+type QuotedMatch = {
+  openLen: number
+  quote: '"' | "'"
+  slashCount: number
+  bodyStart: number
+  bodyEnd: number
+  closeEnd: number
+}
+
+// Linear O(N) matcher for quoted credential values at JSON encoding depths 0..4
+// (`"`, `\"`, `\\\"`, `\\\\\\\"`, ... and matching single-quoted forms). Only a
+// complete escaped value is recognized so an unclosed escaped quote never swallows
+// sibling JSON fields.
+function quoted(
+  text: string,
+  at: number,
+  limit = text.length,
+  boundaries?: ReadonlySet<number>,
+): QuotedMatch | null {
+  if (at >= limit) return null
+  let k = 0
+  while (at + k < limit && text[at + k] === '\\') k++
+  if (at + k >= limit) return null
+  const quote = text[at + k]
+  if (quote !== '"' && quote !== "'") return null
+  if (!isEscapedQuoteSlashCount(k)) return null
+  const bodyStart = at + k + 1
+  const bodyEnd = scanQuotedEnd(text, bodyStart, quote, k, limit, boundaries)
+  if (k === 0) {
+    if (bodyEnd >= limit || text[bodyEnd] !== quote) return null
+    return { openLen: 1, quote, slashCount: 0, bodyStart, bodyEnd, closeEnd: bodyEnd + 1 }
+  }
+  if (bodyEnd + k >= limit || text[bodyEnd + k] !== quote) return null
+  for (let j = 0; j < k; j++) {
+    if (text[bodyEnd + j] !== '\\') return null
+  }
+  return { openLen: k + 1, quote, slashCount: k, bodyStart, bodyEnd, closeEnd: bodyEnd + k + 1 }
+}
+
+// Only unescaped quotes participate in unclosed-quote fallback; escaped quotes must close.
 const UNCLOSED = String.raw`"[^"\r\n]+|'[^'\r\n]+`
-// One bare value: everything up to the next whitespace, delimiter, or an
-// escaped closing quote (\" or \') at the end of a JSON-escaped string.
-const BARE = String.raw`(?:[^\s,"'\`}\\]|\\\\|\\(?![\"'\\]))+`
 // Allow credential keys and Bearer right after JSON-escaped whitespace (\n, \r,
 // \t); the caller verifies backslash parity so \\n in a path is not treated as
 // a newline escape.
 const BOUNDARY = String.raw`(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))`
+const CLOSE_QUOTE = String.raw`(?:(?:\\{1,15})?["']|\\)?`
 
 const digestHead = new RegExp(
-  String.raw`${BOUNDARY}(?<prefix>(?<open>\\?["']?)(?:${AUTH_KEYS})(?<close>\\?["']?)\s*[:=]\s*)(?:(?<quoted>${quoted()})|(?<unclosed>${UNCLOSED})|(?<scheme>${PARAMETERIZED}\s+))`,
+  String.raw`${BOUNDARY}(?<prefix>(?<open>["']?)(?:${AUTH_KEYS})(?<close>${CLOSE_QUOTE})\s*[:=]\s*)`,
   'gi',
 )
 const digestCoreHead = new RegExp(
-  String.raw`(?:${AUTH_KEY_CORE})(?<close>\\?["']?)\s*[:=]\s*(?:(?<quoted>${quoted()})|(?<unclosed>${UNCLOSED})|(?<scheme>${PARAMETERIZED})(?<schemeWs>\s*))`,
+  String.raw`(?:${AUTH_KEY_CORE})(?<close>${CLOSE_QUOTE})\s*[:=]\s*`,
   'gi',
 )
 const namedHead = new RegExp(
-  String.raw`${BOUNDARY}(?<prefix>(?<open>\\?["']?)(?:${KEYS})(?<close>\\?["']?)\s*(?<sep>[:=])\s*)`,
+  String.raw`${BOUNDARY}(?<prefix>(?<open>["']?)(?:${KEYS})(?<close>${CLOSE_QUOTE})\s*(?<sep>[:=])\s*)`,
   'gi',
 )
 const namedCoreHead = new RegExp(
-  String.raw`(?:${CREDENTIAL_KEYS})(?<close>\\?["']?)\s*(?<sep>[:=])\s*`,
+  String.raw`(?:${CREDENTIAL_KEYS})(?<close>${CLOSE_QUOTE})\s*(?<sep>[:=])\s*`,
   'gi',
 )
-const quotedAt = new RegExp(quoted(), 'y')
-const quotedConsumeAt = new RegExp(quoted(true), 'y')
+const exactCredentialKeyRe = new RegExp(String.raw`^(?:${KEYS})$`, 'i')
+const nestedKeyHeadAt = new RegExp(String.raw`(?:${KEYS})(?<close>${CLOSE_QUOTE})[ \t]*[:=][ \t]*`, 'iy')
+const trailingAuthSchemeRe = new RegExp(String.raw`^(?:${AUTH})[ \t]+$`, 'i')
 const unclosedAt = new RegExp(UNCLOSED, 'y')
+const parameterizedSchemeAt = new RegExp(String.raw`(?<scheme>${PARAMETERIZED})(?<ws>\s*)`, 'iy')
 const authSchemeAt = new RegExp(String.raw`${AUTH}\s+`, 'iy')
 const authSchemeBoundaryAt = new RegExp(String.raw`(?<scheme>${AUTH})(?<ws>\s*)`, 'iy')
-const bareAt = new RegExp(BARE, 'y')
-const bearer = new RegExp(String.raw`${BOUNDARY}(?<scheme>Bearer\s+)(?<token>${BARE})`, 'gi')
+const bearer = new RegExp(String.raw`${BOUNDARY}(?<scheme>Bearer\s+)`, 'gi')
 const bearerUnanchored = new RegExp(String.raw`(?<scheme>Bearer)(?<ws>\s*)`, 'gi')
 const diffQuotedSchemeAt = new RegExp(String.raw`(?:${AUTH})\s+\[REDACTED\]`, 'iy')
 const diffTrailingSchemeRe = new RegExp(String.raw`^(?:${AUTH})\s+$`, 'i')
@@ -91,53 +137,119 @@ function lineEnd(text: string, from: number, limit = text.length): number {
   return i
 }
 
-function validBoundary(text: string, index: number, inEscapedDouble: boolean): boolean {
+function validBoundary(text: string, index: number, activeSlashCount: number): boolean {
   if (index === 0) return true
   const prev = text[index - 1]
   if (!/[A-Za-z0-9]/.test(prev)) return true
   if (prev !== 'n' && prev !== 'r' && prev !== 't') return false
   let slashes = 0
   for (let i = index - 2; i >= 0 && text[i] === '\\'; i--) slashes++
-  return (slashes & 1) === 1 || (inEscapedDouble && (slashes & 3) === 2)
+  if ((slashes & 1) === 1) return true
+  // Inside nested JSON strings (\" -> 1, \\\" -> 3, \\\\\\\" -> 7), escaped
+  // whitespace carries 2^d backslashes (e.g. \\n at depth 2, \\\\n at depth 3).
+  if (activeSlashCount >= 1) {
+    let bit = 2
+    while (bit <= activeSlashCount + 1) {
+      if ((slashes & (bit * 2 - 1)) === bit) return true
+      bit <<= 1
+    }
+  }
+  return false
+}
+
+function isOuterQuoteAt(text: string, pos: number, slashCount: number): boolean {
+  if (slashCount <= 0 || pos >= text.length) return false
+  let s = 0
+  while (pos + s < text.length && text[pos + s] === '\\' && s < slashCount) s++
+  return pos + s < text.length && text[pos + s] === '"' && s < slashCount && isEscapedQuoteSlashCount(s)
+}
+
+function leadingQuoteBefore(
+  text: string,
+  pos: number,
+  minPos = 0,
+): { headStart: number; open: string; slashCount: number } | null {
+  if (pos <= minPos) return null
+  const quote = text[pos - 1]
+  if (quote !== '"' && quote !== "'") return null
+  const quotePos = pos - 1
+  let kStart = quotePos
+  while (kStart > minPos && text[kStart - 1] === '\\') kStart--
+  const k = quotePos - kStart
+  if (isEscapedQuoteSlashCount(k)) {
+    return { headStart: kStart, open: text.slice(kStart, pos), slashCount: k }
+  }
+  // An even backslash run (`\\"`, `\\\\"`, ...) before `"` represents literal
+  // backslash(es) followed by a closing quote of a prior string, never an
+  // enclosing opening quote for this key.
+  if ((k & 1) === 0) {
+    return null
+  }
+  return { headStart: quotePos - 1, open: text.slice(quotePos - 1, pos), slashCount: 1 }
+}
+
+function validCloseQuote(close: string): { valid: boolean; slashCount: number } {
+  if (!close || close === '\\') return { valid: true, slashCount: 0 }
+  const k = close.length - 1
+  return { valid: isEscapedQuoteSlashCount(k), slashCount: k }
 }
 
 function createQuoteTracker(text: string, boundaries?: ReadonlySet<number>) {
   let cursor = 0
-  let inDouble = false
-  let inEscapedDouble = false
+  const stack: number[] = []
   return {
     advance(to: number) {
       while (cursor < to) {
         if (boundaries?.has(cursor)) {
           // Chunk boundaries represent line separations in the original message,
           // so an unclosed quote in an earlier chunk must never bleed into later chunks.
-          inDouble = false
-          inEscapedDouble = false
+          stack.length = 0
         }
         const ch = text[cursor]
         if (ch === '\r' || ch === '\n') {
-          inDouble = false
-          inEscapedDouble = false
+          stack.length = 0
           cursor++
         } else if (ch === '"') {
-          inDouble = !inDouble
-          if (!inDouble) inEscapedDouble = false
+          const idx = stack.lastIndexOf(0)
+          if (idx >= 0) stack.length = idx
+          else {
+            stack.length = 0
+            stack.push(0)
+          }
           cursor++
-        } else if (inDouble && ch === '\\') {
-          if (cursor + 1 < to && !boundaries?.has(cursor + 1) && text[cursor + 1] === '"') {
-            inEscapedDouble = !inEscapedDouble
-            cursor += 2
-          } else if (
-            cursor + 3 < to &&
-            !boundaries?.has(cursor + 1) &&
-            !boundaries?.has(cursor + 2) &&
-            !boundaries?.has(cursor + 3) &&
-            text[cursor + 1] === '\\' &&
-            text[cursor + 2] === '\\' &&
-            (text[cursor + 3] === '"' || text[cursor + 3] === '\\')
+        } else if (ch === '\\') {
+          let slashes = 0
+          while (
+            cursor + slashes < to &&
+            (slashes === 0 || !boundaries?.has(cursor + slashes)) &&
+            text[cursor + slashes] === '\\'
           ) {
-            cursor += 4
+            slashes++
+          }
+          if (
+            cursor + slashes < to &&
+            !boundaries?.has(cursor + slashes) &&
+            text[cursor + slashes] === '"'
+          ) {
+            const qLvl = quoteLevelOfSlashes(slashes)
+            if (qLvl >= 0) {
+              const idx = stack.lastIndexOf(qLvl)
+              if (idx >= 0) {
+                stack.length = idx
+              } else if (stack.length === 0) {
+                if (qLvl === 0 || slashes === qLvl) stack.push(qLvl)
+              } else {
+                const topK = stack[stack.length - 1]!
+                const nextK = 2 * topK + 1
+                if (qLvl === nextK && nextK <= 15 && stack.length < 5) {
+                  stack.push(nextK)
+                }
+              }
+            }
+            cursor += slashes + 1
           } else if (
+            stack.length > 0 &&
+            slashes === 1 &&
             cursor + 1 < to &&
             !boundaries?.has(cursor + 1) &&
             text[cursor + 1] !== '\r' &&
@@ -145,39 +257,45 @@ function createQuoteTracker(text: string, boundaries?: ReadonlySet<number>) {
           ) {
             cursor += 2
           } else {
-            cursor++
+            cursor += slashes
           }
         } else {
           cursor++
         }
       }
       if (boundaries?.has(cursor)) {
-        inDouble = false
-        inEscapedDouble = false
+        stack.length = 0
       }
     },
     get inDouble() {
-      return inDouble
+      return stack.length > 0
     },
     get inEscapedDouble() {
-      return inEscapedDouble
+      return stack.length > 1
+    },
+    get activeSlashCount() {
+      return stack.length > 0 ? stack[stack.length - 1]! : -1
+    },
+    get activeLevels(): readonly number[] {
+      return stack
     },
   }
 }
 
 // Scan to the end of an enclosing quoted string on the same line, leaving its
-// closing quote intact. In escaped mode (\" or \') also honor double-escaped
-// inner quotes (\\\" and \\\\) and stop before an unescaped outer double quote.
+// closing quote intact. Supports unescaped quotes (slashCount = 0) and nested
+// JSON-escaped quotes at depths 1..4 (slashCount = 1, 3, 7, 15).
 function scanQuotedEnd(
   text: string,
   from: number,
   quote: '"' | "'",
-  escaped: boolean,
+  slashCount: number,
   limit = text.length,
+  boundaries?: ReadonlySet<number>,
 ): number {
   let i = from
   const max = Math.min(limit, text.length)
-  if (!escaped) {
+  if (slashCount === 0) {
     while (i < max) {
       const ch = text[i]
       if (ch === '\r' || ch === '\n' || ch === quote) return i
@@ -186,103 +304,240 @@ function scanQuotedEnd(
     }
     return i
   }
+  const unit = 2 * (slashCount + 1)
   while (i < max) {
     const ch = text[i]
-    if (ch === '\r' || ch === '\n' || (quote === '"' && ch === '"')) return i
+    if (ch === '\r' || ch === '\n' || ch === quote) return i
     if (ch === '\\') {
-      if (i + 1 < max && text[i + 1] === quote) return i
-      if (i + 3 < max && text[i + 1] === '\\' && text[i + 2] === '\\' && (text[i + 3] === quote || text[i + 3] === '\\')) i += 4
-      else if (i + 1 < max && text[i + 1] !== '\r' && text[i + 1] !== '\n') i += 2
-      else i++
-    } else i++
+      let slashes = 0
+      while (i + slashes < max && text[i + slashes] === '\\') slashes++
+      if (i + slashes < max && text[i + slashes] === quote) {
+        const mod = slashes % unit
+        if (mod === slashCount) return i + slashes - slashCount
+        if (mod === 2 * slashCount + 1) {
+          i += slashes + 1
+          continue
+        }
+        // A shallower escaped quote inside depth >= 2 (e.g. `\"` inside `\\\"`) aborts
+        // immediately if it closes an outer JSON value; otherwise keep scanning for the
+        // matching depth-L terminator (handles mixed hand-escaped headers safely).
+        if (
+          quote === '"' &&
+          slashCount >= 3 &&
+          slashes < slashCount &&
+          isEscapedQuoteSlashCount(slashes) &&
+          !isJsonValueBoundaryAfter(text, i + slashes + 1, slashes, boundaries)
+        ) {
+          i += slashes + 1
+          continue
+        }
+        return i
+      }
+      i += slashes
+    } else {
+      i++
+    }
   }
   return i
 }
 
-function skipHorizontal(text: string, at: number): number {
+function skipHorizontal(text: string, at: number, boundaries?: ReadonlySet<number>): number {
   let j = at
-  while (j < text.length && (text[j] === ' ' || text[j] === '\t')) j++
+  while (j < text.length && !boundaries?.has(j) && (text[j] === ' ' || text[j] === '\t')) j++
   return j
 }
 
 // Verify that `afterQuote` sits at a legal continuation of a JSON string value
 // (not an unescaped quote inside a plain log line such as token=":x" or realm=",").
-function isJsonValueBoundaryAfter(text: string, afterQuote: number, escaped: boolean): boolean {
-  const j = skipHorizontal(text, afterQuote)
+function isJsonValueBoundaryAfter(
+  text: string,
+  afterQuote: number,
+  slashCount: number,
+  boundaries?: ReadonlySet<number>,
+): boolean {
+  const j = skipHorizontal(text, afterQuote, boundaries)
   if (j >= text.length) return true
   const ch = text[j]
   if (ch === '\r' || ch === '\n') return true
-  if (escaped && ch === '"') return true
+  if (isOuterQuoteAt(text, j, slashCount)) return true
   if (ch === '}' || ch === ']') {
-    const next = skipHorizontal(text, j + 1)
-    if (next >= text.length) return true
+    const next = skipHorizontal(text, j + 1, boundaries)
+    if (next >= text.length || boundaries?.has(next)) return true
     const c = text[next]
-    return c === ',' || c === '}' || c === ']' || c === '\r' || c === '\n' || (escaped && c === '"')
+    return (
+      c === ',' ||
+      c === '}' ||
+      c === ']' ||
+      c === '\r' ||
+      c === '\n' ||
+      isOuterQuoteAt(text, next, slashCount) ||
+      (c === '<' && text[next + 1] === '/')
+    )
   }
   if (ch !== ',') return false
-  const next = skipHorizontal(text, j + 1)
-  if (next >= text.length) return true
+  const next = skipHorizontal(text, j + 1, boundaries)
+  if (next >= text.length || boundaries?.has(next)) return true
   const c = text[next]
   if (c === '\r' || c === '\n' || c === '{' || c === '[') return true
   if (c === '-' || (c >= '0' && c <= '9')) {
     const num = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/.exec(text.slice(next, next + 64))
     if (num) {
-      const after = text[next + num[0].length]
-      if (!after || /[\s,}\]\r\n]/.test(after) || (escaped && after === '"')) return true
+      const afterPos = next + num[0].length
+      const after = text[afterPos]
+      if (!after || boundaries?.has(afterPos) || /[\s,}\]\r\n]/.test(after) || isOuterQuoteAt(text, afterPos, slashCount)) {
+        return true
+      }
     }
     return false
   }
   for (const lit of ['true', 'false', 'null']) {
     if (text.startsWith(lit, next)) {
-      const after = text[next + lit.length]
-      if (!after || /[\s,}\]\r\n]/.test(after) || (escaped && after === '"')) return true
+      const afterPos = next + lit.length
+      const after = text[afterPos]
+      if (!after || boundaries?.has(afterPos) || /[\s,}\]\r\n]/.test(after) || isOuterQuoteAt(text, afterPos, slashCount)) {
+        return true
+      }
     }
   }
-  if (!escaped && c === '"') {
-    const close = scanQuotedEnd(text, next + 1, '"', false)
-    if (text[close] !== '"') return false
-    const after = skipHorizontal(text, close + 1)
-    if (after >= text.length) return true
+  const nextQ = quoted(text, next, text.length, boundaries)
+  if (nextQ && nextQ.quote === '"' && nextQ.slashCount === slashCount) {
+    const after = skipHorizontal(text, nextQ.closeEnd, boundaries)
+    if (after >= text.length || boundaries?.has(after)) return true
     const tail = text[after]
-    return tail === ':' || tail === ',' || tail === ']' || tail === '\r' || tail === '\n'
-  }
-  if (escaped && c === '\\' && text[next + 1] === '"') {
-    const close = scanQuotedEnd(text, next + 2, '"', true)
-    if (text[close] !== '\\' || text[close + 1] !== '"') return false
-    const after = skipHorizontal(text, close + 2)
-    if (after >= text.length) return true
-    const tail = text[after]
-    return tail === ':' || tail === ',' || tail === ']' || tail === '"' || tail === '\r' || tail === '\n'
+    return (
+      tail === ':' ||
+      tail === ',' ||
+      tail === ']' ||
+      tail === '\r' ||
+      tail === '\n' ||
+      isOuterQuoteAt(text, after, slashCount)
+    )
   }
   return false
+}
+
+function matchesClosingQuoteAt(text: string, at: number, quote: '"' | "'", slashCount: number): boolean {
+  if (at + slashCount >= text.length || text[at + slashCount] !== quote) return false
+  for (let j = 0; j < slashCount; j++) {
+    if (text[at + j] !== '\\') return false
+  }
+  return true
 }
 
 function isClosingStringQuote(
   text: string,
   at: number,
   tracker: ReturnType<typeof createQuoteTracker>,
+  boundaries?: ReadonlySet<number>,
 ): boolean {
-  if (tracker.inEscapedDouble) {
-    return text[at] === '\\' && text[at + 1] === '"' && isJsonValueBoundaryAfter(text, at + 2, true)
-  }
-  if (tracker.inDouble) {
-    return text[at] === '"' && isJsonValueBoundaryAfter(text, at + 1, false)
+  const levels = tracker.activeLevels
+  for (let idx = levels.length - 1; idx >= 0; idx--) {
+    const k = levels[idx]!
+    if (matchesClosingQuoteAt(text, at, '"', k) && isJsonValueBoundaryAfter(text, at + k + 1, k, boundaries)) {
+      return true
+    }
   }
   return false
 }
 
-function isClosedEnclosingDouble(text: string, valStart: number, end: number): boolean {
+function isUnclosedContainerPrefix(s: string): boolean {
+  const trimmed = s.trimStart()
+  if (trimmed[0] !== '{' && trimmed[0] !== '[') return false
+  let depth = 0
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!
+    if (ch === '{' || ch === '[') depth++
+    else if (ch === '}' || ch === ']') {
+      depth--
+      if (depth <= 0) return false
+    }
+  }
+  return depth > 0
+}
+
+function nestedQuotedCredentialDeferPos(
+  text: string,
+  valStart: number,
+  q: QuotedMatch,
+  enclosing: string,
+  tracker: ReturnType<typeof createQuoteTracker>,
+  boundaries?: ReadonlySet<number>,
+): number {
+  const bodyLen = q.bodyEnd - q.bodyStart
+  if (bodyLen === 0) return -1
+
+  // Case 1: The quoted body is an exact credential key immediately followed by `[:=]` and a value
+  // (e.g. `\"api_key\": \"x-api-key\": \"SECRET\"`). Defer to `valStart` so the nested quoted key matches.
+  if (bodyLen <= 300) {
+    let p = skipHorizontal(text, q.closeEnd)
+    if (p < text.length) {
+      const sep = text[p]
+      if (sep === ':' || sep === '=') {
+        p = skipHorizontal(text, p + 1)
+        if (p < text.length) {
+          const ch = text[p]!
+          if (
+            ch !== '\r' &&
+            ch !== '\n' &&
+            ch !== '}' &&
+            ch !== ']' &&
+            ch !== ',' &&
+            !(enclosing && text.startsWith(enclosing, p)) &&
+            !(!enclosing && isClosingStringQuote(text, p, tracker, boundaries)) &&
+            exactCredentialKeyRe.test(text.slice(q.bodyStart, q.bodyEnd))
+          ) {
+            return valStart
+          }
+        }
+      }
+    }
+  }
+
+  // Case 2: The quoted body starts with a credential key head (`key:` / `key = `) whose
+  // remainder is empty, an unclosed `{`/`[` container opener, or a trailing auth scheme, and
+  // `q.closeEnd` continues directly into non-delimiter text (meaning `q`'s "closing" quote
+  // actually opened an inner same-depth quote inside the nested key's value, e.g.
+  // `api_key: \\\"x-api-key:{\\\"inner\\\":\\\"SECRET\\\"}\\\"`). Defer to `q.bodyStart` so
+  // the nested key matches and redacts its entire container/value cleanly.
+  const nested = matchSticky(nestedKeyHeadAt, text, q.bodyStart)
+  if (nested && validCloseQuote(nested.groups?.close ?? '').valid) {
+    const nestedEnd = q.bodyStart + nested[0].length
+    if (nestedEnd <= q.bodyEnd && q.bodyEnd - nestedEnd <= 64) {
+      const rem = text.slice(nestedEnd, q.bodyEnd)
+      const isTruncatedValue =
+        rem.length === 0 || isUnclosedContainerPrefix(rem) || trailingAuthSchemeRe.test(rem)
+      const afterCh = text[q.closeEnd]
+      if (
+        isTruncatedValue &&
+        afterCh !== undefined &&
+        !/[\s,}\]);\r\n]/.test(afterCh) &&
+        !isJsonValueBoundaryAfter(text, q.closeEnd, q.slashCount, boundaries)
+      ) {
+        return q.bodyStart
+      }
+    }
+  }
+
+  return -1
+}
+
+function isClosedEnclosingDouble(
+  text: string,
+  valStart: number,
+  end: number,
+  boundaries?: ReadonlySet<number>,
+): boolean {
   if (text[end] !== '"') return false
-  if (isJsonValueBoundaryAfter(text, end + 1, false)) return true
+  if (isJsonValueBoundaryAfter(text, end + 1, 0, boundaries)) return true
   // An unescaped quote immediately after `key=` inside a non-JSON line opens a
   // parameter value (e.g. `realm=" x", response="..."`), not the outer string.
   if (/(?:^|[\s,])[\w.-]+=$/.test(text.slice(valStart, end))) return false
   const next = text[end + 1]
-  if (next === undefined || next === '\r' || next === '\n' || next === ')') return true
+  if (next === undefined || boundaries?.has(end + 1) || next === '\r' || next === '\n' || next === ')') return true
   if (next === ' ' || next === '\t') {
-    const after = skipHorizontal(text, end + 1)
+    const after = skipHorizontal(text, end + 1, boundaries)
     const c = text[after]
-    return c === undefined || c === '\r' || c === '\n' || (c !== '"' && c !== ',' && c !== ':')
+    return c === undefined || boundaries?.has(after) || c === '\r' || c === '\n' || (c !== '"' && c !== ',' && c !== ':')
   }
   return false
 }
@@ -290,7 +545,7 @@ function isClosedEnclosingDouble(text: string, valStart: number, end: number): b
 function scanJsonContainer(
   text: string,
   from: number,
-  escaped: boolean,
+  slashCount: number,
   multiLineBudget: number,
   boundaries?: ReadonlySet<number>,
 ): { end: number; spent: number } {
@@ -308,7 +563,7 @@ function scanJsonContainer(
     }
     const ch = text[i]
     if (ch === '\r' || ch === '\n') {
-      if (escaped || multiLineBudget <= 0) return { end: -1, spent }
+      if (slashCount > 0 || multiLineBudget <= 0) return { end: -1, spent }
       crossed = true
       spent++
       if (spent >= multiLineBudget) return { end: -1, spent }
@@ -319,7 +574,7 @@ function scanJsonContainer(
       spent++
       if (spent >= multiLineBudget) return { end: -1, spent }
     }
-    if (!escaped) {
+    if (slashCount === 0) {
       if (ch === '"') {
         i++
         while (i < max) {
@@ -342,14 +597,14 @@ function scanJsonContainer(
         continue
       }
     } else {
-      if (ch === '"') return { end: -1, spent }
-      if (ch === '\\' && text[i + 1] === '"') {
-        i = scanQuotedEnd(text, i + 2, '"', true)
-        if (text[i] === '\\' && text[i + 1] === '"') {
-          i += 2
+      if (isOuterQuoteAt(text, i, slashCount)) return { end: -1, spent }
+      if (ch === '\\') {
+        const q = quoted(text, i, max, boundaries)
+        if (q && q.quote === '"' && q.slashCount === slashCount) {
+          i = q.closeEnd
           continue
         }
-        return { end: -1, spent }
+        if (matchesClosingQuoteAt(text, i, '"', slashCount)) return { end: -1, spent }
       }
     }
     if (ch === '{') stack.push('}')
@@ -370,11 +625,11 @@ function resolveCoreKeyHead(
   text: string,
   keywordStart: number,
   close: string,
-  inEscapedDouble: boolean,
+  activeSlashCount: number,
   boundaries: ReadonlySet<number>,
   sortedBoundaries?: readonly number[],
 ): { headStart: number; open: string } | null {
-  const isBoundary = (pos: number) => validBoundary(text, pos, inEscapedDouble) || boundaries.has(pos)
+  const isBoundary = (pos: number) => validBoundary(text, pos, activeSlashCount) || boundaries.has(pos)
   let keyStart = keywordStart
   for (let seg = 0; seg < 8; seg++) {
     if (keyStart === 0) break
@@ -394,15 +649,9 @@ function resolveCoreKeyHead(
     }
     keyStart = pos
   }
-  let candOpen = ''
-  let candStart = keyStart
-  if (keyStart >= 2 && text[keyStart - 2] === '\\' && (text[keyStart - 1] === '"' || text[keyStart - 1] === "'")) {
-    candOpen = text.slice(keyStart - 2, keyStart)
-    candStart = keyStart - 2
-  } else if (keyStart >= 1 && (text[keyStart - 1] === '"' || text[keyStart - 1] === "'")) {
-    candOpen = text[keyStart - 1]!
-    candStart = keyStart - 1
-  }
+  const lead = leadingQuoteBefore(text, keyStart)
+  const candOpen = lead?.open ?? ''
+  const candStart = lead?.headStart ?? keyStart
   // Never steal an opening/closing quote from an earlier chunk as an enclosing quote
   // (`!close`) if ANY chunk boundary sits between `candStart` and `keywordStart` (H1 / NH1).
   const nextBAfterCand = sortedBoundaries ? nextBoundaryAfter(sortedBoundaries, candStart) : -1
@@ -465,19 +714,15 @@ function stopsCrossChunkExtension(text: string, pos: number, chunkEnd: number): 
   return false
 }
 
-// Linear O(N) chunk-bounded BARE scanner matching the exact character rules of
-// `BARE` (`(?:[^\s,"'`}\\]|\\\\|\\(?![\"'\\]))+`) while stopping immediately at
-// chunk boundaries that open distinct prose, XML tags, file paths, or assignments.
+// Linear O(N) BARE scanner matching the exact character rules of `BARE` while
+// leaving multi-depth JSON closing quotes (`\"`, `\\\"`, `\\\\\\\"`) intact and
+// stopping at chunk boundaries that open distinct prose, XML tags, paths or assignments.
 function scanBareEnd(text: string, from: number, sortedBoundaries?: readonly number[]): number {
-  if (!sortedBoundaries) {
-    const b = matchSticky(bareAt, text, from)
-    return b ? from + b[0].length : from
-  }
   let i = from
-  let bIdx = upperBound(sortedBoundaries, from)
-  let nextB = bIdx < sortedBoundaries.length ? sortedBoundaries[bIdx]! : text.length
+  let bIdx = sortedBoundaries ? upperBound(sortedBoundaries, from) : 0
+  let nextB = sortedBoundaries && bIdx < sortedBoundaries.length ? sortedBoundaries[bIdx]! : text.length
   while (i < text.length) {
-    if (i === nextB) {
+    if (sortedBoundaries && i === nextB) {
       const chunkEnd = bIdx + 1 < sortedBoundaries.length ? sortedBoundaries[bIdx + 1]! : text.length
       if (i > from && stopsCrossChunkExtension(text, i, chunkEnd)) break
       bIdx++
@@ -501,14 +746,27 @@ function scanBareEnd(text: string, from: number, sortedBoundaries?: readonly num
       break
     }
     if (ch === '\\') {
-      if (i + 1 >= text.length) break
-      const next = text[i + 1]!
-      if (next === '\\') {
-        i += 2
+      let slashes = 0
+      while (i + slashes < text.length && text[i + slashes] === '\\') slashes++
+      const afterPos = i + slashes
+      if (afterPos >= text.length) {
+        if (!sortedBoundaries || afterPos <= nextB) {
+          i = afterPos
+          break
+        }
+        i = nextB
         continue
       }
-      if (next === '"' || next === "'") break
-      i++
+      const next = text[afterPos]
+      if (next === '"' || next === "'") {
+        // Odd 2^L - 1 runs (`\"`, `\\\"`, `\\\\\\\"`) open/close a nested JSON string;
+        // stop before the entire backslash run so closing quotes stay valid JSON.
+        // Even runs (`\\"`, `\\\\"`) are literal backslashes before a real quote.
+        if (isEscapedQuoteSlashCount(slashes)) break
+        i += slashes - (slashes & 1)
+        break
+      }
+      i = sortedBoundaries && afterPos > nextB ? nextB : afterPos
       continue
     }
     i++
@@ -524,7 +782,7 @@ function isBalancedLaterChunkQuote(
   valStart: number,
   closeAt: number,
   quoteChar: '"' | "'",
-  escaped: boolean,
+  slashCount: number,
   sortedBoundaries: readonly number[],
 ): boolean {
   const firstB = nextBoundaryAfter(sortedBoundaries, valStart)
@@ -534,21 +792,38 @@ function isBalancedLaterChunkQuote(
   const chunkEnd =
     closeChunkIdx + 1 < sortedBoundaries.length ? sortedBoundaries[closeChunkIdx + 1]! : text.length
   let count = 0
-  for (let i = chunkStart; i < chunkEnd; i++) {
+  let i = chunkStart
+  if (i > 0 && text[i - 1] === '\\') {
+    // When a chunk boundary splits a contiguous backslash run (e.g. `\\\` split as 1+2, 2+1, or 3+0),
+    // evaluate the full run across the boundary so every split position yields the same quote parity.
+    let lead = 0
+    while (i - 1 - lead >= 0 && text[i - 1 - lead] === '\\') lead++
+    let tail = 0
+    while (i + tail < chunkEnd && text[i + tail] === '\\') tail++
+    if (i + tail < chunkEnd && text[i + tail] === quoteChar) {
+      if ((lead + tail) % (2 * (slashCount + 1)) === slashCount) count++
+      i += tail + 1
+    } else {
+      i += tail
+    }
+  }
+  for (; i < chunkEnd; i++) {
     const ch = text[i]!
     if (ch === '\r' || ch === '\n') break
-    if (!escaped) {
+    if (slashCount === 0) {
       if (ch === '\\') {
         i++
         continue
       }
       if (ch === quoteChar) count++
-    } else {
-      if (ch === '\\' && text[i + 1] === quoteChar) {
-        count++
-        i++
-      } else if (ch === '\\') {
-        i++
+    } else if (ch === '\\') {
+      let slashes = 0
+      while (i + slashes < chunkEnd && text[i + slashes] === '\\') slashes++
+      if (i + slashes < chunkEnd && text[i + slashes] === quoteChar) {
+        if (slashes % (2 * (slashCount + 1)) === slashCount) count++
+        i += slashes
+      } else {
+        i += slashes - 1
       }
     }
   }
@@ -592,6 +867,43 @@ function advancePattern(
   pattern.lastIndex = consumedEnd
 }
 
+function resolveSingleHeadOpen(
+  text: string,
+  matchIndex: number,
+  rawOpen: string,
+  tracker: ReturnType<typeof createQuoteTracker>,
+): { headStart: number; open: string } | null {
+  if (rawOpen) {
+    const lead = leadingQuoteBefore(text, matchIndex + 1)
+    if (!lead) {
+      // Even backslash run before `"`: literal backslash(es) followed by a closing
+      // quote of an earlier string; do not treat `"` as an enclosing opening quote
+      // and stop tracker before `"` so it does not falsely open a new JSON string.
+      tracker.advance(matchIndex)
+      return { headStart: matchIndex + 1, open: '' }
+    }
+    tracker.advance(lead.headStart)
+    if (validBoundary(text, lead.headStart, tracker.activeSlashCount)) {
+      return { headStart: lead.headStart, open: lead.open }
+    }
+    if (lead.slashCount >= 3) {
+      const escStart = matchIndex - 1
+      tracker.advance(escStart)
+      if (validBoundary(text, escStart, tracker.activeSlashCount)) {
+        return { headStart: escStart, open: text.slice(escStart, matchIndex + 1) }
+      }
+    }
+    tracker.advance(matchIndex)
+    if (lead.slashCount === 0 && validBoundary(text, matchIndex, tracker.activeSlashCount)) {
+      return { headStart: matchIndex, open: rawOpen }
+    }
+    return { headStart: matchIndex + 1, open: '' }
+  }
+  tracker.advance(matchIndex)
+  if (!validBoundary(text, matchIndex, tracker.activeSlashCount)) return null
+  return { headStart: matchIndex, open: '' }
+}
+
 function collectParameterizedSpans(
   text: string,
   boundaries?: ReadonlySet<number>,
@@ -603,17 +915,22 @@ function collectParameterizedSpans(
   const tracker = createQuoteTracker(text, boundaries)
   const advState = { maxConsumedEnd: 0 }
   for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
-    let headStart = match.index
-    let open = ''
     const groups = match.groups!
     const close = groups.close ?? ''
+    const closeInfo = validCloseQuote(close)
+    if (!closeInfo.valid) {
+      pattern.lastIndex = match.index + 1
+      continue
+    }
+    let headStart = match.index
+    let open = ''
     if (boundaries) {
       tracker.advance(match.index)
       const resolved = resolveCoreKeyHead(
         text,
         match.index,
         close,
-        tracker.inEscapedDouble,
+        tracker.activeSlashCount,
         boundaries,
         sortedBoundaries,
       )
@@ -624,73 +941,139 @@ function collectParameterizedSpans(
       headStart = resolved.headStart
       open = resolved.open
     } else {
-      tracker.advance(match.index)
-      if (!validBoundary(text, match.index, tracker.inEscapedDouble)) {
+      const resolved = resolveSingleHeadOpen(text, match.index, groups.open ?? '', tracker)
+      if (!resolved) {
         pattern.lastIndex = match.index + 1
         continue
       }
-      open = groups.open ?? ''
+      headStart = resolved.headStart
+      open = resolved.open
     }
+    const headEnd = pattern.lastIndex
     const enclosing = open && !close ? open : ''
-    if (groups.quoted || groups.unclosed) {
-      const value = groups.quoted ?? groups.unclosed!
-      const valAt = pattern.lastIndex - value.length
-      if ((enclosing && value.startsWith(enclosing)) || (!enclosing && isClosingStringQuote(text, valAt, tracker))) {
-        pattern.lastIndex = valAt
+    const enclosingInfo: { quote: '"' | "'"; slashCount: number } | null = enclosing
+      ? {
+          quote: enclosing[enclosing.length - 1] as '"' | "'",
+          slashCount: enclosing.length - 1,
+        }
+      : null
+
+    // 1. Quoted value (handles depths 0..4: `"`, `\"`, `\\\"`, `\\\\\\\"`, ...).
+    const q = quoted(text, headEnd, text.length, boundaries)
+    if (q) {
+      const qOpen = text.slice(headEnd, q.bodyStart)
+      if ((enclosing && qOpen === enclosing) || (!enclosing && isClosingStringQuote(text, headEnd, tracker, boundaries))) {
+        pattern.lastIndex = headEnd
         continue
       }
-      const openLen = value.startsWith('\\') ? 2 : 1
-      const qOpen = value.slice(0, openLen)
-      let consumedEnd = pattern.lastIndex
-      let unclosed = !!groups.unclosed
-      if (sortedBoundaries && !unclosed) {
-        const qChar = (openLen === 2 ? qOpen[1] : qOpen) as '"' | "'"
-        if (isBalancedLaterChunkQuote(text, valAt + openLen, consumedEnd, qChar, openLen === 2, sortedBoundaries)) {
-          consumedEnd = chunkEndAt(sortedBoundaries, valAt + openLen, text.length)
-          unclosed = true
-        }
-      } else if (sortedBoundaries && unclosed) {
-        consumedEnd = Math.min(consumedEnd, chunkEndAt(sortedBoundaries, valAt + openLen, text.length))
+      const deferPos = nestedQuotedCredentialDeferPos(text, headEnd, q, enclosing, tracker, boundaries)
+      if (deferPos >= 0) {
+        pattern.lastIndex = deferPos
+        continue
+      }
+      let consumedEnd = q.bodyEnd
+      let unclosed = false
+      if (
+        sortedBoundaries &&
+        isBalancedLaterChunkQuote(text, q.bodyStart, q.bodyEnd, q.quote, q.slashCount, sortedBoundaries)
+      ) {
+        consumedEnd = chunkEndAt(sortedBoundaries, q.bodyStart, text.length)
+        unclosed = true
       }
       spans.push({
-        start: valAt + openLen,
+        start: q.bodyStart,
         end: consumedEnd,
         replacement: unclosed ? `[REDACTED]${qOpen}` : '[REDACTED]',
+      })
+      advancePattern(pattern, match.index, unclosed ? consumedEnd : q.closeEnd, text.length, sortedBoundaries, advState)
+      continue
+    }
+
+    // 2. Unclosed unescaped quote (`"abc` / `'abc`).
+    const u = matchSticky(unclosedAt, text, headEnd)
+    if (u) {
+      const qOpen = u[0][0]!
+      if ((enclosing && qOpen === enclosing) || (!enclosing && isClosingStringQuote(text, headEnd, tracker, boundaries))) {
+        pattern.lastIndex = headEnd
+        continue
+      }
+      const rawEnd = headEnd + u[0].length
+      const consumedEnd = sortedBoundaries
+        ? Math.min(rawEnd, chunkEndAt(sortedBoundaries, headEnd + 1, text.length))
+        : rawEnd
+      spans.push({
+        start: headEnd + 1,
+        end: consumedEnd,
+        replacement: `[REDACTED]${qOpen}`,
       })
       advancePattern(pattern, match.index, consumedEnd, text.length, sortedBoundaries, advState)
       continue
     }
+
+    // 3. Unquoted parameterized auth scheme (`Digest`, `OAuth`, `Hawk`, `AWS4-HMAC-SHA256`).
+    const sm = matchSticky(parameterizedSchemeAt, text, headEnd)
+    if (!sm) continue
+    const wsLen = sm.groups?.ws?.length ?? 0
+    const schemeEnd = headEnd + sm[0].length
     // In compact mode, accept scheme followed either by explicit whitespace OR
     // directly by a chunk boundary (where `\n` separated scheme and params, M1).
-    if (boundaries && !(groups.schemeWs && groups.schemeWs.length > 0) && !boundaries.has(pattern.lastIndex)) {
-      pattern.lastIndex = match.index + 1
-      continue
-    }
-    const valStart = pattern.lastIndex
+    if (wsLen === 0 && !(boundaries && boundaries.has(schemeEnd))) continue
+    const valStart = schemeEnd
     const maxLineEnd = sortedBoundaries ? chunkEndAt(sortedBoundaries, valStart, text.length) : text.length
     let valEnd = -1
-    if (enclosing) {
-      const escaped = open.startsWith('\\')
-      const quote = (escaped ? open[1] : open) as '"' | "'"
-      const end = scanQuotedEnd(text, valStart, quote, escaped, maxLineEnd)
-      if (quote === "'") valEnd = end
-      else if (escaped) {
-        if (text[end] === '\\' && text[end + 1] === '"' && isJsonValueBoundaryAfter(text, end + 2, true)) valEnd = end
-      } else if (isClosedEnclosingDouble(text, valStart, end)) {
+    if (enclosingInfo) {
+      const { quote, slashCount } = enclosingInfo
+      const end = scanQuotedEnd(text, valStart, quote, slashCount, maxLineEnd, boundaries)
+      if (quote === "'" && slashCount === 0) {
+        if (end < maxLineEnd && text[end] === "'") valEnd = end
+      } else if (slashCount > 0) {
+        if (
+          matchesClosingQuoteAt(text, end, quote, slashCount) &&
+          (quote === "'" || isJsonValueBoundaryAfter(text, end + slashCount + 1, slashCount, boundaries))
+        ) {
+          valEnd = end
+        }
+      } else if (isClosedEnclosingDouble(text, valStart, end, boundaries)) {
         valEnd = end
       }
-      if (valEnd < 0 || valEnd > maxLineEnd) valEnd = lineEnd(text, valStart, maxLineEnd)
-    } else {
-      if (tracker.inEscapedDouble) {
-        const end = scanQuotedEnd(text, valStart, '"', true, maxLineEnd)
-        if (text[end] === '\\' && text[end + 1] === '"' && isJsonValueBoundaryAfter(text, end + 2, true)) valEnd = end
-      }
-      if (valEnd < 0 && tracker.inDouble) {
-        const end = scanQuotedEnd(text, valStart, '"', false, maxLineEnd)
-        if (text[end] === '"' && isJsonValueBoundaryAfter(text, end + 1, false)) valEnd = end
-      }
-      if (valEnd < 0 || valEnd > maxLineEnd) valEnd = lineEnd(text, valStart, maxLineEnd)
     }
+    if (valEnd < 0 || valEnd > maxLineEnd) {
+      valEnd = -1
+      const levels = tracker.activeLevels
+      for (let idx = levels.length - 1; idx >= 0; idx--) {
+        const k = levels[idx]!
+        const end = scanQuotedEnd(text, valStart, '"', k, maxLineEnd, boundaries)
+        if (
+          matchesClosingQuoteAt(text, end, '"', k) &&
+          isJsonValueBoundaryAfter(text, end + k + 1, k, boundaries)
+        ) {
+          valEnd = end
+          break
+        }
+      }
+    }
+    if (
+      (valEnd < 0 || valEnd > maxLineEnd) &&
+      enclosingInfo &&
+      enclosingInfo.quote === '"' &&
+      enclosingInfo.slashCount >= 1
+    ) {
+      // When a chunk split or newline reset the quote tracker's active stack (e.g. a two-pass
+      // S5 line split mid-key with depth-2 opening `\\\"` and depth-1 closing `\"`), probe
+      // strictly shallower enclosing JSON quote levels so the closing quote and `</tool_call>` survive.
+      valEnd = -1
+      for (let k = (enclosingInfo.slashCount - 1) >> 1; k >= 0; k = k > 0 ? (k - 1) >> 1 : -1) {
+        const end = scanQuotedEnd(text, valStart, '"', k, maxLineEnd, boundaries)
+        if (
+          matchesClosingQuoteAt(text, end, '"', k) &&
+          isJsonValueBoundaryAfter(text, end + k + 1, k, boundaries)
+        ) {
+          valEnd = end
+          break
+        }
+      }
+    }
+    if (valEnd < 0 || valEnd > maxLineEnd) valEnd = lineEnd(text, valStart, maxLineEnd)
     if (valEnd <= valStart) continue
     void headStart
     spans.push({ start: valStart, end: valEnd, replacement: '[REDACTED]' })
@@ -712,64 +1095,56 @@ function collectYamlListItemSpan(
   text: string,
   itemValStart: number,
   spans: RedactSpan[],
+  boundaries?: ReadonlySet<number>,
   sortedBoundaries?: readonly number[],
 ): number {
   if (itemValStart >= text.length || text[itemValStart] === '\r' || text[itemValStart] === '\n') {
     return itemValStart
   }
-  const iq = matchSticky(quotedAt, text, itemValStart)
+  const iq = quoted(text, itemValStart, text.length, boundaries)
   const iu = !iq ? matchSticky(unclosedAt, text, itemValStart) : null
   if (iq) {
-    const openLen = iq[0].startsWith('\\') ? 2 : 1
-    const qOpen = iq[0].slice(0, openLen)
-    const qChar = (openLen === 2 ? qOpen[1] : qOpen) as '"' | "'"
-    const consumedEnd = itemValStart + iq[0].length
+    const qOpen = text.slice(itemValStart, iq.bodyStart)
     if (
       sortedBoundaries &&
-      isBalancedLaterChunkQuote(text, itemValStart + openLen, consumedEnd, qChar, openLen === 2, sortedBoundaries)
+      isBalancedLaterChunkQuote(text, iq.bodyStart, iq.bodyEnd, iq.quote, iq.slashCount, sortedBoundaries)
     ) {
-      const clampedEnd = chunkEndAt(sortedBoundaries, itemValStart + openLen, text.length)
-      spans.push({ start: itemValStart + openLen, end: clampedEnd, replacement: `[REDACTED]${qOpen}` })
+      const clampedEnd = chunkEndAt(sortedBoundaries, iq.bodyStart, text.length)
+      spans.push({ start: iq.bodyStart, end: clampedEnd, replacement: `[REDACTED]${qOpen}` })
       return clampedEnd
     }
-    spans.push({ start: itemValStart + openLen, end: consumedEnd, replacement: '[REDACTED]' })
-    return consumedEnd
+    spans.push({ start: iq.bodyStart, end: iq.bodyEnd, replacement: '[REDACTED]' })
+    return iq.closeEnd
   }
   if (iu) {
-    const openLen = iu[0].startsWith('\\') ? 2 : 1
-    const qOpen = iu[0].slice(0, openLen)
+    const qOpen = iu[0][0]!
     const rawEnd = itemValStart + iu[0].length
     const consumedEnd = sortedBoundaries
-      ? Math.min(rawEnd, chunkEndAt(sortedBoundaries, itemValStart + openLen, text.length))
+      ? Math.min(rawEnd, chunkEndAt(sortedBoundaries, itemValStart + 1, text.length))
       : rawEnd
-    spans.push({ start: itemValStart + openLen, end: consumedEnd, replacement: `[REDACTED]${qOpen}` })
+    spans.push({ start: itemValStart + 1, end: consumedEnd, replacement: `[REDACTED]${qOpen}` })
     return consumedEnd
   }
   const ischeme = matchSticky(authSchemeAt, text, itemValStart)
   if (ischeme) {
     const afterScheme = itemValStart + ischeme[0].length
-    const afterQuoted = matchSticky(quotedConsumeAt, text, afterScheme)
+    const afterQuoted = quoted(text, afterScheme, text.length, boundaries)
     const afterUnclosed = !afterQuoted ? matchSticky(unclosedAt, text, afterScheme) : null
     let consumedEnd = afterScheme
     if (afterQuoted) {
-      consumedEnd = afterScheme + afterQuoted[0].length
-      if (sortedBoundaries) {
-        const qOpenLen = afterQuoted[0].startsWith('\\') ? 2 : 1
-        const qOpen = afterQuoted[0].slice(0, qOpenLen)
-        const qChar = (qOpenLen === 2 ? qOpen[1] : qOpen) as '"' | "'"
-        const closeAt = consumedEnd - qOpenLen
-        if (
-          isBalancedLaterChunkQuote(
-            text,
-            afterScheme + qOpenLen,
-            closeAt,
-            qChar,
-            qOpenLen === 2,
-            sortedBoundaries,
-          )
-        ) {
-          consumedEnd = chunkEndAt(sortedBoundaries, afterScheme + qOpenLen, text.length)
-        }
+      consumedEnd = afterQuoted.closeEnd
+      if (
+        sortedBoundaries &&
+        isBalancedLaterChunkQuote(
+          text,
+          afterQuoted.bodyStart,
+          afterQuoted.bodyEnd,
+          afterQuoted.quote,
+          afterQuoted.slashCount,
+          sortedBoundaries,
+        )
+      ) {
+        consumedEnd = chunkEndAt(sortedBoundaries, afterQuoted.bodyStart, text.length)
       }
     } else if (afterUnclosed) {
       consumedEnd = afterScheme + afterUnclosed[0].length
@@ -805,6 +1180,11 @@ function collectNamedSpans(
   for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
     const groups = match.groups!
     const close = groups.close ?? ''
+    const closeInfo = validCloseQuote(close)
+    if (!closeInfo.valid) {
+      pattern.lastIndex = match.index + 1
+      continue
+    }
     const sep = groups.sep ?? ''
     let open = ''
     if (boundaries) {
@@ -813,7 +1193,7 @@ function collectNamedSpans(
         text,
         match.index,
         close,
-        tracker.inEscapedDouble,
+        tracker.activeSlashCount,
         boundaries,
         sortedBoundaries,
       )
@@ -823,65 +1203,98 @@ function collectNamedSpans(
       }
       open = resolved.open
     } else {
-      tracker.advance(match.index)
-      if (!validBoundary(text, match.index, tracker.inEscapedDouble)) {
+      const resolved = resolveSingleHeadOpen(text, match.index, groups.open ?? '', tracker)
+      if (!resolved) {
         pattern.lastIndex = match.index + 1
         continue
       }
-      open = groups.open ?? ''
+      open = resolved.open
     }
     const valStart = pattern.lastIndex
-    const isJsonProp = sep === ':' && ((open === '"' && close === '"') || (open === '\\"' && close === '\\"'))
+    const openSlashCount = open ? open.length - 1 : 0
+    const isJsonProp = sep === ':' && !!open && open === close && open.endsWith('"')
     const enclosing = open && !close ? open : ''
 
     if (enclosing && text.startsWith(enclosing, valStart)) continue
-    if (!enclosing && isClosingStringQuote(text, valStart, tracker)) continue
+    if (!enclosing && isClosingStringQuote(text, valStart, tracker, boundaries)) continue
 
-    const q = matchSticky(quotedAt, text, valStart)
+    const q = quoted(text, valStart, text.length, boundaries)
     if (q) {
-      const openLen = q[0].startsWith('\\') ? 2 : 1
-      const qOpen = q[0].slice(0, openLen)
-      const qChar = (openLen === 2 ? qOpen[1] : qOpen) as '"' | "'"
-      const consumedEnd = valStart + q[0].length
+      const deferPos = nestedQuotedCredentialDeferPos(text, valStart, q, enclosing, tracker, boundaries)
+      if (deferPos >= 0) {
+        pattern.lastIndex = deferPos
+        continue
+      }
+      const qOpen = text.slice(valStart, q.bodyStart)
       if (
         sortedBoundaries &&
-        isBalancedLaterChunkQuote(text, valStart + openLen, consumedEnd, qChar, openLen === 2, sortedBoundaries)
+        isBalancedLaterChunkQuote(text, q.bodyStart, q.bodyEnd, q.quote, q.slashCount, sortedBoundaries)
       ) {
-        const clampedEnd = chunkEndAt(sortedBoundaries, valStart + openLen, text.length)
-        spans.push({ start: valStart + openLen, end: clampedEnd, replacement: `[REDACTED]${qOpen}` })
+        const clampedEnd = chunkEndAt(sortedBoundaries, q.bodyStart, text.length)
+        spans.push({ start: q.bodyStart, end: clampedEnd, replacement: `[REDACTED]${qOpen}` })
         advancePattern(pattern, match.index, clampedEnd, text.length, sortedBoundaries, advState)
         continue
       }
-      spans.push({ start: valStart + openLen, end: consumedEnd, replacement: '[REDACTED]' })
-      advancePattern(pattern, match.index, consumedEnd, text.length, sortedBoundaries, advState)
+      spans.push({ start: q.bodyStart, end: q.bodyEnd, replacement: '[REDACTED]' })
+      advancePattern(pattern, match.index, q.closeEnd, text.length, sortedBoundaries, advState)
       continue
     }
     const u = matchSticky(unclosedAt, text, valStart)
     if (u) {
-      const openLen = u[0].startsWith('\\') ? 2 : 1
-      const qOpen = u[0].slice(0, openLen)
+      const qOpen = u[0][0]!
       const rawEnd = valStart + u[0].length
       const consumedEnd = sortedBoundaries
-        ? Math.min(rawEnd, chunkEndAt(sortedBoundaries, valStart + openLen, text.length))
+        ? Math.min(rawEnd, chunkEndAt(sortedBoundaries, valStart + 1, text.length))
         : rawEnd
-      spans.push({ start: valStart + openLen, end: consumedEnd, replacement: `[REDACTED]${qOpen}` })
+      spans.push({ start: valStart + 1, end: consumedEnd, replacement: `[REDACTED]${qOpen}` })
       advancePattern(pattern, match.index, consumedEnd, text.length, sortedBoundaries, advState)
       continue
     }
     if (text[valStart] === '{' || text[valStart] === '[') {
-      // A key matched mid-name can still sit inside an escaped JSON string; its
-      // closing quote is escaped even when the opening quote was not captured.
-      const escaped = open === '\\"' || close === '\\"'
-      const scanned = scanJsonContainer(text, valStart, escaped, multiLineBudget, boundaries)
+      // A key matched mid-name (or deferred from a same-depth nested quote) can still
+      // sit inside an escaped JSON string; infer the container's escaped-quote depth
+      // when `open` and `close` are unquoted or when inner quotes sit at a shallower depth.
+      const inferContainerSlashCount = (): number => {
+        let p = valStart + 1
+        const scanLimit = Math.min(text.length, valStart + 65)
+        while (p < scanLimit && text[p] !== '\r' && text[p] !== '\n' && text[p] !== '}' && text[p] !== ']') {
+          if (text[p] === '"') return 0
+          if (text[p] === '\\') {
+            let k = 0
+            while (p + k < text.length && text[p + k] === '\\') k++
+            if (p + k < text.length && text[p + k] === '"' && isEscapedQuoteSlashCount(k)) return k
+            return 0
+          }
+          p++
+        }
+        return 0
+      }
+      const keySlashCount =
+        open && open.endsWith('"')
+          ? openSlashCount
+          : close && close.endsWith('"')
+            ? closeInfo.slashCount
+            : 0
+      let containerSlashCount = keySlashCount > 0 ? keySlashCount : inferContainerSlashCount()
+      let scanned = scanJsonContainer(text, valStart, containerSlashCount, multiLineBudget, boundaries)
       multiLineBudget = Math.max(0, multiLineBudget - scanned.spent)
+      if (scanned.end < 0 && keySlashCount > 0) {
+        const inferred = inferContainerSlashCount()
+        if (inferred !== containerSlashCount) {
+          containerSlashCount = inferred
+          scanned = scanJsonContainer(text, valStart, containerSlashCount, multiLineBudget, boundaries)
+          multiLineBudget = Math.max(0, multiLineBudget - scanned.spent)
+        }
+      }
       const maxEnd = sortedBoundaries ? chunkEndAt(sortedBoundaries, valStart, text.length) : text.length
       const valEnd =
         scanned.end >= 0
           ? scanned.end
-          : escaped
-            ? scanQuotedEnd(text, valStart, '"', false, maxEnd)
+          : containerSlashCount > 0
+            ? scanQuotedEnd(text, valStart, '"', (containerSlashCount - 1) >> 1, maxEnd, boundaries)
             : lineEnd(text, valStart, maxEnd)
-      const valueQuote = open === close ? open : !open ? close : ''
+      const closeQuote = close === '\\' ? '' : close
+      const valueQuote = open === closeQuote ? open : !open ? closeQuote : ''
       spans.push({
         start: valStart,
         end: valEnd,
@@ -889,6 +1302,28 @@ function collectNamedSpans(
       })
       advancePattern(pattern, match.index, valEnd, text.length, sortedBoundaries, advState)
       continue
+    }
+    // Do not consume a nested credential key name (e.g. `\\\"api_key\\\": x-api-key: SECRET`,
+    // `\\\"api_key\\\": api_key = SECRET`, `\\\"api_key\\\": x-api-key:Bearer SECRET`, or
+    // `\\\"api_key\\\": x-api-key:{"inner":"SECRET"}`) as an auth scheme or bare value, which
+    // would redact the nested key name/separator and leave its secret value exposed.
+    const nestedBare = matchSticky(nestedKeyHeadAt, text, valStart)
+    if (nestedBare && validCloseQuote(nestedBare.groups?.close ?? '').valid) {
+      const nestedValStart = valStart + nestedBare[0].length
+      const nvCh = text[nestedValStart]
+      const hasNestedValue =
+        nvCh !== undefined &&
+        nvCh !== '\r' &&
+        nvCh !== '\n' &&
+        nvCh !== '}' &&
+        nvCh !== ']' &&
+        nvCh !== ',' &&
+        !(enclosing && text.startsWith(enclosing, nestedValStart)) &&
+        !(!enclosing && isClosingStringQuote(text, nestedValStart, tracker, boundaries))
+      if (hasNestedValue) {
+        pattern.lastIndex = valStart
+        continue
+      }
     }
     const schemeMatch = boundaries
       ? matchSticky(authSchemeBoundaryAt, text, valStart)
@@ -901,29 +1336,24 @@ function collectNamedSpans(
     if (schemeValid && schemeMatch) {
       const afterStart = valStart + schemeMatch[0].length
       if (enclosing && text.startsWith(enclosing, afterStart)) continue
-      if (!enclosing && isClosingStringQuote(text, afterStart, tracker)) continue
-      const afterQuoted = matchSticky(quotedConsumeAt, text, afterStart)
+      if (!enclosing && isClosingStringQuote(text, afterStart, tracker, boundaries)) continue
+      const afterQuoted = quoted(text, afterStart, text.length, boundaries)
       const afterUnclosed = !afterQuoted ? matchSticky(unclosedAt, text, afterStart) : null
       let consumedEnd = afterStart
       if (afterQuoted) {
-        consumedEnd = afterStart + afterQuoted[0].length
-        if (sortedBoundaries) {
-          const qOpenLen = afterQuoted[0].startsWith('\\') ? 2 : 1
-          const qOpen = afterQuoted[0].slice(0, qOpenLen)
-          const qChar = (qOpenLen === 2 ? qOpen[1] : qOpen) as '"' | "'"
-          const closeAt = consumedEnd - qOpenLen
-          if (
-            isBalancedLaterChunkQuote(
-              text,
-              afterStart + qOpenLen,
-              closeAt,
-              qChar,
-              qOpenLen === 2,
-              sortedBoundaries,
-            )
-          ) {
-            consumedEnd = chunkEndAt(sortedBoundaries, afterStart + qOpenLen, text.length)
-          }
+        consumedEnd = afterQuoted.closeEnd
+        if (
+          sortedBoundaries &&
+          isBalancedLaterChunkQuote(
+            text,
+            afterQuoted.bodyStart,
+            afterQuoted.bodyEnd,
+            afterQuoted.quote,
+            afterQuoted.slashCount,
+            sortedBoundaries,
+          )
+        ) {
+          consumedEnd = chunkEndAt(sortedBoundaries, afterQuoted.bodyStart, text.length)
         }
       } else if (afterUnclosed) {
         consumedEnd = afterStart + afterUnclosed[0].length
@@ -981,7 +1411,7 @@ function collectNamedSpans(
           while (itemValStart < text.length && (text[itemValStart] === ' ' || text[itemValStart] === '\t')) {
             itemValStart++
           }
-          const itemEnd = collectYamlListItemSpan(text, itemValStart, spans, sortedBoundaries)
+          const itemEnd = collectYamlListItemSpan(text, itemValStart, spans, boundaries, sortedBoundaries)
           lastEnd = Math.max(lastEnd, itemEnd)
           if (!sortedBoundaries) break
           let nextLine = itemEnd
@@ -1104,7 +1534,7 @@ function collectBearerSpans(
   const advState = { maxConsumedEnd: 0 }
   for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
     tracker.advance(match.index)
-    if (!validBoundary(text, match.index, tracker.inEscapedDouble) && !boundaries?.has(match.index)) {
+    if (!validBoundary(text, match.index, tracker.activeSlashCount) && !boundaries?.has(match.index)) {
       pattern.lastIndex = match.index + 1
       continue
     }
@@ -1117,7 +1547,7 @@ function collectBearerSpans(
       pattern.lastIndex = match.index + 1
       continue
     }
-    const consumedEnd = boundaries ? scanBareEnd(text, tokenStart, sortedBoundaries) : pattern.lastIndex
+    const consumedEnd = scanBareEnd(text, tokenStart, sortedBoundaries)
     if (consumedEnd <= tokenStart) continue
     spans.push({ start: tokenStart, end: consumedEnd, replacement: '[REDACTED]' })
     advancePattern(pattern, match.index, consumedEnd, text.length, sortedBoundaries, advState)
@@ -1809,7 +2239,16 @@ function collectBuiltinSpans(
 }
 
 const DIFF_MARKERS = ['[REDACTED]', '[media omitted]'] as const
-const DIFF_QUOTES = ['\\"', "\\'", '"', "'"] as const
+const DIFF_QUOTES = [
+  String.raw`\\\\\\\"`,
+  String.raw`\\\\\\\'`,
+  String.raw`\\\"`,
+  String.raw`\\\'`,
+  String.raw`\"`,
+  String.raw`\'`,
+  '"',
+  "'",
+] as const
 
 function matchReplacementToken(text: string, at: number): number {
   for (const token of DIFF_MARKERS) {
