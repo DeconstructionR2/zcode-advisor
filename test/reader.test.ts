@@ -16,7 +16,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { test, type TestContext } from 'node:test'
 import { Worker } from 'node:worker_threads'
 import { artifactLoader } from '../src/core/artifact-loader.ts'
-import { redactCredentials, redactMedia, redactMediaDataUrls, secretKey } from '../src/core/redact.ts'
+import { diffSpans, redactCredentials, redactMedia, redactMediaDataUrls, redactParts, secretKey } from '../src/core/redact.ts'
 import { CompactionReader, probe, readTranscript } from '../src/core/transcript-reader.ts'
 import { serialize } from '../src/core/transcript-serializer.ts'
 import type { Hook } from '../src/core/types.ts'
@@ -2019,4 +2019,384 @@ test('P0-1: redactMedia stays linear on bare backslash runs and matches referenc
     if (expected !== sample) redactedHits++
   }
   assert.ok(redactedHits >= 100, `expected >= 100 differential hits, got ${redactedHits}`)
+})
+
+test('P0-6: multi-depth JSON escaped credentials redact cleanly across depths 1 to 4 while preserving depth-1, even-backslash, and lone-backslash baselines', () => {
+  const secret = 'SuperSecretDepthVal987'
+  const seeds: ReadonlyArray<[string, Record<string, unknown>]> = [
+    ['json api_key', { api_key: secret, keep: 'ok' }],
+    ['json password', { password: secret, keep: 'ok' }],
+    ['json Auth Basic', { headers: { Authorization: `Basic ${secret}` }, keep: 'ok' }],
+    ['json Auth OAuth', { headers: { Authorization: `OAuth oauth_signature="${secret}"` }, keep: 'ok' }],
+    ['json Auth Digest', { headers: { Authorization: `Digest username="u", response="${secret}"` }, keep: 'ok' }],
+    ['json Auth Bearer', { headers: { Authorization: `Bearer ${secret}` }, keep: 'ok' }],
+    ['json container object', { api_key: { nested: secret }, keep: 'ok' }],
+    ['json container array', { api_key: [secret, 'tail'], keep: 'ok' }],
+    ['json standalone Bearer', { note: `Bearer ${secret}`, keep: 'ok' }],
+    ['shell export api_key', { command: `export api_key="${secret}"`, keep: 'ok' }],
+    ['shell export PASSWORD', { command: `export PASSWORD="${secret}"`, keep: 'ok' }],
+    ['shell export Auth Basic', { command: `export Authorization="Basic ${secret}"`, keep: 'ok' }],
+    ['shell export Auth OAuth', { command: `export Authorization="OAuth sig=\\"${secret}\\""`, keep: 'ok' }],
+    [
+      'shell export Auth Digest',
+      { command: `export Authorization="Digest username=\\"u\\", response=\\"${secret}\\""`, keep: 'ok' },
+    ],
+    ['shell export Auth Bearer', { command: `export Authorization="Bearer ${secret}"`, keep: 'ok' }],
+    ['shell unquoted Auth Basic', { command: `curl -H Authorization: Basic ${secret} https://x`, keep: 'ok' }],
+    ['shell unquoted Auth OAuth', { command: `curl -H Authorization: OAuth sig="${secret}" https://x`, keep: 'ok' }],
+    [
+      'shell unquoted Auth Digest',
+      { command: `curl -H Authorization: Digest username="u", response="${secret}" https://x`, keep: 'ok' },
+    ],
+    ['shell unquoted Auth Bearer', { command: `curl -H Authorization: Bearer ${secret} https://x`, keep: 'ok' }],
+    ['escaped newline password', { log: `line1\npassword=${secret}`, keep: 'ok' }],
+    ['escaped newline api_key', { log: `line1\napi_key=${secret}`, keep: 'ok' }],
+    ['escaped newline Bearer', { log: `line1\nBearer ${secret}`, keep: 'ok' }],
+  ]
+
+  for (const [label, seed] of seeds) {
+    let encoded = JSON.stringify(seed)
+    for (let depth = 1; depth <= 4; depth++) {
+      const out = redactCredentials(encoded)
+      assert.equal(out.includes(secret), false, `${label} depth=${depth}: ${out}`)
+      assert.ok(out.includes('[REDACTED]'), `${label} depth=${depth}: ${out}`)
+      // Idempotency across a second pass and valid multi-level JSON preservation.
+      assert.equal(redactCredentials(out), out, `${label} depth=${depth} not idempotent`)
+      let decoded: unknown = out
+      for (let d = 0; d < depth; d++) decoded = JSON.parse(decoded as string)
+      assert.equal((decoded as { keep: string }).keep, 'ok', `${label} depth=${depth}`)
+      encoded = JSON.stringify(encoded)
+    }
+  }
+
+  // Depth-4 (15-backslash) unquoted parameterized header with prefix text and escaped newline
+  // exercise createQuoteTracker's `nextK <= 15` stack push directly (4 stringification layers
+  // around the JSON string so its inner quotes carry 2^4 - 1 = 15 backslashes).
+  let depth4Prefixed = JSON.stringify({ command: `echo x && Authorization: OAuth sig=${secret}`, keep: 'ok' })
+  let depth4EscNl = JSON.stringify({ log: `line1\npassword=${secret}`, keep: 'ok' })
+  for (let d = 1; d <= 5; d++) {
+    const out = redactCredentials(depth4Prefixed)
+    assert.equal(out.includes(secret), false, `prefixed OAuth layer=${d}: ${out}`)
+    assert.ok(out.includes('[REDACTED]'), `prefixed OAuth layer=${d}: ${out}`)
+    let decoded: unknown = out
+    for (let k = 0; k < d; k++) decoded = JSON.parse(decoded as string)
+    assert.equal((decoded as { keep: string }).keep, 'ok', `prefixed OAuth layer=${d}`)
+    depth4Prefixed = JSON.stringify(depth4Prefixed)
+
+    const nlOut = redactCredentials(depth4EscNl)
+    assert.equal(nlOut.includes(secret), false, `escaped newline layer=${d}: ${nlOut}`)
+    let nlDecoded: unknown = nlOut
+    for (let k = 0; k < d; k++) nlDecoded = JSON.parse(nlDecoded as string)
+    assert.equal((nlDecoded as { keep: string }).keep, 'ok', `escaped newline layer=${d}`)
+    depth4EscNl = JSON.stringify(depth4EscNl)
+  }
+
+  // Hand-shaped depth-2 (3), depth-3 (7), and depth-4 (15) forms
+  // leave zero residual plaintext immediately after [REDACTED].
+  for (const [input, expected] of [
+    [String.raw`api_key=\\\"KEYSECRET\\\"`, String.raw`api_key=\\\"[REDACTED]\\\"`],
+    [String.raw`password=\\\"PWSECRET\\\"`, String.raw`password=\\\"[REDACTED]\\\"`],
+    [String.raw`Authorization=\\\"Basic dXNlcjpwYXNzSECRET\\\"`, String.raw`Authorization=\\\"[REDACTED]\\\"`],
+    [String.raw`Authorization=\\\"OAuth sig=SIGSECRET\\\"`, String.raw`Authorization=\\\"[REDACTED]\\\"`],
+    [String.raw`Authorization=\\\"Bearer TOKSECRET\\\"`, String.raw`Authorization=\\\"[REDACTED]\\\"`],
+    [
+      String.raw`Authorization=\\\"Digest username=\"x\", response=\"RESPSECRET\"\\\"`,
+      String.raw`Authorization=\\\"[REDACTED]\\\"`,
+    ],
+    [
+      String.raw`{\\\"api_key\\\":\\\"KEYSECRET\\\",\\\"region\\\":\\\"us\\\"}`,
+      String.raw`{\\\"api_key\\\":\\\"[REDACTED]\\\",\\\"region\\\":\\\"us\\\"}`,
+    ],
+    [String.raw`api_key=\\\\\\\"DEPTH3SECRET\\\\\\\"`, String.raw`api_key=\\\\\\\"[REDACTED]\\\\\\\"`],
+    [String.raw`Authorization=\\\\\\\"Basic DEPTH3BASIC\\\\\\\"`, String.raw`Authorization=\\\\\\\"[REDACTED]\\\\\\\"`],
+    [
+      `api_key=${'\\'.repeat(15)}"DEPTH4SECRET${'\\'.repeat(15)}"`,
+      `api_key=${'\\'.repeat(15)}"[REDACTED]${'\\'.repeat(15)}"`,
+    ],
+  ] as const) {
+    assert.equal(redactCredentials(input), expected, input)
+  }
+
+  // Pin every `isOuterQuoteAt` call site across depths 1 and 2: direct outer quote,
+  // `}` + outer quote, `, <number>` / `, true` / `, "<str>"` + outer quote, and unclosed
+  // escaped JSON containers in `scanJsonContainer` before an outer closing quote.
+  for (const depth of [1, 2]) {
+    let direct = JSON.stringify(`Authorization: OAuth sig=${secret}`)
+    let braced = JSON.stringify({ h: `Authorization: OAuth sig=${secret}` })
+    let afterNum = JSON.stringify(`{"a":"Authorization: OAuth sig=${secret}", 42`)
+    let afterBool = JSON.stringify(`{"a":"Authorization: OAuth sig=${secret}", true`)
+    let afterStr = JSON.stringify(`{"a":"Authorization: OAuth sig=${secret}", "next"`)
+    let unclosedObj = JSON.stringify({ outer: `{"api_key": {"k": "${secret}"`, keep: 'ok' })
+    for (let d = 1; d < depth; d++) {
+      direct = JSON.stringify(direct)
+      braced = JSON.stringify(braced)
+      afterNum = JSON.stringify(afterNum)
+      afterBool = JSON.stringify(afterBool)
+      afterStr = JSON.stringify(afterStr)
+      unclosedObj = JSON.stringify(unclosedObj)
+    }
+    const directOut = redactCredentials(direct)
+    assert.equal(directOut.includes(secret), false)
+    let dv: unknown = directOut
+    for (let d = 0; d < depth; d++) dv = JSON.parse(dv as string)
+    assert.equal(dv, 'Authorization: OAuth [REDACTED]', `direct outer quote d=${depth}`)
+
+    const bracedOut = redactCredentials(braced)
+    assert.equal(bracedOut.includes(secret), false)
+    let bv: unknown = bracedOut
+    for (let d = 0; d < depth; d++) bv = JSON.parse(bv as string)
+    assert.deepEqual(bv, { h: 'Authorization: OAuth [REDACTED]' }, `braced outer quote d=${depth}`)
+
+    for (const [tag, raw, keepTail] of [
+      ['afterNum', afterNum, ', 42'],
+      ['afterBool', afterBool, ', true'],
+      ['afterStr', afterStr, ', "next"'],
+    ] as const) {
+      const out = redactCredentials(raw)
+      assert.equal(out.includes(secret), false, `${tag} d=${depth}`)
+      let v: unknown = out
+      for (let d = 0; d < depth; d++) v = JSON.parse(v as string)
+      assert.equal(v, `{"a":"Authorization: OAuth [REDACTED]"${keepTail}`, `${tag} d=${depth}`)
+    }
+
+    const unclosedOut = redactCredentials(unclosedObj)
+    assert.equal(unclosedOut.includes(secret), false, `unclosed container d=${depth}`)
+    let uv: unknown = unclosedOut
+    for (let d = 0; d < depth; d++) uv = JSON.parse(uv as string)
+    assert.equal((uv as { keep: string }).keep, 'ok', `unclosed container kept sibling d=${depth}`)
+  }
+
+  // Reverse: depth-1 `\"` forms keep exact existing behavior.
+  assert.equal(
+    redactCredentials(String.raw`Authorization=\"OAuth sig=SIGSECRET\"`),
+    String.raw`Authorization=\"[REDACTED]\"`,
+  )
+  assert.equal(redactCredentials(String.raw`api_key=\"KEYSECRET\"`), String.raw`api_key=\"[REDACTED]\"`)
+
+  // Reverse: even-backslash runs (`\\"`, `\\\\"`) preserve recorded HEAD baseline outputs verbatim.
+  for (const [input, expected] of [
+    [String.raw`api_key=\\"KEYSECRET\\"`, String.raw`api_key=[REDACTED]"KEYSECRET\\"`],
+    [String.raw`{"api_key":\\"KEYSECRET\\"}`, String.raw`{"api_key":"[REDACTED]""KEYSECRET\\"}`],
+    [String.raw`api_key=\\\\"KEYSECRET\\\\"`, String.raw`api_key=[REDACTED]"KEYSECRET\\\\"`],
+    [String.raw`password=\\"PWSECRET\\"`, String.raw`password=[REDACTED]"PWSECRET\\"`],
+    [String.raw`Authorization=\\"Basic dXNlcjpwYXNz\\"`, String.raw`Authorization=[REDACTED]"Basic dXNlcjpwYXNz\\"`],
+    [String.raw`{"path":"C:\\","api_key":"KEYSECRET"}`, String.raw`{"path":"C:\\","api_key":"[REDACTED]"}`],
+  ] as const) {
+    assert.equal(redactCredentials(input), expected, input)
+  }
+
+  // Exhaustive 0..8 backslash-run sweep before key quote across Authorization, api_key, password:
+  // r=0 closes an empty quoted string (`"KEY="`), while r=1..8 (both odd and even) must redact cleanly.
+  const sweepSecret = 'SWEEP_SECRET_42'
+  for (const key of ['Authorization', 'api_key', 'password']) {
+    for (let r = 0; r <= 8; r++) {
+      const prefix = '\\'.repeat(r)
+      for (const closed of [false, true]) {
+        const input = `${prefix}"${key}="${sweepSecret}${closed ? '"' : ''}`
+        const out = redactCredentials(input)
+        if (r === 0) {
+          assert.equal(out, input, `r=0 empty string baseline key=${key} closed=${closed}`)
+        } else {
+          assert.equal(out, `${prefix}"${key}="[REDACTED]"`, `key=${key} run=${r} closed=${closed}`)
+          if ((r & 1) === 0) {
+            const splitAt = r + 5
+            const chunkOut = redactParts([input.slice(0, splitAt), input.slice(splitAt)])
+              .map((p) => p.text)
+              .join('')
+            assert.equal(chunkOut.includes(sweepSecret), false, `chunk key=${key} run=${r} closed=${closed}`)
+            const escValInput = `${prefix}"${key}=\\"${sweepSecret}\\"`
+            assert.equal(
+              redactCredentials(escValInput),
+              `${prefix}"${key}=\\"[REDACTED]\\"`,
+              `escVal key=${key} run=${r}`,
+            )
+          }
+        }
+      }
+    }
+  }
+
+  // Alphanumeric token immediately before `\\\"key="` must not downgrade `\\\"` into an unescaped enclosing `"`.
+  const alphaBeforeTriple = `x-api-key=\tC:\\\\CANARY1\\\\\\"client_secret=",CANARY1=${sweepSecret}`
+  assert.equal(redactCredentials(alphaBeforeTriple).includes(sweepSecret), false, alphaBeforeTriple)
+
+  // Lone backslash before separator and trailing lone backslash in BARE keep exact HEAD behavior.
+  assert.equal(redactCredentials(String.raw`api_key\=${sweepSecret}`), String.raw`api_key\=[REDACTED]`)
+  assert.equal(redactCredentials(String.raw`password\: ${sweepSecret}`), String.raw`password\: [REDACTED]`)
+  assert.equal(
+    redactCredentials(String.raw`C:\Users\dev && password\=${sweepSecret}`),
+    String.raw`C:\Users\dev && password\=[REDACTED]`,
+  )
+  assert.equal(redactCredentials(`Bearer ${sweepSecret}\\`), 'Bearer [REDACTED]')
+  assert.equal(redactCredentials(`Bearer ${sweepSecret}\\ next`), 'Bearer [REDACTED] next')
+
+  // Cross-chunk depth-2/3 escaped values and custom-callback diffSpans on depth-2/3 quoted replacements.
+  for (const parts of [
+    [String.raw`export api_key=\\\"SEC`, String.raw`RET999\\\"`],
+    [String.raw`export api_key=\\\\\\\"SEC`, String.raw`RET999\\\\\\\"`],
+    [String.raw`"{\"api_key\": \"SEC`, String.raw`RET999\"}"`],
+  ]) {
+    const out = redactParts(parts).map((p) => p.text).join('')
+    assert.equal(out.includes('SECRET999'), false, JSON.stringify(parts))
+  }
+  const d2Container = JSON.stringify(JSON.stringify({ api_key: { nested: secret }, keep: 'ok' }))
+  const d3Container = JSON.stringify(JSON.stringify(JSON.stringify({ api_key: { nested: secret }, keep: 'ok' })))
+  assert.ok(diffSpans(d2Container, redactCredentials(d2Container)) !== null)
+  assert.ok(diffSpans(d3Container, redactCredentials(d3Container)) !== null)
+})
+
+test('P0-6: depth 2-4 nested credential keys, same/shallower-depth containers, and split backslash runs redact without regression', () => {
+  const s = 'NESTED_SECRET_77'
+
+  // Bare nested credential key names (including schemes, containers, spaces around `=`/`:`, and depth-3/chains).
+  for (const [input, expected] of [
+    [`"{\\\\\\"api_key\\\\\\": x-api-key: ${s}}"`, `"{\\\\\\"api_key\\\\\\": x-api-key: [REDACTED]}"`],
+    [`"{\\\\\\"password\\\\\\": Authorization: ${s}}"`, `"{\\\\\\"password\\\\\\": Authorization: [REDACTED]}"`],
+    [`"{\\\\\\"api_key\\\\\\": api_key = ${s}}"`, `"{\\\\\\"api_key\\\\\\": api_key = [REDACTED]}"`],
+    [`"{\\\\\\"api_key\\\\\\": x-api-key:Bearer ${s}}"`, `"{\\\\\\"api_key\\\\\\": x-api-key:Bearer [REDACTED]}"`],
+    [`"{\\\\\\"api_key\\\\\\": x-api-key:Basic ${s}}"`, `"{\\\\\\"api_key\\\\\\": x-api-key:Basic [REDACTED]}"`],
+    [
+      `"{\\\\\\"api_key\\\\\\": x-api-key:OAuth sig=${s}}"`,
+      `"{\\\\\\"api_key\\\\\\": x-api-key:OAuth [REDACTED]}"`,
+    ],
+    [
+      `"{\\\\\\"api_key\\\\\\": x-api-key:{"inner":"${s}"}}"`,
+      `"{\\\\\\"api_key\\\\\\": x-api-key:[REDACTED]}"`,
+    ],
+    [
+      `"{\\\\\\"api_key\\\\\\": Authorization: Digest a=1, response=${s}}"`,
+      `"{\\\\\\"api_key\\\\\\": Authorization: Digest [REDACTED]"`,
+    ],
+    [
+      `"{\\\\\\"api_key\\\\\\": password: x-api-key: ${s}}"`,
+      `"{\\\\\\"api_key\\\\\\": password: x-api-key: [REDACTED]}"`,
+    ],
+    [
+      `"{\\\\\\\\\\\\\\"api_key\\\\\\\\\\\\\\": x-api-key: ${s}}"`,
+      `"{\\\\\\\\\\\\\\"api_key\\\\\\\\\\\\\\": x-api-key: [REDACTED]}"`,
+    ],
+  ] as const) {
+    const out = redactCredentials(input)
+    assert.equal(out, expected, input)
+    assert.equal(redactCredentials(out), out, `idempotent: ${input}`)
+  }
+
+  // Quoted nested credential keys after depth-2 outer keys (both collectNamedSpans & collectParameterizedSpans).
+  for (const input of [
+    `"{\\\\\\"api_key\\\\\\": \\"x-api-key\\": \\"${s}\\"}"`,
+    `"{\\\\\\"api_key\\\\\\": "x-api-key": "${s}"}"`,
+    `"{\\\\\\"Authorization\\\\\\": \\"x-api-key\\": \\"${s}\\"}"`,
+    `"{\\\\\\"api_key\\\\\\": \\\\\\"x-api-key\\\\\\": \\\\\\"${s}\\\\\\"}"`,
+  ]) {
+    const out = redactCredentials(input)
+    assert.equal(out.includes(s), false, `${input} -> ${out}`)
+    assert.ok(out.includes('x-api-key'), `${input} -> ${out}`)
+  }
+
+  // Chunked splits across nested key name, separator, and value.
+  for (const parts of [
+    [`"{\\\\\\"api_key\\\\\\": x`, `-api-key: ${s}}"`],
+    [`"{\\\\\\"api_key\\\\\\": x-api-key: `, `${s}}"`],
+    [`"{\\\\\\"api_key\\\\\\": \\"x-api-key\\"`, `: \\"${s}\\"}"`],
+    [`"{\\\\\\"Authorization\\\\\\": \\"x-api-key\\": `, `\\"${s}\\"}"`],
+  ]) {
+    const joined = redactParts(parts).map((p) => p.text).join('')
+    assert.equal(joined.includes(s), false, `${JSON.stringify(parts)} -> ${joined}`)
+  }
+
+  // Contrast / reverse: real auth schemes (`Basic`, `Api_Key`) and values that merely look like a key name without a following value still redact.
+  assert.equal(
+    redactCredentials(`"{\\\\\\"authorization\\\\\\": Basic ${s}}"`),
+    `"{\\\\\\"authorization\\\\\\": \\\\\\"Basic [REDACTED]\\\\\\"}"`,
+  )
+  assert.equal(
+    redactCredentials(`"{\\\\\\"authorization\\\\\\": Api_Key ${s}}"`),
+    `"{\\\\\\"authorization\\\\\\": \\\\\\"Api_Key [REDACTED]\\\\\\"}"`,
+  )
+  assert.equal(
+    redactCredentials('{"api_key": "password", "keep": "ok"}'),
+    '{"api_key": "[REDACTED]", "keep": "ok"}',
+  )
+  assert.equal(redactCredentials('api_key: password'), 'api_key: [REDACTED]')
+  assert.equal(redactCredentials('api_key: password:'), 'api_key: [REDACTED]')
+
+  // Finding #1 (rework): quoted value whose body begins with `credential-key + sep + {` or `[`
+  // with inner quotes at the SAME depth or SHALLOWER depth must not swallow the inner key name
+  // and leave the inner container/secret exposed. Covers api_key / password / Authorization x : / = x depths 2..4.
+  const bs = (n: number) => '\\'.repeat(n)
+  for (const outerKey of ['api_key', 'password', 'Authorization']) {
+    for (const outerSep of [': ', ' = ']) {
+      for (const depth of [2, 3, 4]) {
+        const k = (1 << depth) - 1
+        const q = `${bs(k)}"`
+        const shallowerQ = `${bs((1 << (depth - 1)) - 1)}"`
+        for (const variant of [
+          `"{${q}${outerKey}${q}${outerSep}${q}x-api-key:{${q}inner${q}:${q}${s}${q}}}"`,
+          `"{${outerKey}${outerSep}${q}x-api-key:{${q}inner${q}:${q}${s}${q}}${shallowerQ}}"`,
+          `"{${outerKey}${outerSep}${q}x-api-key:[${q}${s}${q}]}"`,
+          `"{${outerKey}${outerSep}${q}x-api-key:{${shallowerQ}inner${shallowerQ}:${shallowerQ}${s}${shallowerQ}}}"`,
+          `"{${outerKey}${outerSep}${q}x-api-key:[${shallowerQ}${s}${shallowerQ}]}"`,
+          `"{${outerKey}${outerSep}${q}x-api-key:${q}${s}${q}${q}}"`,
+        ]) {
+          const out = redactCredentials(variant)
+          assert.equal(out.includes(s), false, `${outerKey}${outerSep}d=${depth}: ${out}`)
+          assert.equal(redactCredentials(out), out, `idempotent ${outerKey}${outerSep}d=${depth}`)
+        }
+      }
+    }
+  }
+  // Exact probe22b shapes (pre-escaped inner quotes stringified twice & raw same-depth depth-2).
+  for (const probe22bShape of [
+    JSON.stringify(JSON.stringify(`{api_key: \\"x-api-key:{\\"inner\\":\\"${s}\\"}"}`)),
+    `"{\\\\\\\"api_key\\\\\\\": \\\\\\\"x-api-key:{\\\\\\\"inner\\\\\\\":\\\\\\\"${s}\\\\\\\"}"`,
+  ]) {
+    const out = redactCredentials(probe22bShape)
+    assert.equal(out.includes(s), false, `${probe22bShape} -> ${out}`)
+  }
+  // False-positive contrast: ordinary quoted values that end cleanly before whitespace or `}` stay intact.
+  assert.equal(redactCredentials('api_key="x-api-key:" next_word'), 'api_key="[REDACTED]" next_word')
+  assert.equal(redactCredentials('api_key="x-api-key:{" next_word'), 'api_key="[REDACTED]" next_word')
+  assert.equal(redactCredentials('{"api_key": "x-api-key:{"}'), '{"api_key": "[REDACTED]"}')
+  assert.equal(redactCredentials(`{"api_key": "x-api-key: ${s}"}`), '{"api_key": "[REDACTED]"}')
+
+  // Finding #2 (rework): splitting a 3-backslash run (`\\\`) inside a depth-1 OAuth/Digest
+  // value as 1+2, 2+1, or 3+0 must yield identical redaction across all three `afterBreak` modes,
+  // `custom` callbacks, and `keys`.
+  const splitOAuth = JSON.stringify(
+    JSON.stringify({ headers: { Authorization: `OAuth oauth_signature="${s}"` }, keep: 'ok' }),
+  )
+  const splitDigest = JSON.stringify(
+    JSON.stringify({ headers: { Authorization: `Digest realm="r", response="${s}"` }, keep: 'ok' }),
+  )
+  const oauthCut = splitOAuth.indexOf('\\\\"', splitOAuth.indexOf('oauth_signature'))
+  const digestCut = splitDigest.indexOf('\\\\"', splitDigest.indexOf('response'))
+  for (const [label, src, cut] of [
+    ['OAuth', splitOAuth, oauthCut],
+    ['Digest', splitDigest, digestCut],
+  ] as const) {
+    const expected = redactCredentials(src)
+    for (const [splitName, idx] of [
+      ['1+2', cut + 1],
+      ['2+1', cut + 2],
+      ['3+0', cut + 3],
+    ] as const) {
+      const parts = [src.slice(0, idx), src.slice(idx)]
+      for (const afterBreak of [undefined, [false], [true]] as const) {
+        const joined = redactParts(parts, { afterBreak }).map((p) => p.text).join('')
+        assert.equal(joined, expected, `${label} ${splitName} ab=${JSON.stringify(afterBreak)}`)
+        assert.equal(joined.includes(s), false, `${label} ${splitName} leaked`)
+      }
+      const customOut = redactParts(parts, {
+        custom: (t) => t.replaceAll(s, '[R]'),
+        afterBreak: [false],
+      })
+        .map((p) => p.text)
+        .join('')
+      assert.equal(customOut.includes(s), false, `${label} ${splitName} custom leaked`)
+      const keysOut = redactParts(parts, { keys: [s], afterBreak: [false] })
+        .map((p) => p.text)
+        .join('')
+      assert.equal(keysOut.includes(s), false, `${label} ${splitName} keys leaked`)
+    }
+  }
 })
