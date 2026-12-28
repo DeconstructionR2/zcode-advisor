@@ -1,23 +1,14 @@
 import { execFile, spawn } from 'node:child_process'
-import { lstatSync, readFileSync, realpathSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
-import { connectWorkspace, launch, platformGate, program, programs, type Snapshot } from './launch.ts'
-import { descriptor } from './loader.ts'
+import { connectWorkspace, launch, platformGate, programs, type Snapshot } from './launch.ts'
+import { descriptor, program, trustedFile } from './loader.ts'
 import { snapshot, validInstall } from './procfs.ts'
 
 const windows = process.platform === 'win32'
-
-function trustedFile(path: string) {
-  try {
-    const real = realpathSync.native(path)
-    return lstatSync(path).isFile() && (windows ? real.toLowerCase() === path.toLowerCase() : real === path)
-  } catch {
-    return false
-  }
-}
 
 function trustedInstall(path: string) {
   return trustedFile(path) && validInstall(path)

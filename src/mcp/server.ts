@@ -18,6 +18,7 @@ import { description } from '../core/prompts.ts'
 import { debug } from '../core/debug.ts'
 import { Store, sessionId } from '../core/state-ledger.ts'
 import { MAX_MCP_TIMEOUT_MS } from '../core/types.ts'
+import { version } from '../core/version.ts'
 
 const advisor = {
   name: 'advisor',
@@ -34,7 +35,7 @@ const advisor = {
 }
 const shutdown = new AbortController()
 const server = new Server(
-  { name: 'zcode-advisor', version: '0.3.0' },
+  { name: 'zcode-advisor', version },
   { capabilities: { tools: {}, resources: {} } },
 )
 const engine: Engine = { store: new Store() }

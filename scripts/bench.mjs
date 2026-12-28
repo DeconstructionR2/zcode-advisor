@@ -9,6 +9,8 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 
 if (process.platform !== 'win32') throw Error('The hook relay benchmark requires Windows')
+// It measures the checkout's dist/; a private output root would leave that stale.
+if (process.env.ZCODE_ADVISOR_DIST) throw Error('Unset ZCODE_ADVISOR_DIST: the benchmark measures dist/ in the checkout')
 const root = fileURLToPath(new URL('../', import.meta.url))
 const exe = join(root, 'dist', 'relay.exe')
 const mcp = join(root, 'dist', 'server.mjs')

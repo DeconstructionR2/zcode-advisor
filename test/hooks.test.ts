@@ -15,7 +15,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { createServer } from 'node:http'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
@@ -53,6 +53,7 @@ import { dispatch, failureSignature, toolName } from '../src/hooks/dispatch.ts'
 import { parseEvent } from '../src/hooks/events.ts'
 import { bind, consume, resolveSubagentBinding } from '../src/hooks/binding.ts'
 import type { Selection } from '../src/core/types.ts'
+import { built } from './built.ts'
 
 function setup(t: TestContext, mode: Selection['mode'] = 'tool') {
   const dir = mkdtempSync(join(tmpdir(), 'advisor-'))
@@ -1896,8 +1897,8 @@ test('consecutive zero-step upstream failures hit a bounded circuit breaker with
 })
 
 test('CLI hook fails open on runtime storage errors while keeping strict session mismatch rejection', () => {
-  const hookScript = resolve('dist/hook.mjs')
-  assert.ok(existsSync(hookScript), 'Run `npm run build` before `npm test` (missing dist/hook.mjs)')
+  const hookScript = built('hook.mjs')
+  assert.ok(existsSync(hookScript), `Run \`npm run build\` before \`npm test\` (missing ${hookScript})`)
   const baseEnv = {
     PATH: process.env.PATH!,
     SystemRoot: process.env.SystemRoot ?? '',

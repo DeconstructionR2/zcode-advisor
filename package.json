@@ -10,20 +10,24 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "node scripts/build.mjs",
+    "pretest": "npm run build",
     "test": "node --disable-warning=ExperimentalWarning --experimental-strip-types --test --test-concurrency=1 test/*.test.ts",
-    "bench": "node scripts/bench.mjs"
+    "pretest:coverage": "npm run build",
+    "test:coverage": "node --disable-warning=ExperimentalWarning --experimental-strip-types --experimental-test-coverage --test-coverage-include=\"src/**\" --test-coverage-include=\"widget/**\" --test --test-concurrency=1 test/*.test.ts",
+    "bench": "node scripts/bench.mjs",
+    "version": "node scripts/sync-version.mjs"
   },
   "dependencies": {
-    "@modelcontextprotocol/ext-apps": "1.7.5",
-    "@modelcontextprotocol/sdk": "1.32.2",
-    "ipaddr.js": "2.3.0",
+    "@modelcontextprotocol/ext-apps": "2.2.0",
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "ipaddr.js": "2.5.0",
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "@types/jsdom": "27.0.0",
-    "@types/node": "22.20.8",
+    "@types/jsdom": "30.0.0",
+    "@types/node": "26.6.12",
     "esbuild": "0.28.2",
-    "jsdom": "28.1.0",
-    "typescript": "5.9.3"
+    "jsdom": "31.3.0",
+    "typescript": "7.1.2"
   }
 }

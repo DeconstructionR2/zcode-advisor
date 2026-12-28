@@ -6,6 +6,7 @@ import { dirname, isAbsolute, join, relative, sep, win32 } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { snapshot, validInstall, type Snapshot } from './procfs.ts'
+import { out } from '../scripts/output-root.mjs'
 
 // Windows and Linux install folders can have any name; macOS bundles still require ZCode.app/Contents.
 // This selects candidates, not trusted hosts: listener verification (validInstall) and the preload probe establish trust.
@@ -51,15 +52,18 @@ const VERIFY_TTL_MS = 60_000
 // lets a real ZCode take the port over soon afterwards.
 const VERIFY_REFUSED_MS = 15_000
 
-function program(root: string | undefined, ...parts: string[]) {
+// Do not resolve executable names against PATH, the package directory or the working directory.
+export function program(root: string | undefined, ...parts: string[]) {
   if (!root || !/^[a-z]:\\/i.test(root) || /[/:"<>|?*\x00-\x1f]/.test(root.slice(2))) return
   if (root.split('\\').some((part) => /[. ]$/.test(part))) return
   return win32.join(root, ...parts)
 }
 
-function trustedFile(path: string) {
+// Only Windows compares paths without regard to case.
+export function trustedFile(path: string) {
   try {
-    return lstatSync(path).isFile() && realpathSync.native(path).toLowerCase() === path.toLowerCase()
+    const real = realpathSync.native(path)
+    return lstatSync(path).isFile() && (process.platform === 'win32' ? real.toLowerCase() === path.toLowerCase() : real === path)
   } catch {
     return false
   }
@@ -334,11 +338,11 @@ export function descriptor(home: string, explicit?: string): Bridge {
 }
 export function connector(port: number, verifyPort?: VerifyPort) {
   if (!Number.isInteger(port) || port < 1024 || port > 65535) throw Error('Specify a valid loopback CDP port')
-  // Production bundles live in dist; TS tests read the built extension instead.
-  const scriptUrl = new URL(
-    import.meta.url.endsWith('.ts') ? '../dist/extension.js' : './extension.js',
-    import.meta.url,
-  )
+  // Production bundles live in dist next to the extension. TS tests read the built
+  // extension from the output root instead.
+  const scriptUrl: URL | string = import.meta.url.endsWith('.ts')
+    ? join(out, 'extension.js')
+    : new URL('./extension.js', import.meta.url)
   const script = readFileSync(scriptUrl, 'utf8')
   const endpoint = `http://127.0.0.1:${port}/json/list`
   const verify = cachedPortVerifier(port, verifyPort)

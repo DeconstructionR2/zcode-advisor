@@ -7,7 +7,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync
 import http from 'node:http'
 import https from 'node:https'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
 import { test, type TestContext } from 'node:test'
 import { saveProvider, select } from '../src/core/config.ts'
@@ -19,6 +19,7 @@ import { Store } from '../src/core/state-ledger.ts'
 import { readMain } from '../src/core/transcript-reader.ts'
 import type { Model, Provider } from '../src/core/types.ts'
 import { bridge } from '../src/mcp/bridge.ts'
+import { built } from './built.ts'
 
 const secret = 'secret-token-should-never-appear'
 const remove = (root: string) => rmSync(root, { recursive: true, force: true, maxRetries: 6 })
@@ -417,7 +418,7 @@ test(
   'hook CLI: diagnostics reach stderr only; stdout and the exit code are the same with them off',
   { timeout: 90000 },
   async (t) => {
-    assert.ok(existsSync(resolve('dist/hook.mjs')), 'Run `npm run build` before `npm test` (missing dist/hook.mjs)')
+    assert.ok(existsSync(built('hook.mjs')), `Run \`npm run build\` before \`npm test\` (missing ${built('hook.mjs')})`)
     // The advisor is the session's own model, so the final review ends as
     // "model_unavailable" before any provider is contacted.
     const model: Model = { id: 'advisor-model', contextWindow: 32000, supportsImages: false, efforts: [] }
@@ -449,7 +450,7 @@ test(
       ])
         results.push(
           await run(
-            [resolve('dist/hook.mjs')],
+            [built('hook.mjs')],
             env,
             JSON.stringify({ session_id: 'session-debug', cwd: tmpdir(), ...event }) + '\n',
           ),
@@ -486,8 +487,8 @@ test(
   { timeout: 90000 },
   async (t) => {
     assert.ok(
-      existsSync(resolve('dist/marketplace/dist/server.mjs')),
-      'Run `npm run build` before `npm test` (missing dist/marketplace)',
+      existsSync(built('marketplace', 'dist', 'server.mjs')),
+      `Run \`npm run build\` before \`npm test\` (missing ${built('marketplace', 'dist', 'server.mjs')})`,
     )
     const root = mkdtempSync(join(tmpdir(), 'advisor-debug-'))
     t.after(() => remove(root))
@@ -496,7 +497,7 @@ test(
     const bundle = join(root, 'package')
     mkdirSync(bundle)
     mkdirSync(join(root, 'data', 'bridge.json'), { recursive: true })
-    copyFileSync(resolve('dist/marketplace/dist/server.mjs'), join(bundle, 'server.mjs'))
+    copyFileSync(built('marketplace', 'dist', 'server.mjs'), join(bundle, 'server.mjs'))
     const input = [
       {
         jsonrpc: '2.0',
@@ -555,7 +556,7 @@ test(
     t.after(() => remove(root))
     // The opt-out is read inside the launcher, after the gate and the extension script.
     const result = await run(
-      [resolve('dist/marketplace/dist/standalone.mjs')],
+      [built('marketplace', 'dist', 'standalone.mjs')],
       { ...isolated(root), ZCODE_ADVISOR_COMPOSER: '0' },
       '',
     )

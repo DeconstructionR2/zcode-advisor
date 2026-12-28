@@ -9,6 +9,7 @@ import { debug } from '../core/debug.ts'
 import { MAX_RELAY_TIMEOUT_MS, type Hook } from '../core/types.ts'
 import { dispatch } from './dispatch.ts'
 import { parseEvent } from './events.ts'
+import { out } from '../../scripts/output-root.mjs'
 
 const maxFrame = 16 * 1024 * 1024
 
@@ -150,10 +151,10 @@ export async function startRelay(engine: Engine, signal: AbortSignal): Promise<v
       })
     })
     if (signal.aborted) return stop()
-    // Production bundles this module in dist/server.mjs. Also support TS tests.
-    const exe = fileURLToPath(
-      new URL(import.meta.url.endsWith('.ts') ? '../../dist/relay.exe' : './relay.exe', import.meta.url),
-    )
+    // Production bundles this module next to the relay. TS tests take it from the output root.
+    const exe = import.meta.url.endsWith('.ts')
+      ? join(out, 'relay.exe')
+      : fileURLToPath(new URL('./relay.exe', import.meta.url))
     const child = spawnSync(exe, ['--publish'], {
       windowsHide: true,
       timeout: 3000,

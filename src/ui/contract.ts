@@ -22,6 +22,8 @@ export type View = {
   }
   latestAdvice?: string
   original?: string
+  // Issued with advisor_state so the panel can poll a session-bound read resource.
+  snapshot?: string
   busy: boolean
   source?: string
   finalNotice?: string

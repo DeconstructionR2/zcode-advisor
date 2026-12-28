@@ -37,7 +37,7 @@ You only need **Node.js 22.16+** on ZCode Desktop's `PATH` (on Linux with nvm, m
 
 ### Option 2: Build from Source
 
-Requires Node.js 22.x and npm. On Windows, compiling `native/relay.c` also needs `x86_64-w64-mingw32` MinGW-w64 GCC (override with `CC` if needed); Linux needs no compiler:
+Requires Node.js 22.x and npm (running the tests needs 22.22.2 or a newer 22.x; `npm test` builds first). On Windows, compiling `native/relay.c` also needs `x86_64-w64-mingw32` MinGW-w64 GCC (override with `CC` if needed); Linux needs no compiler:
 
 ```bash
 npm ci
@@ -143,7 +143,7 @@ The sidebar and `/advisor` work completely without any widget. If you want a qui
 - **Placeholder key guard**: Rejects obvious placeholder API keys (like `sk-REPLACE-ME`, `YOUR API KEY`, `change me`, or `api-key-here`) on import and save while keeping short local gateway keys (`local`, `test`, `none`) allowed.
 - **Base URLs & proxy rules**:
   - Chat / Responses typically end in `/v1`; Anthropic / MiniMax Messages take the service root or `/anthropic` (appending `/v1/messages` automatically); Gemini defaults to `/v1beta`. Changing the URL of a provider with a saved key requires creating a new ID or deleting the old entry first.
-  - Respects `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY`; explicit loopback gateways (`127.0.0.1` / `localhost` / `[::1]`) go direct; disallowed private IPs, cloud metadata IPs, and HTTP redirects are blocked.
+  - Respects `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY`; explicit loopback gateways (`127.0.0.1` / `localhost` / `[::1]`) go direct; disallowed private IPs, cloud metadata IPs, and HTTP redirects are blocked. The proxy itself must sit on a loopback or public address: a proxy on a LAN or intranet host is rejected outright, with no fallback to a direct connection.
 - **Hook relay & debug logs**:
   - Windows uses the user-only named pipe `relay.exe` (falling back to the Node CLI if the pipe isn't ready); Linux runs hooks via the Node CLI (~80 ms/event; 5 s / 10 min timeouts). `PreToolUse` auto-allows only the `advisor` tool.
   - Set `ZCODE_ADVISOR_DEBUG=1` for identifier- and error-code-only diagnostics on `stderr` (never logs secrets, message text, or local paths).
@@ -157,6 +157,7 @@ The sidebar and `/advisor` work completely without any widget. If you want a qui
 - Master roadmap & decisions (implemented index, testing backlog, pre-release real-desktop checklist, host constraints, and rejected designs): [docs/roadmap.md](docs/roadmap.md)
 - Ecosystem review & stage records: [Review & ecosystem comparison](docs/2026-12-22-review-and-ecosystem.md), [Phase 1](docs/2026-12-23-phase1-fixes.md), [Phase 2](docs/2026-12-23-phase2-storage-resilience.md), [Phase 3](docs/2026-12-23-phase3-context-concurrency.md), [D1 subagent implementation](docs/2026-12-23-decisions-and-d1-subagent.md), and [Round 3 review backlog](docs/2026-12-23-round3-review-backlog.md).
 - Earlier audit logs (`2026-12-16` to `2026-12-17`) were archived during cleanup and remain accessible via `git show da10583:docs/<filename>`.
+- Handoff record for the engineering tuning (dependency upgrades, single version source, build and test gates, CI): [2026-12-27-engineering-tuning-handoff.md](docs/2026-12-27-engineering-tuning-handoff.md) (in Chinese).
 
 ---
 

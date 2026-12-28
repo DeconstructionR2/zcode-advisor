@@ -7,15 +7,15 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { createConnection, Server, Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { saveProvider, select } from '../src/core/config.ts'
 import type { Engine } from '../src/core/consultation.ts'
 import { Store } from '../src/core/state-ledger.ts'
 import { MAX_RELAY_TIMEOUT_MS } from '../src/core/types.ts'
 import { startRelay } from '../src/hooks/relay.ts'
+import { built } from './built.ts'
 
-const exe = fileURLToPath(new URL('../dist/relay.exe', import.meta.url))
+const exe = built('relay.exe')
 const skip =
   process.platform !== 'win32' || !existsSync(exe) || !existsSync(join(dirname(exe), 'hook.mjs'))
     ? 'Requires a Windows production build'

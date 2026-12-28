@@ -1,8 +1,8 @@
 import type { SpawnOptions } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { realpathSync } from 'node:fs'
-import { dirname, win32 } from 'node:path'
-import { attach, type descriptor, pageSocket } from './loader.ts'
+import { dirname } from 'node:path'
+import { attach, type descriptor, pageSocket, program } from './loader.ts'
 import type { Snapshot } from './procfs.ts'
 
 export type { Snapshot }
@@ -53,13 +53,6 @@ type Runtime = {
   wait: (ms: number) => Promise<void>
   now: () => number
   report: (text: string) => void
-}
-
-// Do not resolve executable names against PATH, the package directory or the working directory.
-export function program(root: string | undefined, ...parts: string[]) {
-  if (!root || !/^[a-z]:\\/i.test(root) || /[/:"<>|?*\x00-\x1f]/.test(root.slice(2))) return
-  if (root.split('\\').some((part) => /[. ]$/.test(part))) return
-  return win32.join(root, ...parts)
 }
 
 // Linux packages keep the Desktop under /opt and link the same binary into the system path.
