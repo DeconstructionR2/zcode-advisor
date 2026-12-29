@@ -109,6 +109,10 @@ const namedCoreHead = new RegExp(
 )
 const exactCredentialKeyRe = new RegExp(String.raw`^(?:${KEYS})$`, 'i')
 const nestedKeyHeadAt = new RegExp(String.raw`(?:${KEYS})(?<close>${CLOSE_QUOTE})[ \t]*[:=][ \t]*`, 'iy')
+const nestedAuthHeadAt = new RegExp(
+  String.raw`(?:(?:\\{1,15})?["'])?(?:${AUTH_KEYS})(?<close>${CLOSE_QUOTE})[ \t]*[:=]`,
+  'iy',
+)
 const trailingAuthSchemeRe = new RegExp(String.raw`^(?:${AUTH})[ \t]+$`, 'i')
 const unclosedAt = new RegExp(UNCLOSED, 'y')
 const parameterizedSchemeAt = new RegExp(String.raw`(?<scheme>${PARAMETERIZED})(?<ws>\s*)`, 'iy')
@@ -521,6 +525,17 @@ function nestedQuotedCredentialDeferPos(
   return -1
 }
 
+const PARAM_KEY_CHAR_RE = /[\w.-]/
+const PARAM_KEY_LEAD_RE = /[\s,]/
+
+export function opensParameterValueBefore(text: string, valStart: number, end: number): boolean {
+  if (end <= valStart || text[end - 1] !== '=') return false
+  let j = end - 2
+  while (j >= valStart && PARAM_KEY_CHAR_RE.test(text[j]!)) j--
+  if (j === end - 2) return false
+  return j < valStart || PARAM_KEY_LEAD_RE.test(text[j]!)
+}
+
 function isClosedEnclosingDouble(
   text: string,
   valStart: number,
@@ -531,7 +546,7 @@ function isClosedEnclosingDouble(
   if (isJsonValueBoundaryAfter(text, end + 1, 0, boundaries)) return true
   // An unescaped quote immediately after `key=` inside a non-JSON line opens a
   // parameter value (e.g. `realm=" x", response="..."`), not the outer string.
-  if (/(?:^|[\s,])[\w.-]+=$/.test(text.slice(valStart, end))) return false
+  if (opensParameterValueBefore(text, valStart, end)) return false
   const next = text[end + 1]
   if (next === undefined || boundaries?.has(end + 1) || next === '\r' || next === '\n' || next === ')') return true
   if (next === ' ' || next === '\t') {
@@ -904,15 +919,215 @@ function resolveSingleHeadOpen(
   return { headStart: matchIndex, open: '' }
 }
 
+const SIBLING_HEADER_OR_YAML_KEY_RE = /^[A-Za-z_][A-Za-z0-9_.-]*[ \t]*:(?:[ \t]|$)/
+
+function indentWidth(text: string, start: number, limit: number): { width: number; content: number } {
+  let i = start
+  let width = 0
+  while (i < limit) {
+    const ch = text[i]
+    if (ch === ' ') width += 1
+    else if (ch === '\t') width += 4
+    else break
+    i++
+  }
+  return { width, content: i }
+}
+
+function createLineIndentTracker(text: string, boundaries?: ReadonlySet<number>) {
+  let cursor = 0
+  let lineStart = 0
+  let cachedWidth = -1
+  let cachedContent = -1
+  return (pos: number): number => {
+    if (pos < lineStart) {
+      let ls = pos
+      while (ls > 0 && !boundaries?.has(ls) && text[ls - 1] !== '\n' && text[ls - 1] !== '\r') ls--
+      return indentWidth(text, ls, pos).width
+    }
+    while (cursor < pos) {
+      if (boundaries?.has(cursor)) {
+        lineStart = cursor
+        cachedWidth = -1
+      }
+      const ch = text[cursor]!
+      if (ch === '\n' || ch === '\r') {
+        lineStart = cursor + 1
+        cachedWidth = -1
+      }
+      cursor++
+    }
+    if (boundaries?.has(cursor)) {
+      lineStart = cursor
+      cachedWidth = -1
+    }
+    if (cachedWidth < 0) {
+      const { width, content } = indentWidth(text, lineStart, text.length)
+      cachedWidth = width
+      cachedContent = content
+    }
+    return cachedContent <= pos ? cachedWidth : indentWidth(text, lineStart, pos).width
+  }
+}
+
+function isEnclosingDoubleClosedOnLine1(
+  text: string,
+  valStart: number,
+  firstEnd: number,
+  slashCount: number,
+): boolean {
+  let i = valStart
+  const step = slashCount + 1
+  while (i < firstEnd) {
+    const qEnd = scanQuotedEnd(text, i, '"', slashCount, firstEnd)
+    if (qEnd >= firstEnd || !matchesClosingQuoteAt(text, qEnd, '"', slashCount)) return false
+    if (/(?:^|[\s,])[\w.-]+=$/.test(text.slice(i, qEnd))) {
+      const pairEnd = scanQuotedEnd(text, qEnd + step, '"', slashCount, firstEnd)
+      if (pairEnd < firstEnd && matchesClosingQuoteAt(text, pairEnd, '"', slashCount)) {
+        i = pairEnd + step
+        continue
+      }
+      return false
+    }
+    return true
+  }
+  return false
+}
+
+function scanFoldedLine(
+  text: string,
+  from: number,
+  limit: number,
+  enclosing: { quote: '"' | "'"; slashCount: number } | null,
+  outerJsonSlashCount: number,
+  boundaries?: ReadonlySet<number>,
+): { end: number; closed: boolean } {
+  const eol = lineEnd(text, from, limit)
+  if (!enclosing) {
+    if (outerJsonSlashCount >= 0) {
+      let i = from
+      while (i < eol) {
+        const qEnd = scanQuotedEnd(text, i, '"', outerJsonSlashCount, eol, boundaries)
+        if (qEnd >= eol) break
+        if (outerJsonSlashCount === 0 && text[qEnd] === '"' && /(?:^|[\s,])[\w.-]+=$/.test(text.slice(i, qEnd))) {
+          const pairEnd = scanQuotedEnd(text, qEnd + 1, '"', 0, eol, boundaries)
+          if (pairEnd < eol && text[pairEnd] === '"') {
+            i = pairEnd + 1
+            continue
+          }
+          break
+        }
+        if (
+          matchesClosingQuoteAt(text, qEnd, '"', outerJsonSlashCount) &&
+          isJsonValueBoundaryAfter(text, qEnd + outerJsonSlashCount + 1, outerJsonSlashCount, boundaries)
+        ) {
+          return { end: qEnd, closed: true }
+        }
+        i = matchesClosingQuoteAt(text, qEnd, '"', outerJsonSlashCount) ? qEnd + outerJsonSlashCount + 1 : qEnd + 1
+      }
+    }
+    return { end: eol, closed: false }
+  }
+  const { quote, slashCount } = enclosing
+  if (slashCount > 0) {
+    const qEnd = scanQuotedEnd(text, from, quote, slashCount, eol, boundaries)
+    if (
+      matchesClosingQuoteAt(text, qEnd, quote, slashCount) &&
+      (quote === "'" || isJsonValueBoundaryAfter(text, qEnd + slashCount + 1, slashCount, boundaries))
+    ) {
+      return { end: qEnd, closed: true }
+    }
+    return { end: eol, closed: false }
+  }
+  if (quote === "'") {
+    const qEnd = scanQuotedEnd(text, from, "'", 0, eol, boundaries)
+    if (qEnd < eol && text[qEnd] === "'") return { end: qEnd, closed: true }
+    return { end: eol, closed: false }
+  }
+  let i = from
+  while (i < eol) {
+    const qEnd = scanQuotedEnd(text, i, '"', 0, eol, boundaries)
+    if (qEnd >= eol || text[qEnd] !== '"') break
+    if (/(?:^|[\s,])[\w.-]+=$/.test(text.slice(i, qEnd))) {
+      const pairEnd = scanQuotedEnd(text, qEnd + 1, '"', 0, eol, boundaries)
+      if (pairEnd < eol && text[pairEnd] === '"') {
+        i = pairEnd + 1
+        continue
+      }
+      break
+    }
+    if (isClosedEnclosingDouble(text, from, qEnd, boundaries)) {
+      return { end: qEnd, closed: true }
+    }
+    i = qEnd + 1
+  }
+  return { end: eol, closed: false }
+}
+
+// Extend a parameterized Authorization header span across RFC-folded continuation
+// lines starting with space or tab (` ` / `\t`), stopping at blank lines,
+// whitespace-only lines, unindented lines, sibling `Key:` header lines at
+// `indent <= keyIndent`, enclosing closing quotes, or `limit` (which enforces
+// both `afterBreak` image barriers in `nlText` and single-chunk truncation in
+// `compactText` under Plan B).
+function foldedHeaderEnd(
+  text: string,
+  firstLineEnd: number,
+  limit: number,
+  enclosing: { quote: '"' | "'"; slashCount: number } | null,
+  outerJsonSlashCount: number,
+  keyIndent: number,
+  boundaries?: ReadonlySet<number>,
+): number {
+  let end = firstLineEnd
+  while (end < limit) {
+    let nextLine = end
+    if (text[nextLine] === '\r') {
+      nextLine++
+      if (nextLine < limit && text[nextLine] === '\n') nextLine++
+    } else if (text[nextLine] === '\n') {
+      nextLine++
+    } else {
+      break
+    }
+    if (nextLine >= limit) break
+    const firstCh = text[nextLine]
+    if (firstCh !== ' ' && firstCh !== '\t') break
+    const { width: indent, content } = indentWidth(text, nextLine, limit)
+    if (content >= limit || text[content] === '\r' || text[content] === '\n') break
+    // Stop unconditionally before an indented line that opens another Authorization-family
+    // header so the main loop scans the inner header (and any cross-line scheme value) itself.
+    const nestedAuth = matchSticky(nestedAuthHeadAt, text, content)
+    if (nestedAuth && content + nestedAuth[0].length <= limit && validCloseQuote(nestedAuth.groups?.close ?? '').valid) {
+      break
+    }
+    // When the header key itself is indented (e.g. `\tAuthorization: ...`), allow
+    // same-width/narrower folded continuations (`\tresponse="..."`), while stopping
+    // on a sibling `Key: value` header or YAML mapping key at `indent <= keyIndent`.
+    if (keyIndent > 0 && indent <= keyIndent) {
+      const nextEol = lineEnd(text, content, limit)
+      if (SIBLING_HEADER_OR_YAML_KEY_RE.test(text.slice(content, Math.min(nextEol, content + 64)))) {
+        break
+      }
+    }
+    const res = scanFoldedLine(text, content, limit, enclosing, outerJsonSlashCount, boundaries)
+    end = res.end
+    if (res.closed) break
+  }
+  return end
+}
+
 function collectParameterizedSpans(
   text: string,
   boundaries?: ReadonlySet<number>,
   sortedBoundaries?: readonly number[],
+  nlBreakStarts?: readonly number[],
 ): RedactSpan[] {
   const pattern = boundaries ? digestCoreHead : digestHead
   pattern.lastIndex = 0
   const spans: RedactSpan[] = []
   const tracker = createQuoteTracker(text, boundaries)
+  const lineIndentAt = createLineIndentTracker(text, boundaries)
   const advState = { maxConsumedEnd: 0 }
   for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
     const groups = match.groups!
@@ -1020,6 +1235,7 @@ function collectParameterizedSpans(
     if (wsLen === 0 && !(boundaries && boundaries.has(schemeEnd))) continue
     const valStart = schemeEnd
     const maxLineEnd = sortedBoundaries ? chunkEndAt(sortedBoundaries, valStart, text.length) : text.length
+    const foldLimit = nlBreakStarts ? chunkEndAt(nlBreakStarts, valStart, maxLineEnd) : maxLineEnd
     let valEnd = -1
     if (enclosingInfo) {
       const { quote, slashCount } = enclosingInfo
@@ -1073,9 +1289,31 @@ function collectParameterizedSpans(
         }
       }
     }
-    if (valEnd < 0 || valEnd > maxLineEnd) valEnd = lineEnd(text, valStart, maxLineEnd)
+    if (valEnd < 0 || valEnd > maxLineEnd) {
+      const firstEnd = lineEnd(text, valStart, foldLimit)
+      const doubleClosedOnLine1 =
+        enclosingInfo !== null &&
+        enclosingInfo.quote === '"' &&
+        isEnclosingDoubleClosedOnLine1(text, valStart, firstEnd, enclosingInfo.slashCount)
+      if (doubleClosedOnLine1) {
+        valEnd = firstEnd
+      } else {
+        const outerJsonSlashCount =
+          !enclosingInfo && tracker.activeLevels.length > 0
+            ? tracker.activeLevels[tracker.activeLevels.length - 1]!
+            : -1
+        valEnd = foldedHeaderEnd(
+          text,
+          firstEnd,
+          foldLimit,
+          enclosingInfo,
+          outerJsonSlashCount,
+          lineIndentAt(headStart),
+          boundaries,
+        )
+      }
+    }
     if (valEnd <= valStart) continue
-    void headStart
     spans.push({ start: valStart, end: valEnd, replacement: '[REDACTED]' })
     advancePattern(pattern, match.index, valEnd, text.length, sortedBoundaries, advState)
   }
@@ -2223,6 +2461,7 @@ function collectBuiltinSpans(
   text: string,
   boundaries?: ReadonlySet<number>,
   sortedBoundaries?: readonly number[],
+  nlBreakStarts?: readonly number[],
 ): RedactSpan[] {
   if (!text) return []
   return [
@@ -2230,7 +2469,7 @@ function collectBuiltinSpans(
     ...collectJsonBinarySpans(text),
     ...collectEscapedJsonBinarySpans(text),
     ...collectPemSpans(text),
-    ...collectParameterizedSpans(text, boundaries, sortedBoundaries),
+    ...collectParameterizedSpans(text, boundaries, sortedBoundaries, nlBreakStarts),
     ...collectNamedSpans(text, boundaries, sortedBoundaries),
     ...collectBearerSpans(text, boundaries, sortedBoundaries),
     ...collectUserinfoSpans(text, boundaries, sortedBoundaries),
@@ -2547,25 +2786,51 @@ function customCompactFallbackSpans(
   return out
 }
 
+// Explicit `afterBreak` length contract (only `n` and `n - 1` are supported):
+// - `afterBreak.length === partCount` (`n`): `afterBreak[k]` marks an image barrier immediately before `parts[k]` (as in `redactMessageSlots`);
+// - `afterBreak.length === partCount - 1` (`n - 1`): `afterBreak[k - 1]` marks an image barrier between `parts[k - 1]` and `parts[k]` (§5.3).
+// Any other length is unsupported and treated as no barrier.
+function isBreakBefore(k: number, partCount: number, afterBreak?: readonly boolean[]): boolean {
+  if (k <= 0 || k >= partCount || !afterBreak) return false
+  if (afterBreak.length === partCount - 1) return afterBreak[k - 1] === true
+  if (afterBreak.length === partCount) return afterBreak[k] === true
+  return false
+}
+
+function nlJoinSeparator(prev: string): string {
+  return prev.endsWith('\n') || prev.endsWith('\r') ? '' : '\n'
+}
+
 function buildPartCoords(texts: readonly string[]): {
   nlText: string
   compactText: string
   slotStart: number[]
   slotEnd: number[]
   compactToNl: Int32Array
+  compactLen: number
 } {
   const slotStart = new Array<number>(texts.length)
   const slotEnd = new Array<number>(texts.length)
+  const nlChunks = new Array<string>(texts.length > 0 ? texts.length * 2 - 1 : 0)
   let nlPos = 0
   let compactLen = 0
   for (let k = 0; k < texts.length; k++) {
-    const len = texts[k]!.length
+    const t = texts[k]!
+    const len = t.length
     slotStart[k] = nlPos
     slotEnd[k] = nlPos + len
-    nlPos += len + 1
+    nlPos += len
     compactLen += len
+    if (nlChunks.length > 0) {
+      nlChunks[k * 2] = t
+      if (k + 1 < texts.length) {
+        const sep = nlJoinSeparator(t)
+        nlChunks[k * 2 + 1] = sep
+        nlPos += sep.length
+      }
+    }
   }
-  const nlText = texts.join('\n')
+  const nlText = nlChunks.join('')
   const compactText = texts.join('')
   const compactToNl = new Int32Array(compactLen + 1)
   let cPos = 0
@@ -2576,7 +2841,7 @@ function buildPartCoords(texts: readonly string[]): {
     cPos += len
   }
   compactToNl[compactLen] = nlText.length
-  return { nlText, compactText, slotStart, slotEnd, compactToNl }
+  return { nlText, compactText, slotStart, slotEnd, compactToNl, compactLen }
 }
 
 function applySequentialCustomFallback(
@@ -2629,7 +2894,7 @@ function applySequentialCustomFallback(
   let gStart = 0
   while (gStart < grouped.length) {
     let gEnd = gStart + 1
-    while (gEnd < grouped.length && !afterBreak?.[gEnd]) gEnd++
+    while (gEnd < grouped.length && !isBreakBefore(gEnd, grouped.length, afterBreak)) gEnd++
     groups.push({ start: gStart, end: gEnd })
     if (gEnd - gStart > 1) {
       const updated = runGroup(grouped.slice(gStart, gEnd))
@@ -2722,6 +2987,11 @@ function applySpansToParts(
  * Redact a sequence of text parts in-place across both newline-joined (`\n`) and
  * chunk-boundary-bridged coordinates, projecting every redacted span back to its
  * original part slot without reordering blocks or falling back to raw plaintext.
+ *
+ * `options.afterBreak` explicitly supports only two lengths:
+ * - `parts.length` (`n`): `afterBreak[k]` is true iff an image barrier precedes `parts[k]`;
+ * - `parts.length - 1` (`n - 1`): `afterBreak[k - 1]` is true iff an image barrier sits between `parts[k - 1]` and `parts[k]`.
+ * Other lengths are unsupported and treated as no barrier.
  */
 export function redactParts(
   parts: readonly string[],
@@ -2746,48 +3016,38 @@ export function redactParts(
     return [{ text: clean, absorbed: false }]
   }
 
-  const slotStart = new Array<number>(parts.length)
-  const slotEnd = new Array<number>(parts.length)
-  let nlPos = 0
-  let compactLen = 0
-  for (let k = 0; k < parts.length; k++) {
-    const len = parts[k]!.length
-    slotStart[k] = nlPos
-    slotEnd[k] = nlPos + len
-    nlPos += len + 1
-    compactLen += len
-  }
-  const nlText = parts.join('\n')
+  const { nlText, compactText, slotStart, slotEnd, compactToNl, compactLen } = buildPartCoords(parts)
   if (compactLen === 0) {
     return parts.map(() => ({ text: '', absorbed: false }))
   }
 
-  const compactText = parts.join('')
-  const compactToNl = new Int32Array(compactLen + 1)
   const boundarySet = new Set<number>([0, compactLen])
   const sortedBoundaries: number[] = [0]
+  const nlBreakStarts: number[] = []
   let cPos = 0
   for (let k = 0; k < parts.length; k++) {
     if (cPos > 0 && sortedBoundaries[sortedBoundaries.length - 1] !== cPos) {
       sortedBoundaries.push(cPos)
     }
     boundarySet.add(cPos)
-    const s = slotStart[k]!
-    const len = parts[k]!.length
-    for (let offset = 0; offset < len; offset++) {
-      compactToNl[cPos + offset] = s + offset
+    if (isBreakBefore(k, parts.length, afterBreak)) {
+      const s = slotStart[k]!
+      if (nlBreakStarts.length === 0 || nlBreakStarts[nlBreakStarts.length - 1] !== s) {
+        nlBreakStarts.push(s)
+      }
     }
-    cPos += len
+    cPos += parts[k]!.length
   }
-  compactToNl[compactLen] = nlText.length
   if (sortedBoundaries[sortedBoundaries.length - 1] !== compactLen) sortedBoundaries.push(compactLen)
+  const hasBreak = nlBreakStarts.length > 0
 
   // Collect spans from both newline-joined text (preserving natural line breaks &
-  // left word boundaries) and compact text with explicit chunk boundaries.
+  // left word boundaries, without synthesizing artificial blank lines or folding
+  // across `afterBreak` image barriers) and compact text with explicit chunk boundaries.
   const allSpans: RedactSpan[] = [
     ...collectKeySpans(nlText, keys),
     ...projectCompactSpans(collectKeySpans(compactText, keys), compactToNl, nlText.length),
-    ...collectBuiltinSpans(nlText),
+    ...collectBuiltinSpans(nlText, undefined, undefined, hasBreak ? nlBreakStarts : undefined),
     ...projectCompactSpans(
       collectBuiltinSpans(compactText, boundarySet, sortedBoundaries),
       compactToNl,
@@ -2799,7 +3059,6 @@ export function redactParts(
     // Run newline-joined custom redaction strictly within each image-delimited group so
     // slots separated by an image barrier are never joined by `\n` and matched together.
     let nlDiffOk = true
-    const hasBreak = !!afterBreak && afterBreak.some((b, idx) => idx > 0 && b)
     if (!hasBreak) {
       const nlDiff = diffSpans(nlText, custom(nlText))
       if (nlDiff !== null) allSpans.push(...nlDiff)
@@ -2808,8 +3067,8 @@ export function redactParts(
       let gStart = 0
       while (gStart < parts.length) {
         let gEnd = gStart + 1
-        while (gEnd < parts.length && !afterBreak?.[gEnd]) gEnd++
-        const gNl = parts.slice(gStart, gEnd).join('\n')
+        while (gEnd < parts.length && !isBreakBefore(gEnd, parts.length, afterBreak)) gEnd++
+        const gNl = nlText.slice(slotStart[gStart]!, slotEnd[gEnd - 1]!)
         const gDiff = diffSpans(gNl, custom(gNl))
         if (gDiff === null) {
           nlDiffOk = false
