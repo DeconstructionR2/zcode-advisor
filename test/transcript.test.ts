@@ -19,7 +19,7 @@ import {
   reviewText,
   toolFallback,
 } from '../src/core/prompts.ts'
-import { diffSpans, redactCredentials, redactParts } from '../src/core/redact.ts'
+import { diffSpans, opensParameterValueBefore, redactCredentials, redactParts } from '../src/core/redact.ts'
 import {
   formatMessageLines,
   MAX_TOOL_RESULT_CHARS,
@@ -3211,4 +3211,725 @@ test('P0-4: two-pass serialize plus fallback rescan preserves </tool_call> acros
     const res = redactParts(parts)
     assert.equal(res.map((p) => p.text).join('').includes(sSig), false, JSON.stringify(parts))
   }
+})
+
+test('P0-3: folded parameterized Authorization continuations redact across single-string, two-pass serialize, and Plan B redactParts seams', () => {
+  const sNonce = 'P03NONCE111'
+  const sResp = 'P03RESP222'
+  const sSig = 'P03SIG333'
+  const sAws = 'P03AWS444'
+  const sMac = 'P03MAC555'
+  const sOpaque = 'P03OPAQUE666'
+  const allSecrets = [sNonce, sResp, sSig, sAws, sMac, sOpaque]
+  const clean = redactCredentials
+
+  // 1. Single-string folded matrix: Digest, OAuth, AWS4-HMAC-SHA256, Hawk, Proxy-Authorization,
+  // LF & CRLF & CR, space & tab continuations, multi-line continuations, `<`-prefixed continuations.
+  for (const [label, input, expected] of [
+    [
+      'digest LF space',
+      `Authorization: Digest username="m", realm="r",\n  nonce="${sNonce}", response="${sResp}"\nHost: example.com`,
+      'Authorization: Digest [REDACTED]\nHost: example.com',
+    ],
+    [
+      'digest CRLF tab 3-line',
+      `Authorization: Digest username="m",\r\n\tnonce="${sNonce}",\r\n\tresponse="${sResp}"\r\nHost: example.com`,
+      'Authorization: Digest [REDACTED]\r\nHost: example.com',
+    ],
+    [
+      'proxy-auth oauth LF',
+      `Proxy-Authorization: OAuth oauth_consumer_key="ck",\n  oauth_signature="${sSig}"\nAccept: */*`,
+      'Proxy-Authorization: OAuth [REDACTED]\nAccept: */*',
+    ],
+    [
+      'aws4 CRLF',
+      `Authorization: AWS4-HMAC-SHA256 Credential=AK1/2026/us-east-1/s3/aws4_request,\r\n  SignedHeaders=host,\r\n  Signature=${sAws}\r\nHost: s3.amazonaws.com`,
+      'Authorization: AWS4-HMAC-SHA256 [REDACTED]\r\nHost: s3.amazonaws.com',
+    ],
+    [
+      'hawk tab',
+      `Authorization: Hawk id="h1",\n\tmac="${sMac}"\nHost: api.example.com`,
+      'Authorization: Hawk [REDACTED]\nHost: api.example.com',
+    ],
+    [
+      'continuation starting with <',
+      `Authorization: OAuth sig=s1\n  <opaque>${sOpaque}</opaque>\nHost: example.com`,
+      'Authorization: OAuth [REDACTED]\nHost: example.com',
+    ],
+    [
+      'enclosed single-quote closed on line 2',
+      `curl -H 'Authorization: Digest username="m",\n  response="${sResp}"' https://example.com\n  keep_after_closed`,
+      `curl -H 'Authorization: Digest [REDACTED]' https://example.com\n  keep_after_closed`,
+    ],
+    [
+      'enclosed single-quote unclosed stops at unindented Host',
+      `curl -H 'Authorization: Digest username="m",\n  response="${sResp}"\nHost: example.com`,
+      `curl -H 'Authorization: Digest [REDACTED]\nHost: example.com`,
+    ],
+    [
+      'enclosed double-quote shell-escaped closed on line 2',
+      `curl -H "Authorization: Digest username=\\"m\\",\n  response=\\"${sResp}\\"" https://example.com\n  keep_after_closed`,
+      `curl -H "Authorization: Digest [REDACTED]" https://example.com\n  keep_after_closed`,
+    ],
+    [
+      'enclosed double-quote raw inner param quotes closed on line 2',
+      `curl -H "Authorization: Digest username="m",\n  nonce="${sNonce}",\n  response="${sResp}"" https://example.com\n  keep_after_closed`,
+      `curl -H "Authorization: Digest [REDACTED]" https://example.com\n  keep_after_closed`,
+    ],
+    [
+      'enclosed double-quote non-key quoted fragment on continuation line does not close early',
+      `curl -H "Authorization: Digest a=1,\n  "frag", response="${sResp}"" https://example.com\n  keep_after_closed`,
+      `curl -H "Authorization: Digest [REDACTED]" https://example.com\n  keep_after_closed`,
+    ],
+    [
+      'enclosed double-quote unclosed stops at unindented Host',
+      `curl -H "Authorization: Digest username="m",\n  response="${sResp}"\nHost: example.com`,
+      `curl -H "Authorization: Digest [REDACTED]\nHost: example.com`,
+    ],
+    [
+      'depth-1 escaped JSON raw newline closed on line 2',
+      `{\\"h\\":\\"Authorization: Digest username=\\\\\\"m\\\\\\",\n  response=\\\\\\"${sResp}\\\\\\"\\",\\"keep\\":\\"ok\\"}`,
+      `{\\"h\\":\\"Authorization: Digest [REDACTED]\\",\\"keep\\":\\"ok\\"}`,
+    ],
+    [
+      'outer JSON string with unquoted folded header preserves closing quote',
+      `{"cmd":"echo && Authorization: Digest a=1,\n  response=${sResp}","keep":"ok"}`,
+      `{"cmd":"echo && Authorization: Digest [REDACTED]","keep":"ok"}`,
+    ],
+    [
+      'indented key tab same-width cont + sibling Host',
+      `\tAuthorization: Digest a=1,\n\tresponse="${sResp}"\n\tHost: example.com`,
+      `\tAuthorization: Digest [REDACTED]\n\tHost: example.com`,
+    ],
+    [
+      'indented key tab + narrower 2-space sibling Host',
+      `\tAuthorization: Digest a=1,\n\tresponse="${sResp}"\n  Host: example.com`,
+      `\tAuthorization: Digest [REDACTED]\n  Host: example.com`,
+    ],
+    [
+      'indented key spaces deeper cont + sibling YAML key & consecutive auth header',
+      `  Authorization: Digest a=1,\n    response="${sResp}"\n  Proxy-Authorization: OAuth ck=1,\n    oauth_signature="${sSig}"\n  headers:\n    keep: true`,
+      `  Authorization: Digest [REDACTED]\n  Proxy-Authorization: OAuth [REDACTED]\n  headers:\n    keep: true`,
+    ],
+  ] as const) {
+    const out = clean(input)
+    assert.equal(out, expected, label)
+    assert.equal(clean(out), out, `${label} idempotent`)
+    for (const sec of allSecrets) assert.equal(out.includes(sec), false, `${label} leaked ${sec}`)
+  }
+
+  // 2. Single-string reverse cases: unindented lines, blank/whitespace-only lines,
+  // closed single-line quotes, sibling headers, and JSON-escaped `\n` single-line behavior.
+  for (const [label, input, expected] of [
+    [
+      'blank line LF preserves indented text',
+      `Authorization: Digest a=1\n\n  indented_after_blank = keep`,
+      `Authorization: Digest [REDACTED]\n\n  indented_after_blank = keep`,
+    ],
+    [
+      'blank line CRLF preserves indented text',
+      `Authorization: Digest a=1\r\n\r\n  indented_after_blank = keep`,
+      `Authorization: Digest [REDACTED]\r\n\r\n  indented_after_blank = keep`,
+    ],
+    [
+      'whitespace-only line preserves indented text',
+      `Authorization: Digest a=1\n   \t \n  indented_after_ws = keep`,
+      `Authorization: Digest [REDACTED]\n   \t \n  indented_after_ws = keep`,
+    ],
+    [
+      'single-line closed single-quote does not fold following indented text',
+      `curl -H 'Authorization: Digest a=1, response="${sResp}"' https://example.com\n  indented_keep`,
+      `curl -H 'Authorization: Digest [REDACTED]' https://example.com\n  indented_keep`,
+    ],
+    [
+      'single-line closed double-quote with comma does not swallow following indented line',
+      `msg="Authorization: Digest a=1", next="ok"\n  indented_keep`,
+      `msg="Authorization: Digest [REDACTED]\n  indented_keep`,
+    ],
+    [
+      'single-line closed escaped double-quote does not swallow following indented line',
+      `msg=\\"Authorization: Digest a=1\\", next=\\"ok\\"\n  indented_keep`,
+      `msg=\\"Authorization: Digest [REDACTED]\n  indented_keep`,
+    ],
+    [
+      'JSON-escaped \\n single-line behavior unchanged',
+      `{"h":"Authorization: Digest username=\\"m\\",\\n  response=\\"${sResp}\\""}\n  indented_keep`,
+      `{"h":"Authorization: Digest [REDACTED]"}\n  indented_keep`,
+    ],
+    [
+      'unrelated unclosed double quote earlier on line never truncates folded continuation on inner quote or param quote',
+      `log: "prefix Authorization: Digest a=1,\n  "quoted" response="${sResp}"\n  extra="${sSig}"\nHost: example.com`,
+      `log: "prefix Authorization: Digest [REDACTED]\nHost: example.com`,
+    ],
+  ] as const) {
+    assert.equal(clean(input), expected, label)
+  }
+
+  // 3. Plan B redactParts matrix (§5.3): first-line + indented continuation block,
+  // artificial-blank-line-free `\n` / `\r\n` / `\r`+`\n` seams, both afterBreak conventions,
+  // multi-slot barriers, first-line token splice, block-tail JSON isolation, and custom offset sync.
+  for (const [label, parts] of [
+    ['no trailing newline', ['Authorization: Digest a=1,', `  response="${sResp}"`]],
+    ['trailing LF seam (no artificial blank line)', ['Authorization: Digest a=1,\n', `  response="${sResp}"`]],
+    ['trailing CRLF seam', ['Authorization: Digest a=1,\r\n', `  response="${sResp}"`]],
+    ['split CRLF seam (\\r | \\n)', ['Authorization: Digest a=1,\r', `\n  response="${sResp}"`]],
+    ['trailing LF + tab continuation', ['Authorization: OAuth ck=1,\n', `\toauth_signature="${sSig}"`]],
+    ['trailing LF + enclosed single-quote', [`curl -H 'Authorization: Digest a=1,\n`, `  response="${sResp}"' https://x`]],
+  ] as const) {
+    for (const afterBreak of [undefined, [false], [false, false]] as const) {
+      const merged = redactParts(parts, { afterBreak })
+      const flat = merged.map((p) => p.text).join('\n')
+      assert.equal(flat.includes(sResp), false, `${label} merge ab=${JSON.stringify(afterBreak)} leaked resp`)
+      assert.equal(flat.includes(sSig), false, `${label} merge ab=${JSON.stringify(afterBreak)} leaked sig`)
+      if (label.includes('single-quote')) {
+        assert.equal(merged[1]!.text, `' https://x`, `${label} lost closing quote`)
+      } else {
+        assert.deepEqual(merged, [
+          { text: merged[0]!.text, absorbed: false },
+          { text: '', absorbed: true },
+        ], `${label} ab=${JSON.stringify(afterBreak)}`)
+      }
+    }
+    for (const afterBreak of [[true], [false, true]] as const) {
+      const blocked = redactParts(parts, { afterBreak })
+      assert.equal(blocked[1]!.text, parts[1], `${label} break ab=${JSON.stringify(afterBreak)} crossed image barrier`)
+      assert.equal(blocked[1]!.absorbed, false, `${label} break absorbed slot 1`)
+    }
+  }
+
+  // Multi-slot barriers (both length n and n-1 afterBreak conventions).
+  const triParts = ['Authorization: Digest a=1,', `  nonce="${sNonce}",`, `  response="${sResp}"`]
+  for (const ab of [[false, true], [false, false, true]] as const) {
+    const r = redactParts(triParts, { afterBreak: ab })
+    assert.deepEqual(r, [
+      { text: 'Authorization: Digest [REDACTED]', absorbed: false },
+      { text: '', absorbed: true },
+      { text: `  response="${sResp}"`, absorbed: false },
+    ], `tri break slot2 ab=${JSON.stringify(ab)}`)
+  }
+  for (const ab of [[true, false], [false, true, false]] as const) {
+    const r = redactParts(triParts, { afterBreak: ab })
+    assert.deepEqual(r, [
+      { text: 'Authorization: Digest [REDACTED]', absorbed: false },
+      { text: `  nonce="${sNonce}",`, absorbed: false },
+      { text: `  response="${sResp}"`, absorbed: false },
+    ], `tri break slot1 ab=${JSON.stringify(ab)}`)
+  }
+  // Explicit R5 `afterBreak` contract: only `parts.length` (n) and `parts.length - 1` (n - 1)
+  // are recognized; unsupported lengths (e.g. len 1 on 3 parts or len 4 on 2 parts) act as no barrier.
+  for (const [label, parts, badAb] of [
+    ['len 1 on 3 parts', triParts, [true]],
+    ['len 4 on 2 parts', ['Authorization: Digest a=1,', `  response="${sResp}"`], [true, true, true, true]],
+  ] as const) {
+    const r = redactParts(parts, { afterBreak: badAb })
+    assert.equal(r.map((p) => p.text).join('\n').includes(sResp), false, `unsupported afterBreak (${label}) must not misread barrier`)
+    assert.equal(r[1]!.absorbed, true, `unsupported afterBreak (${label}) should merge as no barrier`)
+  }
+
+  // Reverse seams: genuine blank lines and unindented lines after `\n` / `\r`+`\n` stay intact.
+  assert.deepEqual(redactParts(['Authorization: Digest a=1,\n\n', '  keep_after_blank']), [
+    { text: 'Authorization: Digest [REDACTED]\n\n', absorbed: false },
+    { text: '  keep_after_blank', absorbed: false },
+  ])
+  assert.deepEqual(redactParts(['Authorization: Digest a=1,', '\n  keep_after_blank']), [
+    { text: 'Authorization: Digest [REDACTED]', absorbed: false },
+    { text: '\n  keep_after_blank', absorbed: false },
+  ])
+  assert.deepEqual(redactParts(['Authorization: Digest a=1,\n', '', '  keep_after_empty']), [
+    { text: 'Authorization: Digest [REDACTED]\n', absorbed: false },
+    { text: '', absorbed: false },
+    { text: '  keep_after_empty', absorbed: false },
+  ])
+  assert.deepEqual(redactParts(['Authorization: Digest a=1,\r', '\nHost: example.com']), [
+    { text: 'Authorization: Digest [REDACTED]\r', absorbed: false },
+    { text: '\nHost: example.com', absorbed: false },
+  ])
+  assert.deepEqual(redactParts(['  Authorization: Digest a=1,\n', '  Host: example.com']), [
+    { text: '  Authorization: Digest [REDACTED]\n', absorbed: false },
+    { text: '  Host: example.com', absorbed: false },
+  ])
+
+  // First-line token splice & block-tail JSON isolation (§5.3).
+  assert.deepEqual(redactParts(['Authori', `zation: Digest a=1,\n  response="${sResp}"\nHost: example.com`]), [
+    { text: 'Authori', absorbed: false },
+    { text: 'zation: Digest [REDACTED]\nHost: example.com', absorbed: false },
+  ])
+  assert.deepEqual(redactParts(['{"r":"Authorization: Digest a=1"}\n', '  tail block']), [
+    { text: '{"r":"Authorization: Digest [REDACTED]"}\n', absorbed: false },
+    { text: '  tail block', absorbed: false },
+  ])
+
+  // Non-tautological custom callbacks (orthogonal secret, standard & non-standard fallback)
+  // verify exact gNl offset alignment with trailing `\n` and `afterBreak`.
+  for (const [label, fn, marker] of [
+    ['standard', (s: string) => s.replaceAll('ORTHO_TOK_99', '[REDACTED]'), '[REDACTED]'],
+    ['non-standard', (s: string) => s.replaceAll('ORTHO_TOK_99', '***ORTHO***'), '***ORTHO***'],
+  ] as const) {
+    const merged = redactParts(['Authorization: Digest a=1,\n', `  response="${sResp}"`, 'keep ORTHO_TOK_99'], {
+      custom: fn,
+      afterBreak: [false, false],
+    })
+    assert.deepEqual(merged, [
+      { text: 'Authorization: Digest [REDACTED]', absorbed: false },
+      { text: '', absorbed: true },
+      { text: `keep ${marker}`, absorbed: false },
+    ], `custom ${label} merge`)
+    const blocked = redactParts(['Authorization: Digest a=1,\n', `  response="${sResp}" ORTHO_TOK_99`, 'Host: keep'], {
+      custom: fn,
+      afterBreak: [true, false],
+    })
+    assert.deepEqual(blocked, [
+      { text: 'Authorization: Digest [REDACTED]\n', absorbed: false },
+      { text: `  response="${sResp}" ${marker}`, absorbed: false },
+      { text: 'Host: keep', absorbed: false },
+    ], `custom ${label} break`)
+    const nlMerged = redactParts(['NL_LEFT\n', 'NL_RIGHT'], {
+      custom: (s) => s.replaceAll('NL_LEFT\nNL_RIGHT', marker),
+      afterBreak: [false],
+    })
+    assert.deepEqual(nlMerged, [
+      { text: marker, absorbed: false },
+      { text: '', absorbed: true },
+    ], `custom ${label} trailing-LF join`)
+    // Multi-slot group after a barrier with trailing `\n` verifies exact gNl offset alignment
+    // (catches offset drift if grouped custom nlText mistakenly re-inserts `\n`).
+    const multiGroupOffset = redactParts(['FIRST_SLOT', 'SECOND_SLOT\n', 'THIRD ORTHO_TOK_99 KEEP_TAIL'], {
+      custom: fn,
+      afterBreak: [true, false],
+    })
+    assert.deepEqual(multiGroupOffset, [
+      { text: 'FIRST_SLOT', absorbed: false },
+      { text: 'SECOND_SLOT\n', absorbed: false },
+      { text: `THIRD ${marker} KEEP_TAIL`, absorbed: false },
+    ], `custom ${label} multi-slot group offset alignment`)
+    // Length-(n-1) afterBreak `[true]` also blocks non-standard custom fallback across image barriers.
+    const nlBlocked = redactParts(['TRIG NL_LEFT', 'NL_RIGHT'], {
+      custom: (s) => s.replaceAll('TRIG', marker).replaceAll('NL_LEFT\nNL_RIGHT', `${marker}NL`),
+      afterBreak: [true],
+    })
+    assert.deepEqual(nlBlocked, [
+      { text: `${marker} NL_LEFT`, absorbed: false },
+      { text: 'NL_RIGHT', absorbed: false },
+    ], `custom ${label} len-(n-1) afterBreak barrier`)
+  }
+
+  // Documented §5.3 Plan B known limitations: compactText stays single-chunk truncated
+  // without swallowing unrelated slots.
+  const lim1 = redactParts(['Authorization: Digest a=1,\n  ', `response="${sResp}"`])
+  assert.equal(lim1[0]!.text, 'Authorization: Digest [REDACTED]\n  ')
+  assert.equal(lim1[1]!.text, `response="${sResp}"`)
+  const lim2 = redactParts([`Authorization: Digest a=1,\n  response="AB`, `CD"`])
+  assert.equal(lim2[0]!.text, 'Authorization: Digest [REDACTED]')
+  assert.equal(lim2[1]!.text, 'CD"')
+
+  // 4. Real two-pass serialize() + fallback rescan across user, assistant, plain string tool_result,
+  // and multi-block user messages with and without an intervening image block.
+  const tr = serialize(
+    {
+      system: ['Sys'],
+      askUser: false,
+      messages: [
+        {
+          id: 'u1',
+          role: 'user',
+          blocks: [
+            {
+              type: 'text',
+              text: `Authorization: Digest username="m",\n  nonce="${sNonce}", response="${sResp}"\nHost: user.example`,
+            },
+          ],
+        },
+        {
+          id: 'u2-blocks',
+          role: 'user',
+          blocks: [
+            { type: 'text', text: 'Authorization: OAuth oauth_consumer_key="ck",' },
+            { type: 'text', text: `  oauth_signature="${sSig}"` },
+            { type: 'text', text: 'Accept: */*' },
+          ],
+        },
+        {
+          id: 'u3-image-barrier',
+          role: 'user',
+          blocks: [
+            { type: 'text', text: 'Authorization: Digest username="img",' },
+            { type: 'image', mime: 'image/png', data: 'AA==' },
+            { type: 'text', text: '  caption_after_image = keep_visible' },
+          ],
+        },
+        {
+          id: 'a1',
+          role: 'assistant',
+          blocks: [
+            {
+              type: 'text',
+              text: `Proxy-Authorization: AWS4-HMAC-SHA256 Credential=AK1/2026/us-east-1/s3/aws4_request,\r\n  SignedHeaders=host,\r\n  Signature=${sAws}\r\nHost: assistant.example`,
+            },
+          ],
+        },
+        {
+          id: 't1',
+          role: 'tool',
+          blocks: [
+            {
+              type: 'result',
+              callID: 'c1',
+              name: 'Bash',
+              error: false,
+              output: `Authorization: Hawk id="h1",\n\tmac="${sMac}"\nHost: tool.example`,
+            },
+          ],
+        },
+      ],
+    },
+    { kind: 'tool', supportsImages: true, contextWindow: 100_000, boundaries: [], redact: clean },
+  )
+  const pass2 = tr.blocks.map((b) => (b.type === 'text' ? clean(b.text) : '')).join('\n')
+  for (const sec of [sNonce, sResp, sSig, sAws, sMac]) {
+    assert.equal(pass2.includes(sec), false, `two-pass serialize leaked ${sec}`)
+  }
+  assert.ok(pass2.includes('Host: user.example'))
+  assert.ok(pass2.includes('Accept: */*'))
+  assert.ok(pass2.includes('caption_after_image = keep_visible'))
+  assert.ok(pass2.includes('Host: assistant.example'))
+  assert.ok(pass2.includes('Host: tool.example'))
+  assert.equal(clean(pass2), pass2, 'two-pass serialize output not idempotent')
+
+  // 5. Linearity budget guard: 5,000 folded continuation lines, 2,000 headers on one giant line,
+  // and 5,000 parts in redactParts must stay strictly O(N) (< 250 ms each).
+  const manyFolded = `Authorization: Digest a=1,\n${'  k="v",\n'.repeat(5_000)}Host: end.example`
+  const t0 = performance.now()
+  const foldedRes = clean(manyFolded)
+  assert.ok(performance.now() - t0 < 250, '5,000 folded lines exceeded 250 ms')
+  assert.equal(foldedRes, 'Authorization: Digest [REDACTED]\nHost: end.example')
+
+  const singleGiantLine = `${' '.repeat(4)}${'Authorization: Digest a=1; '.repeat(2_000)}`
+  const t1 = performance.now()
+  clean(singleGiantLine)
+  assert.ok(performance.now() - t1 < 250, '2,000 single-line headers exceeded 250 ms')
+
+  const manyParts = ['Authorization: Digest a=1,\n', ...Array.from({ length: 4_998 }, () => '  p="v",\n'), 'Host: end']
+  const t2 = performance.now()
+  const partsRes = redactParts(manyParts)
+  assert.ok(performance.now() - t2 < 250, '5,000 redactParts exceeded 250 ms')
+  assert.equal(partsRes[0]!.text, 'Authorization: Digest [REDACTED]')
+  assert.equal(partsRes[4_999]!.text, 'Host: end')
+})
+
+test('P0-3: opensParameterValueBefore matches regex predicate across lead chars, key lengths, and character classes', () => {
+  const refRe = /(?:^|[\s,])[\w.-]+=$/
+  const rows: ReadonlyArray<{ label: string; text: string; valStart: number; end: number; expected: boolean }> = [
+    // Lead: valStart start (`^`), including valStart > 0 with non-lead preceding chars (`!`, `a`, `=`)
+    { label: 'start len 1 lowercase', text: 'a="v"', valStart: 0, end: 2, expected: true },
+    { label: 'start len 1 uppercase', text: 'Z="v"', valStart: 0, end: 2, expected: true },
+    { label: 'start len 1 digit', text: '9="v"', valStart: 0, end: 2, expected: true },
+    { label: 'start len 1 underscore', text: '_="v"', valStart: 0, end: 2, expected: true },
+    { label: 'start len 1 dot', text: '.="v"', valStart: 0, end: 2, expected: true },
+    { label: 'start len 1 hyphen', text: '-="v"', valStart: 0, end: 2, expected: true },
+    { label: 'start multi all [\\w.-] classes', text: 'aZ0_.-="v"', valStart: 0, end: 7, expected: true },
+    { label: 'valStart > 0 preceded by ! must not cross valStart', text: '!a="v"', valStart: 1, end: 3, expected: true },
+    { label: 'valStart > 0 preceded by letter must not cross valStart', text: 'xa="v"', valStart: 1, end: 3, expected: true },
+    { label: 'valStart > 0 preceded by = with empty key in slice', text: 'a=="v"', valStart: 2, end: 3, expected: false },
+    { label: 'valStart > 0 preceded by key char with empty key in slice', text: 'a="v"', valStart: 1, end: 2, expected: false },
+    // Key length 0
+    { label: 'empty slice (end === valStart)', text: 'a="v"', valStart: 2, end: 2, expected: false },
+    { label: 'key len 0 at valStart', text: '="v"', valStart: 0, end: 1, expected: false },
+    { label: 'key len 0 after space', text: ' ="v"', valStart: 0, end: 2, expected: false },
+    { label: 'key len 0 after tab', text: '\t="v"', valStart: 0, end: 2, expected: false },
+    { label: 'key len 0 after comma', text: ',="v"', valStart: 0, end: 2, expected: false },
+    // Valid lead characters: space, tab, newline, comma
+    { label: 'lead space len 1', text: 'x a="v"', valStart: 0, end: 4, expected: true },
+    { label: 'lead space multi', text: 'realm="r" nonce="n"', valStart: 0, end: 16, expected: true },
+    { label: 'lead tab len 1', text: 'x\t_="v"', valStart: 0, end: 4, expected: true },
+    { label: 'lead tab multi', text: 'x\toauth_sig.v-1="v"', valStart: 0, end: 16, expected: true },
+    { label: 'lead comma len 1', text: 'a=1,b="v"', valStart: 0, end: 6, expected: true },
+    { label: 'lead comma multi', text: 'a=1,x-amz.9_Z="v"', valStart: 0, end: 14, expected: true },
+    { label: 'lead newline multi', text: 'a=1\nkey="v"', valStart: 0, end: 8, expected: true },
+    // Disallowed lead characters: double quote, single quote, other punctuation/letters
+    { label: 'lead double quote', text: '"a="v"', valStart: 0, end: 3, expected: false },
+    { label: 'lead single quote', text: "'a=\"v\"", valStart: 0, end: 3, expected: false },
+    { label: 'lead bang', text: 'foo!a="v"', valStart: 0, end: 6, expected: false },
+    { label: 'lead slash', text: 'foo/a="v"', valStart: 0, end: 6, expected: false },
+    { label: 'lead colon', text: 'foo:a="v"', valStart: 0, end: 6, expected: false },
+    { label: 'lead semicolon', text: 'foo;a="v"', valStart: 0, end: 6, expected: false },
+    { label: 'lead equals', text: 'foo=a="v"', valStart: 0, end: 6, expected: false },
+    // Invalid key characters or missing `=`
+    { label: 'non-key char $ inside key', text: ' a$b="v"', valStart: 0, end: 5, expected: false },
+    { label: 'non-key char : inside key', text: ' a:b="v"', valStart: 0, end: 5, expected: false },
+    { label: 'no trailing equals', text: ' realm"v"', valStart: 0, end: 6, expected: false },
+  ]
+  for (const row of rows) {
+    const actual = opensParameterValueBefore(row.text, row.valStart, row.end)
+    const ref = refRe.test(row.text.slice(row.valStart, row.end))
+    assert.equal(actual, row.expected, `predicate mismatch: ${row.label}`)
+    assert.equal(actual, ref, `regex divergence: ${row.label}`)
+  }
+
+  // End-to-end behavioral verification through `isClosedEnclosingDouble` / `redactCredentials`:
+  // invalid lead (`!`), quote lead (`"`), or zero-length key (`=`) closes the outer double quote,
+  // whereas valid lead + key (`a=`, ` a=`, `\ta=`, `,a=`) opens a parameter value instead.
+  assert.equal(
+    redactCredentials('curl -H "Authorization: Digest foo!a=" https://keep.example'),
+    'curl -H "Authorization: Digest [REDACTED]" https://keep.example',
+  )
+  assert.equal(
+    redactCredentials('curl -H "Authorization: Digest =" https://keep.example'),
+    'curl -H "Authorization: Digest [REDACTED]" https://keep.example',
+  )
+  assert.equal(
+    redactCredentials('curl -H "Authorization: Digest a="SECRET" https://tail.example'),
+    'curl -H "Authorization: Digest [REDACTED]',
+  )
+  assert.equal(
+    redactCredentials('curl -H "Authorization: Digest x,a_1.B-2="SECRET" https://tail.example'),
+    'curl -H "Authorization: Digest [REDACTED]',
+  )
+})
+
+test('P0-3: folded double-quoted continuations with dense unpaired quotes stay linear across doubling sequences and fix worst-cases', () => {
+  const flatten = (s: string): string => Buffer.from(s, 'utf8').toString('utf8')
+  const shapes: ReadonlyArray<{
+    name: string
+    sizes: readonly [number, number, number]
+    batch: number
+    build: (n: number) => string
+  }> = [
+    // Both quadratic regression trigger shapes (outer double quote + dense unpaired quotes on continuation line)
+    {
+      name: 'dense unpaired x",',
+      sizes: [8_000, 16_000, 32_000],
+      batch: 1,
+      build: (n) => '{"t": "Authorization: Digest a=1,\n  ' + 'x",'.repeat(n) + '"}',
+    },
+    {
+      name: 'dense unpaired "x",y,',
+      sizes: [8_000, 16_000, 32_000],
+      batch: 1,
+      build: (n) => '{"t": "Authorization: Digest a=1,\n  ' + '"x",y,'.repeat(n) + '"}',
+    },
+    // Worst-case shapes for bounded backward scan itself
+    {
+      name: 'long key backward scan',
+      sizes: [32_000, 64_000, 128_000],
+      batch: 5,
+      build: (n) => '{"t": "Authorization: Digest a=1,\n  ' + 'a'.repeat(n) + '=""}"',
+    },
+    {
+      name: 'repeated invalid-lead long keys',
+      sizes: [16_000, 32_000, 64_000],
+      batch: 3,
+      build: (n) => '{"t": "Authorization: Digest a=1,\n  ' + ('!' + 'a'.repeat(14) + '="').repeat(n / 16) + '"}',
+    },
+    {
+      name: 'multiple quotes with long whitespace',
+      sizes: [16_000, 32_000, 64_000],
+      batch: 5,
+      build: (n) => '{"t": "Authorization: Digest a=1,\n  ' + (' '.repeat(62) + '",').repeat(n / 64) + '"}',
+    },
+    {
+      name: 'multiple quotes with long quoted strings',
+      sizes: [16_000, 32_000, 64_000],
+      batch: 3,
+      build: (n) => '{"t": "Authorization: Digest a=1,\n  ' + ('"' + 'x'.repeat(61) + '",').repeat(n / 64) + '"}',
+    },
+    // R4 additional linear guards covering first-line param pairs (`isEnclosingDoubleClosedOnLine1`),
+    // many folded headers (`createLineIndentTracker`), `slashCount > 0` escaped quotes, and `keyIndent > 0` long sibling lines.
+    {
+      name: 'first-line param pairs in outer double quote',
+      sizes: [4_000, 8_000, 16_000],
+      batch: 3,
+      build: (n) => '{"t": "Authorization: Digest ' + 'a="1",'.repeat(n) + '\n  response="S""}',
+    },
+    {
+      name: 'many folded headers with 1 continuation line',
+      sizes: [2_000, 4_000, 8_000],
+      batch: 1,
+      build: (n) => 'Authorization: Digest a=1,\n  b="v"\n'.repeat(n),
+    },
+    {
+      name: 'slashCount>0 dense escaped inner quotes (\\\\\\")',
+      sizes: [8_000, 16_000, 32_000],
+      batch: 5,
+      build: (n) => '{\\"t\\": \\"Authorization: Digest a=1,\n  ' + 'x\\\\\\",'.repeat(n) + '\\"}',
+    },
+    {
+      name: 'slashCount>0 dense unpaired escaped quotes (\\")',
+      sizes: [8_000, 16_000, 32_000],
+      batch: 3,
+      build: (n) => '{\\"t\\": \\"Authorization: Digest a=1,\n  ' + 'x\\",'.repeat(n) + '\\"}',
+    },
+    {
+      name: 'keyIndent>0 very long sibling key line',
+      sizes: [32_000, 64_000, 128_000],
+      batch: 5,
+      build: (n) => '  Authorization: Digest a=1,\n  ' + 'a'.repeat(n) + ': tail\n',
+    },
+  ]
+
+  for (const shape of shapes) {
+    // Flatten all three sizes identically (avoiding V8 ConsString asymmetry) and warm up on a separate string.
+    const warm = flatten(shape.build(shape.sizes[0]))
+    for (let i = 0; i < 5; i++) redactCredentials(warm)
+    const inputs = shape.sizes.map((n) => flatten(shape.build(n)))
+    const batchMs = [Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY]
+    for (let round = 0; round < 7; round++) {
+      for (let i = 0; i < 3; i++) {
+        const inp = inputs[i]!
+        const t0 = performance.now()
+        for (let b = 0; b < shape.batch; b++) redactCredentials(inp)
+        const dt = performance.now() - t0
+        if (dt < batchMs[i]!) batchMs[i] = dt
+      }
+    }
+    const r1 = batchMs[1]! / Math.max(0.05, batchMs[0]!)
+    const r2 = batchMs[2]! / Math.max(0.05, batchMs[1]!)
+    const singleMaxMs = batchMs[2]! / shape.batch
+    assert.ok(r1 < 3.0, `${shape.name} first doubling ratio ${r1.toFixed(2)} >= 3.0 (${batchMs.map((x) => x.toFixed(2)).join(', ')} ms)`)
+    assert.ok(r2 < 3.0, `${shape.name} second doubling ratio ${r2.toFixed(2)} >= 3.0 (${batchMs.map((x) => x.toFixed(2)).join(', ')} ms)`)
+    assert.ok(singleMaxMs < 250, `${shape.name} max-size single call ${singleMaxMs.toFixed(2)} ms >= 250 ms`)
+    // Verify output correctness at max size too (redacted, no hang).
+    const out = redactCredentials(inputs[2]!)
+    assert.ok(out.includes('Authorization: Digest [REDACTED]'), `${shape.name} unexpected output`)
+  }
+})
+
+test('P0-3: folded headers stop unconditionally before indented nested Authorization-family headers', () => {
+  const clean = redactCredentials
+
+  // R2.1–R2.8 + quoted nested Authorization header: exact byte-for-byte match with HEAD@0be8153.
+  const singleCases: ReadonlyArray<readonly [string, string, string]> = [
+    [
+      'R2.1 indented nested OAuth header with cross-line params',
+      'Authorization: OAuth a=1\n  Authorization: OAuth\nnonce="SECRET_A", realm="r"\nHost: x',
+      'Authorization: OAuth [REDACTED]\n  Authorization: OAuth\n[REDACTED]\nHost: x',
+    ],
+    [
+      'R2.2 CRLF + Proxy-Authorization Digest',
+      'Authorization: Digest a=1,\r\n  Proxy-Authorization: Digest\r\nnonce="SECRET_A"\r\nHost: x',
+      'Authorization: Digest [REDACTED]\r\n  Proxy-Authorization: Digest\r\n[REDACTED]\r\nHost: x',
+    ],
+    [
+      'R2.3 Hawk outer + AWS4-HMAC-SHA256 inner',
+      'Authorization: Hawk id="h"\n  Authorization: AWS4-HMAC-SHA256\nCredential=SECRET_A/2026/us-east-1/s3/aws4_request, Signature=SECRET_B\nHost: x',
+      'Authorization: Hawk [REDACTED]\n  Authorization: AWS4-HMAC-SHA256\n[REDACTED]\nHost: x',
+    ],
+    [
+      'R2.4 blank line between inner header and params',
+      'Authorization: OAuth a=1\n  Authorization: OAuth\n\nnonce="SECRET_A", realm="r"\nHost: x',
+      'Authorization: OAuth [REDACTED]\n  Authorization: OAuth\n\n[REDACTED]\nHost: x',
+    ],
+    [
+      'R2.5 outer indented 2 spaces, inner indented 4 spaces',
+      '  Authorization: OAuth a=1\n    Authorization: OAuth\nnonce="SECRET_A", realm="r"\nHost: x',
+      '  Authorization: OAuth [REDACTED]\n    Authorization: OAuth\n[REDACTED]\nHost: x',
+    ],
+    [
+      'R2.6 double-quoted shell header with nested Authorization',
+      'curl -H "Authorization: OAuth a=1,\n  Authorization: OAuth\nnonce=\\"SECRET_A\\" https://x',
+      'curl -H "Authorization: OAuth [REDACTED]\n  Authorization: OAuth\n[REDACTED]',
+    ],
+    [
+      'R2.7 inner Authorization: Bearer with next-line token',
+      'Authorization: OAuth a=1\n  Authorization: Bearer\nSECRET_A\nHost: x',
+      'Authorization: OAuth [REDACTED]\n  Authorization: Bearer\n[REDACTED]\nHost: x',
+    ],
+    [
+      'R2.8 two-level nested Authorization headers',
+      'Authorization: OAuth a=1\n  Authorization: OAuth b=2\n    Authorization: OAuth\nnonce="SECRET_A"\nHost: x',
+      'Authorization: OAuth [REDACTED]\n  Authorization: OAuth [REDACTED]\n    Authorization: OAuth\n[REDACTED]\nHost: x',
+    ],
+    [
+      'quoted indented nested Authorization header',
+      'Authorization: OAuth a=1\n  "Authorization: OAuth\nnonce="SECRET_A"\nHost: x',
+      'Authorization: OAuth [REDACTED]\n  "Authorization: OAuth\n[REDACTED]\nHost: x',
+    ],
+    // Controls: unindented inner header, outer Bearer, empty outer value (unchanged from HEAD).
+    [
+      'control: unindented inner Authorization',
+      'Authorization: OAuth a=1\nAuthorization: OAuth\nnonce="SECRET_A"\nHost: x',
+      'Authorization: OAuth [REDACTED]\nAuthorization: OAuth\n[REDACTED]\nHost: x',
+    ],
+    [
+      'control: outer Bearer followed by indented OAuth',
+      'Authorization: Bearer OUTER_TOK\n  Authorization: OAuth\nnonce="SECRET_A"\nHost: x',
+      'Authorization: Bearer [REDACTED]\n  Authorization: OAuth\n[REDACTED]\nHost: x',
+    ],
+  ]
+  for (const [label, input, expected] of singleCases) {
+    const out = clean(input)
+    assert.equal(out, expected, label)
+    assert.equal(out.includes('SECRET_A'), false, `${label} leaked SECRET_A`)
+    assert.equal(out.includes('SECRET_B'), false, `${label} leaked SECRET_B`)
+  }
+  // Control: empty outer value matches HEAD@0be8153 byte-for-byte (`\s*` crosses line break onto line 2).
+  assert.equal(
+    clean('Authorization: OAuth \n  Authorization: OAuth\nnonce="SECRET_A"\nHost: x'),
+    'Authorization: OAuth \n  [REDACTED]\nnonce="SECRET_A"\nHost: x',
+  )
+
+  // Reverse: `oauth_token="..."` continuation line must STILL fold (not stop like Authorization-family
+  // headers, which would orphan a subsequent `oauth_signature` continuation line).
+  assert.equal(
+    clean('Authorization: OAuth a=1,\n  oauth_token="TOK_A",\n  oauth_signature="SIG_B"\nHost: x'),
+    'Authorization: OAuth [REDACTED]\nHost: x',
+  )
+
+  // R2.9: Real two-pass serialize() + fallback rescan across user single-block, plain string
+  // tool_result, reasoning block, and 2-block user split.
+  const r21 = 'Authorization: OAuth a=1\n  Authorization: OAuth\nnonce="SECRET_A", realm="r"\nHost: x'
+  const tr = serialize(
+    {
+      system: ['Sys'],
+      askUser: false,
+      messages: [
+        { id: 'u1', role: 'user', blocks: [{ type: 'text', text: r21 }] },
+        {
+          id: 'u2',
+          role: 'user',
+          blocks: [
+            { type: 'text', text: 'Authorization: OAuth a=1\n  Authorization: OAuth' },
+            { type: 'text', text: 'nonce="SECRET_A", realm="r"\nHost: split.example' },
+          ],
+        },
+        {
+          id: 'a1',
+          role: 'assistant',
+          blocks: [
+            { type: 'reasoning', text: r21 },
+            { type: 'text', text: 'Checked.' },
+          ],
+        },
+        {
+          id: 't1',
+          role: 'tool',
+          blocks: [{ type: 'result', callID: 'c1', name: 'Bash', error: false, output: r21 }],
+        },
+      ],
+    },
+    { kind: 'tool', supportsImages: false, contextWindow: 100_000, boundaries: [], redact: clean },
+  )
+  const pass1 = tr.blocks.map((b) => (b.type === 'text' ? b.text : '')).join('\n')
+  const pass2 = tr.blocks.map((b) => (b.type === 'text' ? clean(b.text) : '')).join('\n')
+  assert.equal(pass1.includes('SECRET_A'), false, 'R2.9 pass 1 leaked SECRET_A')
+  assert.equal(pass2.includes('SECRET_A'), false, 'R2.9 pass 2 leaked SECRET_A')
+  assert.ok(pass2.includes('Host: x'))
+  assert.ok(pass2.includes('Host: split.example'))
+
+  // R2.10: redactParts two multi-part splits match HEAD@0be8153.
+  assert.deepEqual(
+    redactParts(['Authorization: OAuth a=1,\n', '  Authorization: OAuth\n', 'nonce="SECRET_A"\n', 'Host: x\n']),
+    [
+      { text: 'Authorization: OAuth [REDACTED]\n', absorbed: false },
+      { text: '  Authorization: OAuth\n', absorbed: false },
+      { text: '[REDACTED]\n', absorbed: false },
+      { text: 'Host: x\n', absorbed: false },
+    ],
+  )
+  assert.deepEqual(
+    redactParts(['Authorization: OAuth a=1\n  Authorization: OAuth\n', 'nonce="SECRET_A"\nHost: x']),
+    [
+      { text: 'Authorization: OAuth [REDACTED]\n  Authorization: OAuth\n', absorbed: false },
+      { text: '[REDACTED]\nHost: x', absorbed: false },
+    ],
+  )
 })

@@ -4935,3 +4935,100 @@ test('D1 subagent consults inherit parent selection, isolate state, enforce per-
   const revRes = await inFlight
   assert.equal(revRes.outcome, 'superseded')
 })
+
+test('P0-3: sidecar disk recording and consult prompt redact folded parameterized Authorization headers', async (t) => {
+  const { engine, store, run } = setup(t, 'tool')
+  const sNonce = 'SIDECAR_NONCE_111'
+  const sResp = 'SIDECAR_RESP_222'
+  const sSig = 'SIDECAR_SIG_333'
+  const sAws = 'SIDECAR_AWS_444'
+  const sMac = 'SIDECAR_MAC_555'
+  const sAdv = 'SIDECAR_ADV_666'
+  const allSecrets = [sNonce, sResp, sSig, sAws, sMac, sAdv]
+
+  // User prompt, plain string tool_response, and tool_input with folded Digest/OAuth/AWS4/Hawk headers.
+  await run(
+    'UserPromptSubmit',
+    {
+      prompt: [
+        'Debug these headers:',
+        `Authorization: Digest username="m", realm="r",`,
+        `  nonce="${sNonce}", response="${sResp}"`,
+        'Host: user.example',
+        '',
+        '  keep_after_blank = true',
+      ].join('\n'),
+    },
+    'p03-side',
+  )
+  await run(
+    'PostToolUse',
+    {
+      tool_name: 'Bash',
+      tool_use_id: 'call-p03-folded',
+      tool_input: {
+        command: `curl -H 'Authorization: Hawk id="h1",\n  mac="${sMac}"' https://hawk.example`,
+      },
+      tool_response: [
+        `Authorization: OAuth oauth_consumer_key="ck",`,
+        `  oauth_signature="${sSig}"`,
+        'Accept: */*',
+        `Proxy-Authorization: AWS4-HMAC-SHA256 Credential=AK1/2026/us-east-1/s3/aws4_request,\r`,
+        `\tSignedHeaders=host,\r`,
+        `\tSignature=${sAws}\r`,
+        'Host: tool.example',
+      ].join('\n'),
+    },
+    'p03-side',
+  )
+
+  const sidecarDisk = readFileSync(store.log('p03-side'), 'utf8')
+  for (const sec of [sNonce, sResp, sSig, sAws, sMac]) {
+    assert.equal(sidecarDisk.includes(sec), false, `sidecar disk leaked ${sec}`)
+  }
+  assert.ok(sidecarDisk.includes('Host: user.example'))
+  assert.ok(sidecarDisk.includes('keep_after_blank = true'))
+  assert.ok(sidecarDisk.includes('Accept: */*'))
+  assert.ok(sidecarDisk.includes('Host: tool.example'))
+  assert.ok(sidecarDisk.includes('https://hawk.example'))
+
+  // Consult prompt, returned advice, and audit original also scrub folded continuations.
+  let captured = ''
+  const longAdvice =
+    Array.from({ length: 320 }, (_, i) => `word${i}`).join(' ') +
+    `\nAuthorization: Digest username="adv",\n  response="${sAdv}"\nHost: advice.example`
+  engine.send = async (_p, _m, _e, _k, prompt) => {
+    captured = prompt.blocks.map((b) => (b.type === 'text' ? b.text : '')).join('\n')
+    return { text: longAdvice, usage: { input: 1, output: 1, cached: 0 }, usageReported: true }
+  }
+  const res = await consult(engine, 'p03-side', 'tool')
+  assert.equal(res.outcome, 'advice')
+  const entry = store.history('p03-side')[0]!
+  assert.equal(entry.hasOriginal, true)
+  const original = store.original('p03-side', entry.seq)
+  for (const sec of allSecrets) {
+    assert.equal(captured.includes(sec), false, `consult prompt leaked ${sec}`)
+    assert.equal(res.text.includes(sec), false, `advice leaked ${sec}`)
+    assert.equal(original.includes(sec), false, `audit original leaked ${sec}`)
+  }
+  assert.ok(captured.includes('Host: user.example'))
+  assert.ok(captured.includes('Host: tool.example'))
+  assert.ok(captured.includes('keep_after_blank = true'))
+  assert.ok(original.includes('Host: advice.example'))
+
+  // Off mode still records redacted sidecar without leaking folded continuations.
+  select(store, 'p03-off', { mode: 'off' })
+  await run(
+    'PostToolUse',
+    {
+      tool_name: 'Bash',
+      tool_use_id: 'call-p03-off',
+      tool_input: {},
+      tool_response: `Authorization: Digest username="off",\n  response="${sResp}"\nHost: off.example`,
+    },
+    'p03-off',
+  )
+  const offSidecar = readFileSync(store.log('p03-off'), 'utf8')
+  assert.equal(offSidecar.includes(sResp), false, 'off-mode sidecar leaked folded Digest response')
+  assert.ok(offSidecar.includes('Host: off.example'))
+})
