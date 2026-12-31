@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { randomUUID, X509Certificate } from 'node:crypto'
 import { Resolver } from 'node:dns/promises'
 import { EventEmitter, once } from 'node:events'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import https from 'node:https'
 import net from 'node:net'
@@ -70,6 +70,63 @@ async function listen6(t: TestContext, server: http.Server | https.Server) {
 }
 
 const greeting = JSON.stringify({ choices: [{ message: { content: 'ipv6 loopback' } }] })
+
+// A one-day self-signed TLS certificate generated via `-config` (instead of
+// `-addext`) so OpenSSL 1.1/3/4, Apple LibreSSL and Windows Git OpenSSL all
+// accept the SAN extension.
+function selfSignedCert(t: TestContext, prefix: string, host: string) {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const config = [
+    '[req]',
+    'distinguished_name = dn',
+    'x509_extensions = ext',
+    'prompt = no',
+    '',
+    '[dn]',
+    `CN = ${host}`,
+    '',
+    '[ext]',
+    'basicConstraints = critical, CA:TRUE',
+    'keyUsage = critical, digitalSignature, keyEncipherment, keyCertSign',
+    'extendedKeyUsage = serverAuth',
+    `subjectAltName = DNS:${host}`,
+    '',
+  ].join('\n')
+  writeFileSync(join(dir, 'openssl.cnf'), config)
+  const openssl =
+    process.platform === 'win32' &&
+    existsSync('C:\\Program Files\\Git\\usr\\bin\\openssl.exe') &&
+    !process.env.PATH?.toLowerCase().includes('\\git\\usr\\bin')
+      ? 'C:\\Program Files\\Git\\usr\\bin\\openssl.exe'
+      : 'openssl'
+  execFileSync(
+    openssl,
+    [
+      'req',
+      '-x509',
+      '-nodes',
+      '-newkey',
+      'rsa:2048',
+      '-days',
+      '1',
+      '-config',
+      'openssl.cnf',
+      '-extensions',
+      'ext',
+      '-keyout',
+      'server.key',
+      '-out',
+      'server.crt',
+    ],
+    { cwd: dir, stdio: 'ignore', windowsHide: true },
+  )
+  const cert = readFileSync(join(dir, 'server.crt'), 'utf8')
+  const parsed = new X509Certificate(cert)
+  assert.equal(parsed.subjectAltName, `DNS:${host}`)
+  assert.equal(parsed.ca, true)
+  return { cert, key: readFileSync(join(dir, 'server.key')) }
+}
 
 // A port that was free a moment ago: even a test that failed to intercept its
 // sockets could not reach a real service on it.
@@ -171,29 +228,12 @@ test('a gateway listening on [::1] only still answers for localhost over HTTP an
   assert.equal(hits, 1)
 
   // A one-day certificate for localhost, issued for this test only.
-  const dir = mkdtempSync(join(tmpdir(), 'advisor-ipv6-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const options = { cwd: dir, stdio: 'ignore' as const, windowsHide: true }
-  const args = [
-    'req', '-x509', '-nodes', '-newkey', 'rsa:2048', '-days', '1',
-    '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost',
-    '-keyout', 'server.key', '-out', 'server.crt',
-  ]
-  if (
-    process.platform === 'win32' &&
-    existsSync('C:\\Program Files\\Git\\usr\\bin\\openssl.exe') &&
-    !process.env.PATH?.toLowerCase().includes('\\git\\usr\\bin')
-  ) {
-    execFileSync('C:\\Program Files\\Git\\usr\\bin\\openssl.exe', args, options)
-  } else {
-    execFileSync('openssl', args, options)
-  }
-  const cert = readFileSync(join(dir, 'server.crt'), 'utf8')
+  const { cert, key } = selfSignedCert(t, 'advisor-ipv6-', 'localhost')
   let served = 0
   const secure = await listen6(
     t,
     https.createServer(
-      { cert, key: readFileSync(join(dir, 'server.key')) },
+      { cert, key },
       (_req, res) => {
         served++
         res.end(greeting)
@@ -379,42 +419,13 @@ test('metadata, private networks and reserved literals are rejected even with pr
 
 test('HTTPS_PROXY CONNECT preserves TLS verification and keeps target and proxy credentials separate', async (t) => {
   const proxy = env(t)
-  const dir = mkdtempSync(join(tmpdir(), 'advisor-tls-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const openssl =
-    process.platform === 'win32' &&
-    existsSync('C:\\Program Files\\Git\\usr\\bin\\openssl.exe') &&
-    !process.env.PATH?.toLowerCase().includes('\\git\\usr\\bin')
-      ? 'C:\\Program Files\\Git\\usr\\bin\\openssl.exe'
-      : 'openssl'
-  execFileSync(
-    openssl,
-    [
-      'req',
-      '-x509',
-      '-nodes',
-      '-newkey',
-      'rsa:2048',
-      '-days',
-      '1',
-      '-subj',
-      '/CN=api.example.org',
-      '-addext',
-      'subjectAltName=DNS:api.example.org',
-      '-keyout',
-      'server.key',
-      '-out',
-      'server.crt',
-    ],
-    { cwd: dir, stdio: 'ignore', windowsHide: true },
-  )
-  const cert = readFileSync(join(dir, 'server.crt'), 'utf8')
+  const { cert, key } = selfSignedCert(t, 'advisor-tls-', 'api.example.org')
   const roots = tls.getCACertificates()
   tls.setDefaultCACertificates([cert])
   t.after(() => tls.setDefaultCACertificates(roots))
   const credential = randomUUID()
   let received = 0
-  const origin = https.createServer({ cert, key: readFileSync(join(dir, 'server.key')) }, (req, res) => {
+  const origin = https.createServer({ cert, key }, (req, res) => {
     received++
     assert.equal(req.url, '/messages')
     assert.equal(req.headers.host, 'api.example.org:8443')
