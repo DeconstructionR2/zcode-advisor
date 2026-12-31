@@ -6,7 +6,7 @@
 
 平时让快模型写代码，遇到拿不准的设计决策、排查卡壳，或者准备交活前，让更强的独立模型带着**完整上下文**帮你把一遍关。
 
-完全基于 ZCode 官方插件接口实现，**不修改 ZCode 本体**，安装后默认关闭（`off`）。支持 **Windows** 与 **Linux** 桌面端；**macOS** 提供实验性核心支持（直接复用 `linux-x64` 包，暂不含对话栏快捷按钮）。
+完全基于 ZCode 官方插件接口实现，**不修改 ZCode 本体**，安装后默认关闭（`off`）。支持 **Windows** 与 **Linux** 桌面端；**macOS**（Apple Silicon / Intel）提供实验性核心支持（独立提供 `macos.zip` 发布包，暂不含对话栏快捷按钮）。
 
 > 独立社区开源插件，不是 ZCode 官方内置功能或官方市场上架条目。
 
@@ -29,7 +29,8 @@
 
 1. 去 [Releases](https://github.com/DeconstructionR2/zcode-advisor/releases) 下载对应平台的压缩包：
    - Windows：`zcode-advisor-vX.Y.Z-win-x64.zip`
-   - Linux / macOS：`zcode-advisor-vX.Y.Z-linux-x64.zip`（macOS 直接复用此包）
+   - Linux：`zcode-advisor-vX.Y.Z-linux-x64.zip`
+   - macOS（Apple Silicon / Intel 通用）：`zcode-advisor-vX.Y.Z-macos.zip`（无原生二进制，与 Linux 包内容一致）
 2. 解压到一个固定目录（如 `D:\zcode-plugins\zcode-advisor` 或 `~/zcode-plugins/zcode-advisor`）。
 3. 在 ZCode Desktop 打开 **插件市场 → 添加 → 添加插件市场**，填入刚才解压目录的绝对路径。
 4. 在 **个人 → dev-zcode-advisor → 顾问 · Advisor** 点击安装，并到 **设置 → 插件** 确认已启用。

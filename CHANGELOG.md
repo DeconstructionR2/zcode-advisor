@@ -14,7 +14,7 @@
 
 ### 新增
 - **macOS 实验性核心支持与三端 CI**（[#10](https://github.com/DeconstructionR2/zcode-advisor/pull/10)、[#11](https://github.com/DeconstructionR2/zcode-advisor/pull/11)）：
-  - 核心功能（Hooks + MCP + 侧栏面板）可直接复用 `linux-x64` 发布包在 macOS（Apple Silicon / Intel，无原生二进制）运行；对话栏快捷按钮暂不支持，真机桌面端端到端验收待社区反馈。
+  - 核心功能（Hooks + MCP + 侧栏面板）支持 macOS（Apple Silicon / Intel 通用，无原生二进制），同步提供独立安装包 `zcode-advisor-v0.3.1-macos.zip`（与 `linux-x64.zip` 内容一致）；对话栏快捷按钮暂不支持，真机桌面端端到端验收待社区反馈。
   - 修复测试中的平台路径与自签名证书生成（兼容 Apple LibreSSL / OpenSSL / Windows Git OpenSSL），将 CI 扩展至 Windows / Linux / macOS arm64（Node 22 / 24 / 26）与 macOS Intel（Node 24），并统一设置 20 分钟作业超时。
 
 ### 修复与安全加固（脱敏专项闭环，脱敏新特性至此冻结）

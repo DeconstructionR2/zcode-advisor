@@ -6,7 +6,7 @@ A dual-model advisor plugin for [ZCode](https://github.com/zai-org/ZCode), inspi
 
 Let a fast model handle everyday coding, and call in a stronger independent model—with your **full session context**—whenever you face a tricky design choice, hit a wall, or are about to wrap up.
 
-Built purely on ZCode's official extension APIs—**no patches to ZCode itself**—and starts **off** by default. Supports **Windows** and **Linux** Desktop, with **experimental core support on macOS** (reuses the `linux-x64` package; composer shortcut button is not supported yet).
+Built purely on ZCode's official extension APIs—**no patches to ZCode itself**—and starts **off** by default. Supports **Windows** and **Linux** Desktop, with **experimental core support on macOS** (Apple Silicon & Intel via `macos.zip`; composer shortcut button is not supported yet).
 
 > Independent community open-source plugin, not a built-in ZCode feature or official marketplace listing.
 
@@ -29,7 +29,8 @@ Prerequisite: **Node.js 22.16+** available on ZCode Desktop's `PATH` (on macOS, 
 
 1. Grab the archive for your platform from [Releases](https://github.com/DeconstructionR2/zcode-advisor/releases):
    - Windows: `zcode-advisor-vX.Y.Z-win-x64.zip`
-   - Linux / macOS: `zcode-advisor-vX.Y.Z-linux-x64.zip` (macOS reuses this package directly)
+   - Linux: `zcode-advisor-vX.Y.Z-linux-x64.zip`
+   - macOS (Apple Silicon & Intel): `zcode-advisor-vX.Y.Z-macos.zip` (pure JS/HTML/JSON, same contents as the Linux package)
 2. Extract it to a permanent folder (e.g. `D:\zcode-plugins\zcode-advisor` or `~/zcode-plugins/zcode-advisor`).
 3. In ZCode Desktop, open **Plugin Marketplace → Add → Add Plugin Marketplace** and enter the absolute path to that folder.
 4. Install `zcode-advisor@dev-zcode-advisor` under **Personal → dev-zcode-advisor → Advisor**, and confirm it is enabled under **Settings → Plugins**.

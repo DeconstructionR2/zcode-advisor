@@ -197,7 +197,7 @@ jobs:
       - name: Run test suite
         run: npm test
 
-      - name: Package Linux x64 marketplace archive
+      - name: Package Linux & macOS marketplace archives
         id: pack
         env:
           TAG: ${{ steps.tag.outputs.tag }}
@@ -206,6 +206,7 @@ jobs:
           out_dir="$RUNNER_TEMP/release-assets"
           mkdir -p "$out_dir"
           name="zcode-advisor-$tag-linux-x64.zip"
+          macos_name="zcode-advisor-$tag-macos.zip"
           # The marketplace directory is the archive root, as in the Windows package.
           (cd dist/marketplace && zip -q -r -X "$out_dir/$name" .)
           entries=$(unzip -Z1 "$out_dir/$name")
@@ -228,23 +229,28 @@ jobs:
             fi
           done
           if grep -Fxq 'dist/relay.exe' <<< "$entries"; then
-            echo 'A Linux archive must not ship the Windows relay'
+            echo 'A non-Windows archive must not ship the Windows relay'
             exit 1
           fi
-          echo "Verified $(wc -l <<< "$entries") files in $name"
+          # Non-Windows builds ship pure JS/HTML/JSON with no native binaries, so
+          # macOS (Apple Silicon & Intel) uses the exact same archive contents.
+          cp "$out_dir/$name" "$out_dir/$macos_name"
+          echo "Verified $(wc -l <<< "$entries") files in $name and $macos_name"
           echo "zip=$out_dir/$name" >> "$GITHUB_OUTPUT"
+          echo "macos_zip=$out_dir/$macos_name" >> "$GITHUB_OUTPUT"
 
-      - name: Publish Linux archive and checksums
+      - name: Publish Linux & macOS archives and checksums
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.tag.outputs.tag }}
           ZIP: ${{ steps.pack.outputs.zip }}
+          MACOS_ZIP: ${{ steps.pack.outputs.macos_zip }}
         run: |
           sums="$RUNNER_TEMP/SHA256SUMS.txt"
           gh release download "$TAG" --pattern SHA256SUMS.txt --output "$sums"
-          # A rerun of only this job replaces its own line instead of adding a stale one.
-          { grep -v '  zcode-advisor-.*-linux-x64\.zip$' "$sums" || true; } > "$sums.new"
-          (cd "$(dirname "$ZIP")" && sha256sum "$(basename "$ZIP")") >> "$sums.new"
+          # A rerun of only this job replaces its own lines instead of adding stale ones.
+          { grep -Ev '  zcode-advisor-.*-(linux-x64|macos)\.zip$' "$sums" || true; } > "$sums.new"
+          (cd "$(dirname "$ZIP")" && sha256sum "$(basename "$ZIP")" "$(basename "$MACOS_ZIP")") >> "$sums.new"
           mv "$sums.new" "$sums"
-          gh release upload "$TAG" "$ZIP" --clobber
+          gh release upload "$TAG" "$ZIP" "$MACOS_ZIP" --clobber
           gh release upload "$TAG" "$sums" --clobber
