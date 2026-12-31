@@ -149,5 +149,7 @@ jobs:
       - name: Build production bundle
         run: npm run build
 
-      - name: Run test suite with coverage
-        run: npm run test:coverage
+      # Skip V8 coverage instrumentation on the slower Intel VM so linearity
+      # timing gates stay reliable; coverage is already collected on the other 9 jobs.
+      - name: Run test suite
+        run: npm test
