@@ -19,7 +19,13 @@ import {
   reviewText,
   toolFallback,
 } from '../src/core/prompts.ts'
-import { diffSpans, opensParameterValueBefore, redactCredentials, redactParts } from '../src/core/redact.ts'
+import {
+  diffSpans,
+  isCookieHeaderValue,
+  opensParameterValueBefore,
+  redactCredentials,
+  redactParts,
+} from '../src/core/redact.ts'
 import {
   formatMessageLines,
   MAX_TOOL_RESULT_CHARS,
@@ -3932,4 +3938,440 @@ test('P0-3: folded headers stop unconditionally before indented nested Authoriza
       { text: '[REDACTED]\nHost: x', absorbed: false },
     ],
   )
+})
+
+test('P0-2: Channel 3 HTTP Cookie / Set-Cookie headers redact across single-string, folded continuations, JSON-escaped depths 1-4, redactParts, and two-pass serialize', () => {
+  const s1 = 'P02_HDR_AAA'
+  const s2 = 'P02_HDR_BBB'
+  const s3 = 'P02_HDR_CCC'
+  const clean = redactCredentials
+
+  // 1. Table-driven structural predicate (`isCookieHeaderValue`) for all three signals + negative contrast.
+  for (const pos of [
+    'sid=abc123',
+    'sid=abc123; csrftoken=xyz789',
+    'session abc123; csrf=xyz789',
+    'opaque_tok; Path=/',
+    'opaque_tok; HttpOnly',
+    'opaque_tok; Secure',
+    'opaque_tok; Partitioned',
+    'opaque_tok; SameSite=Strict',
+    'opaque_tok; Max-Age=3600',
+    'opaque_tok; Domain=.example.com',
+    'opaque_tok; Expires=Wed, 21 Oct 2026 07:28:00 GMT',
+    'opaque_tok; Priority=High',
+    'opaque_tok; Secure\n  extra',
+    'opaque_tok;\n  Path=/; HttpOnly',
+    'S3cr3tT0k3n',
+    '  S3cr3tT0k3n  ',
+    'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc_def-123',
+    'YWJjZGVm==',
+    '__Host-sid=val',
+  ]) {
+    assert.equal(isCookieHeaderValue(pos), true, `expected true: ${pos}`)
+  }
+  for (const neg of [
+    '',
+    '   ',
+    'multi word prose without equals or attributes',
+    'hello; securely stored',
+    'hello; path to file',
+    'a == b',
+    'check a==b ok',
+    'check a===b ok',
+    '{',
+    '[',
+    '[REDACTED]',
+    'cookieValue,',
+    'readCookie(req)',
+    '"quoted"',
+    'two\n  words',
+    'sid=;',
+  ]) {
+    assert.equal(isCookieHeaderValue(neg), false, `expected false: ${neg}`)
+  }
+  assert.equal(isCookieHeaderValue('opaque;\\n\\tPath=/', 1), true)
+  assert.equal(isCookieHeaderValue('opaque;\\\\n\\\\tPath=/', 2), true)
+  assert.equal(isCookieHeaderValue('word1\\n  word2', 1), false)
+  assert.equal(isCookieHeaderValue('word1\\\\n  word2', 2), false)
+
+  // 2. Single-string Channel 3 matrix: case-insensitive keys, 3 structural signals, quotes, folding, nested stops.
+  for (const [label, input, expected] of [
+    ['Cookie multi-segment', `Cookie: sid=${s1}; csrftoken=${s2}`, 'Cookie: [REDACTED]'],
+    ['lowercase cookie', `cookie: sid=${s1}; csrftoken=${s2}`, 'cookie: [REDACTED]'],
+    ['Set-Cookie attrs', `Set-Cookie: sid=${s1}; Path=/; HttpOnly`, 'Set-Cookie: [REDACTED]'],
+    ['lowercase set-cookie', `set-cookie: sid=${s1}; Secure; SameSite=None; Partitioned`, 'set-cookie: [REDACTED]'],
+    ['mixed token + name=value', `Cookie: session ${s1}; csrf=${s2}`, 'Cookie: [REDACTED]'],
+    ['opaque + RFC 6265 attr', `Set-Cookie: ${s1}; Path=/; HttpOnly`, 'Set-Cookie: [REDACTED]'],
+    ['single opaque token Cookie', `Cookie: ${s1}`, 'Cookie: [REDACTED]'],
+    ['single opaque token lowercase', `cookie: ${s1}`, 'cookie: [REDACTED]'],
+    ['single JWT Set-Cookie', `Set-Cookie: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig_${s1}`, 'Set-Cookie: [REDACTED]'],
+    ['curl double-quoted', `curl -H "Cookie: sid=${s1}; csrftoken=${s2}" https://example.com`, 'curl -H "Cookie: [REDACTED]" https://example.com'],
+    ['curl single-quoted', `curl -H 'Set-Cookie: sid=${s1}; Path=/; HttpOnly' https://example.com`, "curl -H 'Set-Cookie: [REDACTED]' https://example.com"],
+    ['curl single opaque token', `curl -H "Cookie: ${s1}" https://example.com`, 'curl -H "Cookie: [REDACTED]" https://example.com'],
+    ['curl escaped inner quotes', `curl -H "Cookie: sid=\\"${s1}\\"; csrf=\\"${s2}\\"" https://example.com`, 'curl -H "Cookie: [REDACTED]" https://example.com'],
+    ['curl raw inner param quotes', `curl -H "Cookie: sid="${s1}"; csrf="${s2}"" https://example.com`, 'curl -H "Cookie: [REDACTED]" https://example.com'],
+    ['two curl headers on one line', `curl -H "Cookie: a=${s1}" -H "Set-Cookie: b=${s2}" https://x`, 'curl -H "Cookie: [REDACTED]" -H "Set-Cookie: [REDACTED]" https://x'],
+    ['rejected curl + valid curl on one line', `curl -H "Cookie: plain prose" -H "Set-Cookie: b=${s2}" https://x`, 'curl -H "Cookie: plain prose" -H "Set-Cookie: [REDACTED]" https://x'],
+    ['quoted cookie name + trailing pair', `Cookie: "sid"=${s1}; csrf=${s2}`, 'Cookie: [REDACTED]'],
+    ['quoted line 1 + folded line 2', `Cookie: "sid=${s1}"\n  csrf=${s2}\nHost: example.com`, 'Cookie: [REDACTED]\nHost: example.com'],
+    ['folded LF space', `Cookie: sid=${s1};\n  csrftoken=${s2}\nHost: example.com`, 'Cookie: [REDACTED]\nHost: example.com'],
+    ['folded CRLF tab', `Set-Cookie: sid=${s1};\r\n\tPath=/; HttpOnly\r\nHost: example.com`, 'Set-Cookie: [REDACTED]\r\nHost: example.com'],
+    ['folded CR space', `Cookie: sid=${s1};\r  csrftoken=${s2}\rHost: example.com`, 'Cookie: [REDACTED]\rHost: example.com'],
+    ['folded after valueless Secure flag', `Set-Cookie: ${s1}; Secure\r\n  extra=${s2}\r\nHost: example.com`, 'Set-Cookie: [REDACTED]\r\nHost: example.com'],
+    ['indented key + sibling Host stop', `  Cookie: sid=${s1};\n    csrftoken=${s2}\n  Host: example.com`, '  Cookie: [REDACTED]\n  Host: example.com'],
+    ['blank line stops fold', `Cookie: sid=${s1};\n\n  keep_after_blank`, 'Cookie: [REDACTED]\n\n  keep_after_blank'],
+    ['whitespace-only line stops fold', `Cookie: sid=${s1};\n   \t \n  keep_after_ws`, 'Cookie: [REDACTED]\n   \t \n  keep_after_ws'],
+    ['nested Cookie header stops fold', `Cookie: sid=${s1};\n  Set-Cookie: sid=${s2}; Path=/\nHost: x`, 'Cookie: [REDACTED]\n  Set-Cookie: [REDACTED]\nHost: x'],
+    ['nested Authorization stops fold', `Cookie: sid=${s1};\n  Authorization: Bearer\n${s2}\nHost: x`, 'Cookie: [REDACTED]\n  Authorization: Bearer\n[REDACTED]\nHost: x'],
+    ['tool_call raw json preserves closing tag', `<tool_call>{"h":"Cookie: sid=${s1}; csrf=${s2}"}</tool_call>`, '<tool_call>{"h":"Cookie: [REDACTED]"}</tool_call>'],
+    [
+      'tool_call escaped shell preserves closing tag',
+      `<tool_call>{"command":"curl -H \\"Cookie: sid=${s1}; csrf=${s2}\\" https://x"}</tool_call>`,
+      '<tool_call>{"command":"curl -H \\"Cookie: [REDACTED]\\" https://x"}</tool_call>',
+    ],
+  ] as const) {
+    const out = clean(input)
+    assert.equal(out, expected, label)
+    assert.equal(clean(out), out, `${label} not idempotent`)
+    for (const sec of [s1, s2, s3]) assert.equal(out.includes(sec), false, `${label} leaked ${sec}`)
+  }
+
+  // 3. JSON-escaped HTTP headers (literal/escaped `\n`, `\r\n`, `\t`, spaces, curl) across depths 1..4.
+  const jsonSeeds: ReadonlyArray<Record<string, string>> = [
+    { raw: `Host: keep.example\nCookie: sid=${s1};\n\tcsrftoken=${s2}\nAccept: */*`, keep: 'ok' },
+    { raw: `Cookie: sid=${s1};\r\n\tPath=/; HttpOnly\r\nAccept: */*`, keep: 'ok' },
+    { raw: `Host: keep.example\n  Cookie: sid=${s1};\n    csrftoken=${s2}\n  Host: sibling.example`, keep: 'ok' },
+    { raw: `  Cookie: sid=${s1};\n    csrftoken=${s2}\n  Host: sibling.example`, keep: 'ok' },
+    { raw: `Host: keep.example\ncookie: ${s1}\nAccept: */*`, keep: 'ok' },
+    { raw: `Cookie: sid="${s1}"; csrf="${s2}"`, keep: 'ok' },
+    { raw: `Cookie: sid=${s1};\n\n  keep_after_blank = true`, keep: 'ok' },
+    { raw: `Cookie: sid=${s1};\n   \t \n  keep_after_ws = true`, keep: 'ok' },
+    { cmd: `curl -H "Cookie: sid=${s1};\n  csrftoken=${s2}" https://keep.example`, keep: 'ok' },
+    { cmd: `curl -H 'Set-Cookie: sid=${s1};\n  Path=/; HttpOnly' https://keep.example`, keep: 'ok' },
+  ]
+  for (const seed of jsonSeeds) {
+    let encoded = JSON.stringify(seed)
+    for (let depth = 1; depth <= 4; depth++) {
+      const out = clean(encoded)
+      assert.equal(out.includes(s1), false, `json depth=${depth} leaked s1: ${out}`)
+      assert.equal(out.includes(s2), false, `json depth=${depth} leaked s2: ${out}`)
+      assert.equal(clean(out), out, `json depth=${depth} idempotent: ${out}`)
+      let decoded: unknown = out
+      for (let d = 0; d < depth; d++) decoded = JSON.parse(decoded as string)
+      const obj = decoded as Record<string, string>
+      assert.equal(obj.keep, 'ok', `json depth=${depth} damaged keep`)
+      const body = obj.raw ?? obj.cmd ?? ''
+      const orig = seed.raw ?? seed.cmd ?? ''
+      for (const keepWord of ['Accept: */*', 'Host: sibling.example', 'https://keep.example', 'keep_after_blank', 'keep_after_ws']) {
+        if (orig.includes(keepWord)) assert.ok(body.includes(keepWord), `json depth=${depth} lost ${keepWord}: ${body}`)
+      }
+      encoded = JSON.stringify(encoded)
+    }
+  }
+
+  // 4. Reverse & §5.2.4 / §5.2.5 boundary cases must survive untouched in plain text and JSON depths 1..3.
+  const reverseCases = [
+    'cookie_banner: true',
+    'cookieConsent = false',
+    'cookie_policy: strict',
+    'max_cookie_size = 4096',
+    'enable_cookies: true',
+    'cookies.txt',
+    'Please clear your browser cookie before retrying.',
+    'interface Req { cookie: Cookie }',
+    'interface Session { cookie: Cookie | undefined; id: string }',
+    'const cookie = await jar.get(url);',
+    'headers.cookie = readCookie(req);',
+    'const opts = { cookie: cookieValue, accept: acceptValue };',
+    'const opts = {\n  cookie: cookieValue,\n  accept: acceptValue,\n}',
+    'session:\n  cookie:\n    secure: true\n  rolling: true',
+    'session:\n  cookie:\n    name: a=b\n  rolling: true',
+    'session:\n  cookie:\n    "secure": true\n  rolling: true',
+    'To set a cookie: call document.cookie with name=value',
+    'Use the `Set-Cookie:` response header to send cookies.',
+    'Use "Set-Cookie:" response header',
+    'say "hello"Cookie: sid=1',
+    "say 'hello'Cookie: sid=1",
+    'x-cookie: sid=1',
+    'Set_Cookie: sid=1',
+    'Cookie: malformed multi word prose without equals or attributes',
+    'cookie://local/path',
+    'curl --cookie "sid=1" https://example.com',
+    'res.cookie("sid", "value")',
+    'cookies: "chocolate"',
+  ]
+  for (const sample of reverseCases) {
+    assert.equal(clean(sample), sample, `plain reverse false positive: ${sample}`)
+    let encoded = JSON.stringify({ text: sample, keep: 'ok' })
+    for (let depth = 1; depth <= 3; depth++) {
+      assert.equal(clean(encoded), encoded, `json depth=${depth} reverse false positive: ${sample}`)
+      encoded = JSON.stringify(encoded)
+    }
+  }
+
+  // 5. Cross-chunk `redactParts` seams, image barriers, split keys/arrays/quotes, YAML split, and custom callbacks.
+  for (const [label, parts] of [
+    ['no trailing LF', [`Cookie: sid=${s1};`, `  csrf=${s2}`]],
+    ['trailing LF seam', [`Cookie: sid=${s1};\n`, `  csrf=${s2}`]],
+    ['trailing CRLF seam', [`Set-Cookie: sid=${s1};\r\n`, `\tPath=/; HttpOnly`]],
+    ['split CRLF seam', [`Cookie: sid=${s1};\r`, `\n  csrf=${s2}`]],
+  ] as const) {
+    for (const ab of [undefined, [false], [false, false]] as const) {
+      const merged = redactParts(parts, { afterBreak: ab })
+      assert.deepEqual(merged, [
+        { text: merged[0]!.text, absorbed: false },
+        { text: '', absorbed: true },
+      ], `${label} merge ab=${JSON.stringify(ab)}`)
+      assert.equal(merged[0]!.text.includes(s1), false)
+    }
+    for (const ab of [[true], [false, true]] as const) {
+      const blocked = redactParts(parts, { afterBreak: ab })
+      assert.equal(blocked[1]!.text, parts[1], `${label} break crossed barrier`)
+      assert.equal(blocked[1]!.absorbed, false)
+    }
+  }
+  assert.deepEqual(redactParts(['Coo', `kie: sid=${s1}; csrf=${s2}`]), [
+    { text: 'Coo', absorbed: false },
+    { text: 'kie: [REDACTED]', absorbed: false },
+  ])
+  assert.deepEqual(redactParts(['Set-', `Cookie: sid=${s1}; Path=/`]), [
+    { text: 'Set-', absorbed: false },
+    { text: 'Cookie: [REDACTED]', absorbed: false },
+  ])
+  assert.deepEqual(redactParts(['Cookie: ', `sid=${s1}; csrf=${s2}`]), [
+    { text: 'Cookie: ', absorbed: false },
+    { text: '[REDACTED]', absorbed: false },
+  ])
+  assert.deepEqual(redactParts(['{"cook', `ie": "sid=${s1}"}`]), [
+    { text: '{"cook', absorbed: false },
+    { text: 'ie": "[REDACTED]"}', absorbed: false },
+  ])
+  assert.deepEqual(redactParts([`{"Set-Cookie": ["sid=${s1}`, `", "csrf=${s2}"]}`]), [
+    { text: '{"Set-Cookie": "[REDACTED]"', absorbed: false },
+    { text: '}', absorbed: false },
+  ])
+  assert.deepEqual(redactParts([`curl -H "Cookie: sid=${s1}`, `; csrf=${s2}" https://x`]), [
+    { text: 'curl -H "Cookie: [REDACTED]', absorbed: false },
+    { text: '" https://x', absorbed: false },
+  ])
+  assert.deepEqual(redactParts([`{"r":"Cookie: sid=${s1}"}`, 'tail block']), [
+    { text: '{"r":"Cookie: [REDACTED]"}', absorbed: false },
+    { text: 'tail block', absorbed: false },
+  ])
+  assert.deepEqual(redactParts([`curl -H "Cookie: sid=${s1}`, 'Please keep "quoted" text']), [
+    { text: 'curl -H "Cookie: [REDACTED]', absorbed: false },
+    { text: 'Please keep "quoted" text', absorbed: false },
+  ])
+  assert.deepEqual(redactParts(['session:', '  cookie:', '    "secure": true', '  rolling: true']), [
+    { text: 'session:', absorbed: false },
+    { text: '  cookie:', absorbed: false },
+    { text: '    "secure": true', absorbed: false },
+    { text: '  rolling: true', absorbed: false },
+  ])
+  for (const [label, fn, marker] of [
+    ['standard', (s: string) => s.replaceAll('ORTHO_CK_99', '[REDACTED]'), '[REDACTED]'],
+    ['non-standard', (s: string) => s.replaceAll('ORTHO_CK_99', '***ORTHO***'), '***ORTHO***'],
+  ] as const) {
+    assert.deepEqual(
+      redactParts([`Cookie: sid=${s1};\n`, `  csrf=${s2}`, 'tail ORTHO_CK_99'], { custom: fn, afterBreak: [false, false] }),
+      [
+        { text: 'Cookie: [REDACTED]', absorbed: false },
+        { text: '', absorbed: true },
+        { text: `tail ${marker}`, absorbed: false },
+      ],
+      `custom ${label} merge`,
+    )
+    assert.deepEqual(
+      redactParts([`Cookie: sid=${s1};\n`, `  csrf=${s2} ORTHO_CK_99`, 'Host: x'], { custom: fn, afterBreak: [true, false] }),
+      [
+        { text: 'Cookie: [REDACTED]\n', absorbed: false },
+        { text: `  csrf=${s2} ${marker}`, absorbed: false },
+        { text: 'Host: x', absorbed: false },
+      ],
+      `custom ${label} barrier`,
+    )
+  }
+
+  // 6. Real two-pass `serialize()` + fallback rescan across user, assistant, reasoning, tool_call, and tool_result.
+  const tr = serialize(
+    {
+      system: ['Sys'],
+      askUser: false,
+      messages: [
+        {
+          id: 'u1',
+          role: 'user',
+          blocks: [
+            { type: 'text', text: `Cookie: sid=${s1};\n  csrftoken=${s2}\nHost: user.example` },
+            { type: 'text', text: 'interface Req { cookie: Cookie }\nsession:\n  cookie:\n    secure: true\n  rolling: true' },
+          ],
+        },
+        {
+          id: 'u2-split',
+          role: 'user',
+          blocks: [
+            { type: 'text', text: `Set-Cookie: sid=${s1};` },
+            { type: 'text', text: '  Path=/; HttpOnly' },
+            { type: 'text', text: 'Accept: */*' },
+          ],
+        },
+        {
+          id: 'u3-img',
+          role: 'user',
+          blocks: [
+            { type: 'text', text: `Cookie: sid=${s1};` },
+            { type: 'image', mime: 'image/png', data: 'AA==' },
+            { type: 'text', text: '  caption_after_img = keep_me' },
+          ],
+        },
+        {
+          id: 'a1',
+          role: 'assistant',
+          blocks: [
+            { type: 'reasoning', text: `Set-Cookie: ${s1}; Secure\nHost: reason.example` },
+            { type: 'call', callID: 'c1', name: 'Bash', input: { command: `curl -H "Cookie: sid=${s1}; csrf=${s2}" https://call.example` } },
+            { type: 'call', callID: 'c2', name: 'Fetch', input: { h: `Cookie: sid=${s1}; csrf=${s2}` } },
+            { type: 'call', callID: 'c3', name: 'Config', input: { cookie: `sid=${s1}`, 'Set-Cookie': [`a=${s1}`, `b=${s2}`] } },
+          ],
+        },
+        {
+          id: 't1',
+          role: 'tool',
+          blocks: [
+            {
+              type: 'result',
+              callID: 'c1',
+              name: 'Bash',
+              error: false,
+              output: `HTTP/1.1 200 OK\r\nSet-Cookie: ${s3};\r\n\tPath=/; HttpOnly\r\nHost: tool.example`,
+            },
+          ],
+        },
+      ],
+    },
+    { kind: 'tool', supportsImages: true, contextWindow: 100_000, boundaries: [], redact: clean },
+  )
+  const pass1 = tr.blocks.map((b) => (b.type === 'text' ? b.text : '')).join('\n')
+  const pass2 = tr.blocks.map((b) => (b.type === 'text' ? clean(b.text) : '')).join('\n')
+  for (const sec of [s1, s2, s3]) {
+    assert.equal(pass1.includes(sec), false, `two-pass pass1 leaked ${sec}`)
+    assert.equal(pass2.includes(sec), false, `two-pass pass2 leaked ${sec}`)
+  }
+  assert.equal((pass2.match(/<\/tool_call>/g) ?? []).length, 3, 'two-pass lost </tool_call>')
+  for (const keep of [
+    'Host: user.example',
+    'interface Req { cookie: Cookie }',
+    'secure: true',
+    'rolling: true',
+    'Accept: */*',
+    'caption_after_img = keep_me',
+    'Host: reason.example',
+    'https://call.example',
+    'Host: tool.example',
+  ]) {
+    assert.ok(pass2.includes(keep), `two-pass lost ${keep}`)
+  }
+  assert.equal(clean(pass2), pass2, 'two-pass serialize not idempotent')
+})
+
+test('P0-2: Plan C single-pass O(N) linearity gate stays under 250 ms and ratio < 3.0 on 4,000-anchor JSON strings and adversarial cookie shapes', () => {
+  const flatten = (s: string): string => Buffer.from(s, 'utf8').toString('utf8')
+  const shapes: ReadonlyArray<{
+    name: string
+    sizes: readonly [number, number, number]
+    run: (n: number) => void
+  }> = [
+    {
+      name: '4k Set-Cookie rejected anchors in 1 JSON string (\\n)',
+      sizes: [1_000, 2_000, 4_000],
+      run: (n) => {
+        const s = flatten('{"log":"' + 'Set-Cookie: plain prose here\\n'.repeat(n) + '"}')
+        assert.equal(redactCredentials(s), s)
+      },
+    },
+    {
+      name: '4k Set-Cookie accepted anchors in 1 JSON string (\\n)',
+      sizes: [1_000, 2_000, 4_000],
+      run: (n) => {
+        const s = flatten('{"log":"' + 'Set-Cookie: sid=1; Path=/\\n'.repeat(n) + '"}')
+        assert.equal(redactCredentials(s).includes('sid=1'), false)
+      },
+    },
+    {
+      name: '4k Cookie rejected single-line anchors in 1 JSON string',
+      sizes: [1_000, 2_000, 4_000],
+      run: (n) => {
+        const s = flatten('{"log":"' + 'Cookie: plain prose here '.repeat(n) + '"}')
+        assert.equal(redactCredentials(s), s)
+      },
+    },
+    {
+      name: '4k depth-2 JSON Set-Cookie anchors (\\\\n)',
+      sizes: [1_000, 2_000, 4_000],
+      run: (n) => {
+        const s = flatten(JSON.stringify('{"log":"' + 'Set-Cookie: plain prose\\n'.repeat(n) + '"}'))
+        assert.equal(redactCredentials(s), s)
+      },
+    },
+    {
+      name: '4k YAML cookie mapping blocks in 1 JSON string',
+      sizes: [1_000, 2_000, 4_000],
+      run: (n) => {
+        const s = flatten('{"y":"' + 'session:\\n  cookie:\\n    secure: true\\n'.repeat(n) + '"}')
+        assert.equal(redactCredentials(s), s)
+      },
+    },
+    {
+      name: '4k escaped inner quotes in 1 JSON string',
+      sizes: [1_000, 2_000, 4_000],
+      run: (n) => {
+        const s = flatten('{"log":"' + '\\"Set-Cookie: plain prose\\" '.repeat(n) + '"}')
+        assert.equal(redactCredentials(s), s)
+      },
+    },
+    {
+      name: '4k folded Set-Cookie + escaped tab in 1 JSON string',
+      sizes: [1_000, 2_000, 4_000],
+      run: (n) => {
+        const s = flatten('{"log":"' + 'Set-Cookie: sid=1;\\n\\tPath=/\\n'.repeat(n) + '"}')
+        assert.equal(redactCredentials(s).includes('sid=1'), false)
+      },
+    },
+    {
+      name: '4k indented x "Cookie: folded garbage lines',
+      sizes: [1_000, 2_000, 4_000],
+      run: (n) => {
+        const s = flatten('Cookie: plain prose\n' + '  x "Cookie: plain prose\n'.repeat(n))
+        assert.equal(redactCredentials(s), s)
+      },
+    },
+    {
+      name: '4k redactParts Set-Cookie rejected chunks',
+      sizes: [1_000, 2_000, 4_000],
+      run: (n) => {
+        const parts = Array.from({ length: n }, () => 'Set-Cookie: plain prose here')
+        assert.equal(redactParts(parts).length, n)
+      },
+    },
+  ]
+
+  for (const shape of shapes) {
+    // Warm up before timing the three doubling sizes.
+    for (let i = 0; i < 3; i++) shape.run(shape.sizes[0])
+    const best = [Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY]
+    for (let round = 0; round < 5; round++) {
+      for (let i = 0; i < 3; i++) {
+        const t0 = performance.now()
+        shape.run(shape.sizes[i]!)
+        const dt = performance.now() - t0
+        if (dt < best[i]!) best[i] = dt
+      }
+    }
+    const r1 = best[1]! / Math.max(0.05, best[0]!)
+    const r2 = best[2]! / Math.max(0.05, best[1]!)
+    assert.ok(r1 < 3.0, `${shape.name} first doubling ratio ${r1.toFixed(2)} >= 3.0 (${best.map((x) => x.toFixed(2)).join(', ')} ms)`)
+    assert.ok(r2 < 3.0, `${shape.name} second doubling ratio ${r2.toFixed(2)} >= 3.0 (${best.map((x) => x.toFixed(2)).join(', ')} ms)`)
+    assert.ok(best[2]! < 250, `${shape.name} max-size ${best[2]!.toFixed(2)} ms >= 250 ms`)
+  }
 })

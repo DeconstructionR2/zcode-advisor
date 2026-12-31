@@ -5032,3 +5032,117 @@ test('P0-3: sidecar disk recording and consult prompt redact folded parameterize
   assert.equal(offSidecar.includes(sResp), false, 'off-mode sidecar leaked folded Digest response')
   assert.ok(offSidecar.includes('Host: off.example'))
 })
+
+test('P0-2: sidecar disk recording, off mode, consult prompt, and audit original redact all three Cookie / Set-Cookie channels', async (t) => {
+  const { engine, store, run } = setup(t, 'tool')
+  const sLeaf1 = 'HOOK_CK_LEAF_111'
+  const sLeaf2 = 'HOOK_CK_LEAF_222'
+  const sCh2a = 'HOOK_CK_CH2_333'
+  const sCh2b = 'HOOK_CK_CH2_444'
+  const sCh3a = 'HOOK_CK_CH3_555'
+  const sCh3b = 'HOOK_CK_CH3_666'
+  const sTok = 'HOOK_CK_OPAQUE_777'
+  const sAdv = 'HOOK_CK_ADV_888'
+  const allSecrets = [sLeaf1, sLeaf2, sCh2a, sCh2b, sCh3a, sCh3b, sTok, sAdv]
+
+  await run(
+    'UserPromptSubmit',
+    {
+      prompt: [
+        'Inspect these cookies and config:',
+        `Cookie: sid=${sCh3a};`,
+        `  csrftoken=${sCh3b}`,
+        `Set-Cookie: ${sTok}`,
+        'Host: user.example',
+        'interface Req { cookie: Cookie }',
+        'session:',
+        '  cookie:',
+        '    secure: true',
+        '  rolling: true',
+      ].join('\n'),
+    },
+    'p02-side',
+  )
+  await run(
+    'PostToolUse',
+    {
+      tool_name: 'HttpFetch',
+      tool_use_id: 'call-p02-cookie',
+      tool_input: {
+        headers: {
+          Cookie: `sid=${sLeaf1}`,
+          'x-cookie': sLeaf2,
+          Set_Cookie: `raw=${sLeaf2}`,
+        },
+        cookie_banner: true,
+        setCookie: 'keep-camel-method',
+      },
+      tool_response: [
+        `{"cookie": "sid=${sCh2a}", "Set-Cookie": ["a=${sCh2a}", "b=${sCh2b}"], "keep": "ok"}`,
+        `curl -H "Cookie: sid=${sCh3a}; csrftoken=${sCh3b}" https://curl.example`,
+        JSON.stringify({ raw: `Host: json.example\nSet-Cookie: ${sCh3a};\n\tPath=/; HttpOnly\nAccept: */*` }),
+        'headers.cookie = readCookie(req);',
+      ].join('\n'),
+    },
+    'p02-side',
+  )
+
+  const sidecarDisk = readFileSync(store.log('p02-side'), 'utf8')
+  for (const sec of [sLeaf1, sLeaf2, sCh2a, sCh2b, sCh3a, sCh3b, sTok]) {
+    assert.equal(sidecarDisk.includes(sec), false, `sidecar disk leaked ${sec}`)
+  }
+  for (const keep of [
+    'Host: user.example',
+    'interface Req { cookie: Cookie }',
+    'rolling: true',
+    'cookie_banner',
+    'keep-camel-method',
+    'https://curl.example',
+    'Accept: */*',
+    'headers.cookie = readCookie(req);',
+  ]) {
+    assert.ok(sidecarDisk.includes(keep), `sidecar disk lost ${keep}`)
+  }
+
+  let captured = ''
+  const longAdvice =
+    Array.from({ length: 320 }, (_, i) => `word${i}`).join(' ') +
+    `\nSet-Cookie: sid=${sAdv};\n  Path=/; HttpOnly\nHost: advice.example`
+  engine.send = async (_p, _m, _e, _k, prompt) => {
+    captured = prompt.blocks.map((b) => (b.type === 'text' ? b.text : '')).join('\n')
+    return { text: longAdvice, usage: { input: 1, output: 1, cached: 0 }, usageReported: true }
+  }
+  const res = await consult(engine, 'p02-side', 'tool')
+  assert.equal(res.outcome, 'advice')
+  const entry = store.history('p02-side')[0]!
+  assert.equal(entry.hasOriginal, true)
+  const original = store.original('p02-side', entry.seq)
+  for (const sec of allSecrets) {
+    assert.equal(captured.includes(sec), false, `consult prompt leaked ${sec}`)
+    assert.equal(res.text.includes(sec), false, `advice leaked ${sec}`)
+    assert.equal(original.includes(sec), false, `audit original leaked ${sec}`)
+  }
+  assert.ok(captured.includes('Host: user.example'))
+  assert.ok(captured.includes('https://curl.example'))
+  assert.ok(captured.includes('headers.cookie = readCookie(req);'))
+  assert.ok(original.includes('Host: advice.example'))
+
+  // Off mode still records redacted sidecar across Channel 1 and Channel 3 without leaking cookies.
+  select(store, 'p02-off', { mode: 'off' })
+  await run(
+    'PostToolUse',
+    {
+      tool_name: 'HttpFetch',
+      tool_use_id: 'call-p02-off',
+      tool_input: { headers: { 'Set-Cookie': [`sid=${sLeaf1}; Path=/`] }, cookieConsent: false },
+      tool_response: `Cookie: sid=${sCh3a};\n  csrftoken=${sCh3b}\nHost: off.example`,
+    },
+    'p02-off',
+  )
+  const offSidecar = readFileSync(store.log('p02-off'), 'utf8')
+  assert.equal(offSidecar.includes(sLeaf1), false, 'off-mode sidecar leaked Channel 1 Set-Cookie')
+  assert.equal(offSidecar.includes(sCh3a), false, 'off-mode sidecar leaked Channel 3 Cookie line 1')
+  assert.equal(offSidecar.includes(sCh3b), false, 'off-mode sidecar leaked Channel 3 folded continuation')
+  assert.ok(offSidecar.includes('Host: off.example'))
+  assert.ok(offSidecar.includes('cookieConsent'))
+})
