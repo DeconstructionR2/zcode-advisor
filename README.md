@@ -6,7 +6,7 @@
 
 平时让快模型写代码，遇到拿不准的设计决策、排查卡壳，或者准备交活前，把完整上下文交给更强的独立模型帮你把一遍关。
 
-完全基于 ZCode 官方插件接口（Hooks + MCP + 侧栏面板）实现，**不修改 ZCode 本体**，安装后默认关闭（`off`），支持 **Windows x64 和 Linux x64 桌面端**（Windows 实测 4.2.0，Linux 实测 4.2.1 `/opt/ZCode` 布局）。
+完全基于 ZCode 官方插件接口（Hooks + MCP + 侧栏面板）实现，**不修改 ZCode 本体**，安装后默认关闭（`off`），支持 **Windows x64 和 Linux x64 桌面端**（Windows 实测 4.2.0，Linux 实测 4.2.1 `/opt/ZCode` 布局）；**macOS** 提供实验性核心支持（Hooks + MCP + 侧栏面板复用 `linux-x64` 包，暂不含对话栏快捷按钮；尚未经过 macOS CI 与真机端到端验收，Apple Silicon 与 Intel 均无原生组件，欢迎 macOS 用户反馈）。
 
 > 独立社区开源插件，不是 ZCode 官方内置功能或官方市场上架条目。
 
@@ -26,9 +26,9 @@
 
 ### 方式一：直接下载 Release（推荐）
 
-只要 ZCode Desktop 能找到 **Node.js 22.16+**（Linux 用 nvm 时，桌面会话的 `PATH` 也要带上），不需要装任何编译器：
+只要 ZCode Desktop 能找到 **Node.js 22.16+**（Linux 用 nvm 时，桌面会话的 `PATH` 也要带上；macOS 仍需在登录 shell 或 Homebrew `PATH` 中安装 Node.js 22.16+——ZCode 自带的 Node 回退仅覆盖 MCP，不覆盖 Hooks），不需要装任何编译器：
 
-1. 去 [Releases](https://github.com/DeconstructionR2/zcode-advisor/releases) 下载对应平台的 **`zcode-advisor-vX.Y.Z-win-x64.zip`** 或 **`zcode-advisor-vX.Y.Z-linux-x64.zip`**（可对照 `SHA256SUMS.txt` 校验），解压到一个固定目录（如 `D:\zcode-plugins\zcode-advisor` 或 `~/zcode-plugins/zcode-advisor`）。
+1. 去 [Releases](https://github.com/DeconstructionR2/zcode-advisor/releases) 下载对应平台的 **`zcode-advisor-vX.Y.Z-win-x64.zip`** 或 **`zcode-advisor-vX.Y.Z-linux-x64.zip`**（macOS 直接复用 `linux-x64` 包，不含原生二进制；可对照 `SHA256SUMS.txt` 校验），解压到一个固定目录（如 `D:\zcode-plugins\zcode-advisor` 或 `~/zcode-plugins/zcode-advisor`）。
 2. 在 ZCode Desktop 里打开 **插件市场 → 添加 → 添加插件市场**，填入解压目录的绝对路径（目录里直接有 `marketplace.json`）。
 3. 在 **个人 → dev-zcode-advisor → 顾问 · Advisor** 安装 `zcode-advisor@dev-zcode-advisor`。
 4. 去 **设置 → 插件** 确认已经启用。
@@ -37,7 +37,7 @@
 
 ### 方式二：从源码构建
 
-需要 Node.js 22.x 和 npm（跑测试需要 22.22.2 或更新的 22.x；`npm test` 会先自动构建）。Windows 编译原生中继 `native/relay.c` 还需 `x86_64-w64-mingw32` MinGW-w64 GCC（可用 `CC` 指定 `gcc.exe` 路径）；Linux 不需要编译器：
+需要 Node.js 22.16+（跑测试需要 22.22.2+，如 22.x / 24.x / 26.x；`npm test` 会先自动构建）和 npm。Windows 编译原生中继 `native/relay.c` 还需 `x86_64-w64-mingw32` MinGW-w64 GCC（可用 `CC` 指定 `gcc.exe` 路径）；Linux 与 macOS 不需要编译器（macOS 测试套兼容修复与 CI 尚在待办中，见 [docs/roadmap.md](docs/roadmap.md)）：
 
 ```bash
 npm ci
@@ -117,7 +117,7 @@ npm test
 
 ## 对话栏快捷按钮（可选）
 
-不装挂件也能完整使用侧栏和 `/advisor`。如果想在主模型选择器左边加一个带状态动画的快捷按钮（窄栏自动缩成图标，点开直接看账本）：
+不装挂件也能完整使用侧栏和 `/advisor`。如果想在主模型选择器左边加一个带状态动画的快捷按钮（窄栏自动缩成图标，点开直接看账本；目前仅支持 Windows x64 与 Linux x64，macOS 暂不支持）：
 
 - **已经装了 `zcode-pro`**：会自动复用 `127.0.0.1:9333`（可用 `ZCODEPRO_CDP_PORT` 改端口）。想手动试挂跑 `node dist/zcode-pro.mjs --once`，不想自动挂设 `ZCODE_ADVISOR_COMPOSER=0`。
 - **独立启动（没装 `zcode-pro`）**：先完全退出 ZCode（含托盘），运行 **`dist/start-advisor.cmd`**（Windows）或 **`dist/start-advisor.sh`**（Linux），会用 `127.0.0.1:9335` 拉起并挂载（已有可信实例则直接复用；Linux 9335 冷启动路径目前尚未在真机端到端验收）。手动常驻跑 `node dist/cdp.mjs --port=9335`（支持 `--once`）。
@@ -145,7 +145,7 @@ npm test
   - Base URL：Chat / Responses 一般带 `/v1`；Anthropic / MiniMax Messages 填服务根或 `/anthropic`（自动补 `/v1/messages`）；Gemini 默认 `/v1beta`。已存密钥的供应商想换地址，请新建 ID 或先删旧项。
   - 支持 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`；显式本机网关（`127.0.0.1` / `localhost` / `[::1]`）直连，拦截未放行私网、云元数据地址和 HTTP 重定向。代理本身也必须是回环或公网地址：指向局域网或内网主机名的代理会被直接拒绝，不会回退直连。
 - **中继与排障**：
-  - Windows 用私有命名管道 `relay.exe` 转发 Hook（MCP 未就绪时自动退回 Node CLI）；Linux 直接走 Node CLI（每事件约 80 ms；短 Hook 超时 5 秒，评审 Hook 超时 10 分钟）。`PreToolUse` 仅对 `advisor` 工具自动放行。
+  - Windows 用私有命名管道 `relay.exe` 转发 Hook（MCP 未就绪时自动退回 Node CLI）；Linux 与 macOS 直接走 Node CLI（Linux 实测每事件约 80 ms；短 Hook 超时 5 秒，评审 Hook 超时 10 分钟）。`PreToolUse` 仅对 `advisor` 工具自动放行。
   - 排障设 `ZCODE_ADVISOR_DEBUG=1`，只在 `stderr` 输出错误码与标识符，不打印密钥、正文或本机路径。
 
 </details>
@@ -155,9 +155,8 @@ npm test
 ## 路线图与开发记录
 
 - 权威总账（已闭环功能、产品裁决、测试债、发版前真机验收项与已否决方案）：[docs/roadmap.md](docs/roadmap.md)
-- 代码审查、同类插件调研与近期阶段记录：[生态对比与审查](docs/2026-12-22-review-and-ecosystem.md)、[Phase 1](docs/2026-12-23-phase1-fixes.md)、[Phase 2](docs/2026-12-23-phase2-storage-resilience.md)、[Phase 3](docs/2026-12-23-phase3-context-concurrency.md)、[D1 子智能体实现](docs/2026-12-23-decisions-and-d1-subagent.md)、[三轮复验与收口记录](docs/2026-12-23-round3-review-backlog.md)。
-- 早期历史记录（`2026-12-16` 至 `2026-12-17`）已归档清理，需要时可用 `git show da10583:docs/<文件名>` 查看。
-- 工程面调优（依赖升级、版本号单一来源、构建与测试门禁、CI）的交接记录：[2026-12-27-engineering-tuning-handoff.md](docs/2026-12-27-engineering-tuning-handoff.md)。
+- 架构评估与性能优化建议：[docs/2026-12-27-architecture-and-performance-assessment.md](docs/2026-12-27-architecture-and-performance-assessment.md)；阶段 1 脱敏修复批次的验收标准与已知限制：[docs/2026-12-28-phase1-acceptance.md](docs/2026-12-28-phase1-acceptance.md)。
+- 历史工作记录已归档清理：`2026-12-16` 至 `2026-12-17` 的记录可用 `git show da10583:docs/<文件名>` 查看；`2026-12-22` 至 `2026-12-27` 的代码复核、生态调研、阶段记录与工程调优交接记录可用 `git show ec310d4:docs/<文件名>` 查看（清单见路线图第 7.4 与 7.5 节）。
 
 ---
 
