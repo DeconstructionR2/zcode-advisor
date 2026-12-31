@@ -2211,13 +2211,14 @@ test('P0 structural cross-block redaction: alphanumeric gluing, split field name
       ],
     }
 
-    // Separate anti-false-positive multi-block message: glued identifier inside one block stays intact
+    // Separate anti-false-positive multi-block message: glued identifier and excluded `*_key` stay intact
     const nonSecretUser: Message = {
       id: 'u-non-secret',
       role: 'user',
       blocks: [
         { type: 'text', text: 'hello world' },
-        { type: 'text', text: 'myapi_key = "PublicNonSecretValue"' },
+        { type: 'text', text: 'myapikey = "PublicNonSecretValue"' },
+        { type: 'text', text: 'sort_key = "PublicSortValue"' },
       ],
     }
 
@@ -2296,7 +2297,8 @@ test('P0 structural cross-block redaction: alphanumeric gluing, split field name
       assert.equal(directLines.includes('bareVal1'), false, `${modeName}: bareVal1 leaked`)
       assert.equal(directLines.includes('eyJzdWIiOiIxMjM0NTY3ODkw'), false, `${modeName}: JWT payload leaked`)
       assert.equal(directLines.includes('SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV'), false, `${modeName}: JWT sig leaked`)
-      assert.match(directLines, /myapi_key = "PublicNonSecretValue"/, `${modeName}: anti-false-positive failed`)
+      assert.match(directLines, /myapikey = "PublicNonSecretValue"/, `${modeName}: anti-false-positive failed`)
+      assert.match(directLines, /sort_key = "PublicSortValue"/, `${modeName}: excluded *_key anti-false-positive failed`)
       assert.match(directLines, /foo_bar/, `${modeName}: right neighbor after ghp_ should survive`)
       assert.match(directLines, /rightWord/, `${modeName}: right neighbor after AKIA should survive`)
       assert.match(directLines, /SAFE_TOOL_TAIL/)
@@ -2937,10 +2939,10 @@ test('audit regressions: H1 oversized deep slices, M1 >32 KiB PEMs, M2 linear di
     // L4: YAML list items under credential keys keep `- ` bullet and redact every item value
     // (including quoted auth schemes and multi-item split credential keys across blocks).
     const yamlList =
-      'api_token:\n  - list-token-value-123456\n  - "quoted-list-token-7890"\n  - Bearer yaml-bearer-tok\n  - Bearer "quoted-yaml-bearer-999"\nother_key: public-value\n'
+      'api_token:\n  - list-token-value-123456\n  - "quoted-list-token-7890"\n  - Bearer yaml-bearer-tok\n  - Bearer "quoted-yaml-bearer-999"\npublic_key: public-value\n'
     assert.equal(
       redactCredentials(yamlList),
-      'api_token:\n  - [REDACTED]\n  - "[REDACTED]"\n  - Bearer [REDACTED]\n  - Bearer [REDACTED]\nother_key: public-value\n',
+      'api_token:\n  - [REDACTED]\n  - "[REDACTED]"\n  - Bearer [REDACTED]\n  - Bearer [REDACTED]\npublic_key: public-value\n',
     )
     const splitYamlRes = redactParts([
       'api_',
@@ -2971,7 +2973,7 @@ test('audit regressions: H1 oversized deep slices, M1 >32 KiB PEMs, M2 linear di
     assert.equal(yamlRes.text.includes('quoted-list-token-7890'), false)
     assert.equal(yamlRes.text.includes('yaml-bearer-tok'), false)
     assert.equal(yamlRes.text.includes('quoted-yaml-bearer-999'), false)
-    assert.match(yamlRes.text, /other_key: public-value/)
+    assert.match(yamlRes.text, /public_key: public-value/)
     assert.match(yamlRes.text, /  - \[REDACTED\]/)
 
     store.close()
@@ -4354,6 +4356,32 @@ test('P0-2: Plan C single-pass O(N) linearity gate stays under 250 ms and ratio 
         assert.equal(redactParts(parts).length, n)
       },
     },
+    {
+      name: '4k curl -v rejected Cookie/Set-Cookie anchors in 1 JSON string',
+      sizes: [1_000, 2_000, 4_000],
+      run: (n) => {
+        const s = flatten('{"log":"' + '> Cookie: plain prose here\\n< Set-Cookie: plain prose here\\n'.repeat(n / 2) + '"}')
+        assert.equal(redactCredentials(s), s)
+      },
+    },
+    {
+      name: '4k curl -v accepted Cookie/Set-Cookie anchors in 1 JSON string',
+      sizes: [1_000, 2_000, 4_000],
+      run: (n) => {
+        const s = flatten('{"log":"' + '> Cookie: sid=1; csrf=2\\n< Set-Cookie: s=2; Path=/\\n'.repeat(n / 2) + '"}')
+        const out = redactCredentials(s)
+        assert.equal(out.includes('sid=1'), false)
+        assert.equal(out.includes('s=2'), false)
+      },
+    },
+    {
+      name: '4k excluded *_key / *_token assignments stay linear',
+      sizes: [1_000, 2_000, 4_000],
+      run: (n) => {
+        const s = flatten('sort_key="asc"\nnext_token="cursor"\n'.repeat(n / 2))
+        assert.equal(redactCredentials(s), s)
+      },
+    },
   ]
 
   for (const shape of shapes) {
@@ -4373,5 +4401,242 @@ test('P0-2: Plan C single-pass O(N) linearity gate stays under 250 ms and ratio 
     assert.ok(r1 < 3.0, `${shape.name} first doubling ratio ${r1.toFixed(2)} >= 3.0 (${best.map((x) => x.toFixed(2)).join(', ')} ms)`)
     assert.ok(r2 < 3.0, `${shape.name} second doubling ratio ${r2.toFixed(2)} >= 3.0 (${best.map((x) => x.toFixed(2)).join(', ')} ms)`)
     assert.ok(best[2]! < 250, `${shape.name} max-size ${best[2]!.toFixed(2)} ms >= 250 ms`)
+  }
+})
+
+test('Step 2: curl -v > Cookie: and < Set-Cookie: redact across plain, indented, JSON depths 1-4, redactParts, and two-pass serialize without false positives', () => {
+  const s1 = 'CURLV_COOKIE_AAA'
+  const s2 = 'CURLV_CSRF_BBB'
+  const s3 = 'CURLV_SET_CCC'
+  const s4 = 'CURLV_PREFS_DDD'
+
+  // Realistic curl -v transcript
+  const curlTrace = [
+    '* Connected to api.example (93.184.216.34) port 443',
+    '> GET /api/me HTTP/2',
+    '> Host: api.example',
+    `> Cookie: sid=${s1}; csrftoken=${s2}`,
+    '> User-Agent: curl/8.7.1',
+    '>',
+    '< HTTP/2 200',
+    '< content-type: application/json',
+    `< Set-Cookie: session=${s3}; Path=/; HttpOnly; Secure`,
+    `< set-cookie: prefs=${s4}; SameSite=Lax`,
+    '< x-request-id: req-123',
+  ].join('\n')
+  const expectedTrace = [
+    '* Connected to api.example (93.184.216.34) port 443',
+    '> GET /api/me HTTP/2',
+    '> Host: api.example',
+    '> Cookie: [REDACTED]',
+    '> User-Agent: curl/8.7.1',
+    '>',
+    '< HTTP/2 200',
+    '< content-type: application/json',
+    '< Set-Cookie: [REDACTED]',
+    '< set-cookie: [REDACTED]',
+    '< x-request-id: req-123',
+  ].join('\n')
+  assert.equal(redactCredentials(curlTrace), expectedTrace)
+  assert.equal(redactCredentials(expectedTrace), expectedTrace)
+
+  // Indented curl -v block stops folding at sibling `  > Header:` / `  < Header:` lines.
+  const indentedTrace = [
+    `  > Cookie: sid=${s1}; csrftoken=${s2}`,
+    '  > Host: indented.example',
+    `  < Set-Cookie: session=${s3}; Path=/; HttpOnly`,
+    '  < content-type: text/plain',
+  ].join('\n')
+  assert.equal(
+    redactCredentials(indentedTrace),
+    [
+      '  > Cookie: [REDACTED]',
+      '  > Host: indented.example',
+      '  < Set-Cookie: [REDACTED]',
+      '  < content-type: text/plain',
+    ].join('\n'),
+  )
+
+  // Deeper-indented continuation under indented `> Cookie:` still folds, and stops at nested `> Cookie:`.
+  const foldedCurl = [
+    `  > Cookie: sid=${s1};`,
+    `    csrftoken=${s2}`,
+    '  > Accept: */*',
+  ].join('\n')
+  assert.equal(redactCredentials(foldedCurl), '  > Cookie: [REDACTED]\n  > Accept: */*')
+
+  // Depth 1..4 JSON.stringify ladder preserves valid JSON & non-cookie headers.
+  let encoded = JSON.stringify({ stdout: curlTrace, keep: 'ok' })
+  for (let depth = 1; depth <= 4; depth++) {
+    const out = redactCredentials(encoded)
+    for (const sec of [s1, s2, s3, s4]) {
+      assert.equal(out.includes(sec), false, `curl -v depth=${depth} leaked ${sec}`)
+    }
+    assert.equal(redactCredentials(out), out, `curl -v depth=${depth} idempotent`)
+    let decoded: unknown = out
+    for (let d = 0; d < depth; d++) decoded = JSON.parse(decoded as string)
+    const obj = decoded as { stdout: string; keep: string }
+    assert.equal(obj.keep, 'ok')
+    assert.ok(obj.stdout.includes('> Host: api.example'))
+    assert.ok(obj.stdout.includes('< x-request-id: req-123'))
+    encoded = JSON.stringify(encoded)
+  }
+
+  // redactParts chunk splits
+  for (const parts of [
+    ['> Cookie: ', `sid=${s1}; csrftoken=${s2}`],
+    ['> ', `Cookie: sid=${s1}; csrftoken=${s2}`],
+    [`< Set-Cookie: session=${s3};\n`, `  Path=/; HttpOnly`],
+    [`> Cookie: sid=${s1}`, `< Set-Cookie: session=${s3}; Secure`],
+  ]) {
+    const joined = redactParts(parts).map((p) => p.text).join('\n')
+    assert.equal(joined.includes(s1), false, `redactParts leaked s1: ${joined}`)
+    assert.equal(joined.includes(s2), false, `redactParts leaked s2: ${joined}`)
+    assert.equal(joined.includes(s3), false, `redactParts leaked s3: ${joined}`)
+    assert.ok(joined.includes('[REDACTED]'))
+  }
+
+  // Two-pass serialize + fallback rescan preserves `</tool_call>` and scrubs tool_result curl -v output.
+  const twoPass = serialize(
+    {
+      source: 'sqlite',
+      askUser: false,
+      system: [],
+      messages: [
+        {
+          id: 'm1',
+          role: 'assistant',
+          blocks: [
+            { type: 'call', name: 'Bash', callID: 'c1', input: { command: `curl -v -H "> Cookie: sid=${s1}" https://api.example` } },
+          ],
+        },
+        {
+          id: 'm2',
+          role: 'tool',
+          blocks: [{ type: 'result', name: 'Bash', callID: 'c1', error: false, output: curlTrace }],
+        },
+      ],
+    },
+    { kind: 'tool', supportsImages: false, contextWindow: 200_000, boundaries: [], redact: redactCredentials },
+  )
+  const serializedText = twoPass.blocks.map((b) => (b.type === 'text' ? b.text : '')).join('\n')
+  const rescanned = redactCredentials(serializedText)
+  for (const sec of [s1, s2, s3, s4]) {
+    assert.equal(serializedText.includes(sec), false, `serialize leaked ${sec}`)
+    assert.equal(rescanned.includes(sec), false, `two-pass rescan leaked ${sec}`)
+  }
+  assert.ok(rescanned.includes('</tool_call>'), 'two-pass rescan ate </tool_call>')
+  assert.ok(rescanned.includes('> Host: api.example'))
+  assert.ok(rescanned.includes('< x-request-id: req-123'))
+
+  // Reverse / anti-false-positive cases for `>` / `<` prefix
+  for (const keep of [
+    `<div>Cookie: sid=${s1}</div>`,
+    `<Cookie: sid=${s1}>`,
+    `foo > Cookie: sid=${s1}; csrf=${s2}`,
+    `bar < Set-Cookie: session=${s3}; HttpOnly`,
+    `>> Cookie: sid=${s1}; csrf=${s2}`,
+    '> Cookie: plain English prose here',
+    '< Set-Cookie: plain response prose without attributes',
+    '> To set a cookie: call document.cookie with name=value',
+  ]) {
+    assert.equal(redactCredentials(keep), keep, `curl -v false positive on: ${keep}`)
+  }
+})
+
+test('Step 2: .env Read transcript end-to-end redacts vendor prefixes and generic suffixes while preserving non-credential keys and Option B bare token scope', () => {
+  const secrets = [
+    ['sk', 'live', '51RealStripeKey1234567890'].join('_'),
+    ['sk', 'test', '51TestStripeKey1234567890'].join('_'),
+    ['hf', 'AbCdEfGhIjKlMnOpQrStUvWxYz123456'].join('_'),
+    ['tvly', 'dev', 'AbCdEfGhIjKlMnOpQrStUvWx'].join('-'),
+    ['gsk', 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789'].join('_'),
+    ['pplx', '0123456789abcdef0123456789abcdef'].join('-'),
+    ['whsec', 'AbCdEfGhIjKlMnOpQrStUvWx01234567'].join('_'),
+    ['secret', 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789aBcDeFg'].join('_'),
+    ['ntn', '1234567890AbCdEfGhIjKlMnOpQrStUv'].join('_'),
+    ['vercel', 'AbCdEfGhIjKlMnOpQrStUvWx0123'].join('_'),
+    ['fc', '0123456789abcdef0123456789abcdef'].join('-'),
+    ['r8', 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789'].join('_'),
+    'OPAQUE_JWT_SECRET_VAL_111',
+    'OPAQUE_APP_TOKEN_VAL_222',
+    'OPAQUE_SOMETHING_KEY_VAL_333',
+  ]
+  const envPayload = [
+    `VENDOR_A=${secrets[0]}`,
+    `VENDOR_B=${secrets[1]}`,
+    `VENDOR_C=${secrets[2]}`,
+    `VENDOR_D=${secrets[3]}`,
+    `VENDOR_E=${secrets[4]}`,
+    `VENDOR_F=${secrets[5]}`,
+    `VENDOR_G=${secrets[6]}`,
+    `VENDOR_H=${secrets[7]}`,
+    `VENDOR_I=${secrets[8]}`,
+    `VENDOR_J=${secrets[9]}`,
+    `VENDOR_K=${secrets[10]}`,
+    `VENDOR_L=${secrets[11]}`,
+    `JWT_SECRET=${secrets[12]}`,
+    `APP_TOKEN=${secrets[13]}`,
+    `SOMETHING_KEY=${secrets[14]}`,
+    'SORT_KEY=created_at_desc',
+    'PUBLIC_KEY=ssh-ed25519-pub-kept',
+    'PRIMARY_KEY=user_id',
+    'FOREIGN_KEY=org_id',
+    'CACHE_KEY=v1:profile',
+    'NEXT_TOKEN=cursor_page_2',
+    'MAX_TOKENS=4096',
+    'INPUT_TOKENS=128',
+    'OUTPUT_TOKENS=64',
+    'TOKEN=opaque_bare_token_option_b_kept',
+  ].join('\n')
+
+  const res = serialize(
+    {
+      source: 'sqlite',
+      askUser: false,
+      system: [],
+      messages: [
+        { id: 'u1', role: 'user', blocks: [{ type: 'text', text: 'Check env wiring' }] },
+        { id: 'a1', role: 'assistant', blocks: [{ type: 'call', name: 'Read', callID: 'r1', input: { path: '.env' } }] },
+        { id: 't1', role: 'tool', blocks: [{ type: 'result', name: 'Read', callID: 'r1', error: false, output: envPayload }] },
+      ],
+    },
+    { kind: 'tool', supportsImages: false, contextWindow: 200_000, boundaries: [], redact: redactCredentials },
+  )
+  const out = redactCredentials(res.blocks.map((b) => (b.type === 'text' ? b.text : '')).join('\n'))
+  for (const sec of secrets) {
+    assert.equal(out.includes(sec), false, `.env Read transcript leaked ${sec}`)
+  }
+  for (const keep of [
+    'SORT_KEY=created_at_desc',
+    'PUBLIC_KEY=ssh-ed25519-pub-kept',
+    'PRIMARY_KEY=user_id',
+    'FOREIGN_KEY=org_id',
+    'CACHE_KEY=v1:profile',
+    'NEXT_TOKEN=cursor_page_2',
+    'MAX_TOKENS=4096',
+    'INPUT_TOKENS=128',
+    'OUTPUT_TOKENS=64',
+    'TOKEN=opaque_bare_token_option_b_kept',
+  ]) {
+    assert.ok(out.includes(keep), `.env Read transcript lost benign line: ${keep}`)
+  }
+
+  // Option B contrast: bare `token` is STILL redacted when advisor reads a config file via Context request.
+  const dir = mkdtempSync(join(tmpdir(), 'advisor-optb-'))
+  try {
+    writeFileSync(join(dir, 'service.yaml'), 'token: opaque_bare_token_option_b_kept\nsort_key: asc\n')
+    const supp = fulfillContextRequests(
+      [{ kind: 'file', path: 'service.yaml' }],
+      { source: 'sqlite', askUser: false, system: [], messages: [] },
+      dir,
+      redactCredentials,
+    )
+    assert.equal(supp.fulfilled, 1)
+    assert.equal(supp.text.includes('opaque_bare_token_option_b_kept'), false)
+    assert.ok(supp.text.includes('token: [REDACTED]'))
+    assert.ok(supp.text.includes('sort_key: asc'))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
   }
 })
