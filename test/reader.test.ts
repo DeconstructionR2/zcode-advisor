@@ -2386,17 +2386,40 @@ test('P0-6: depth 2-4 nested credential keys, same/shallower-depth containers, a
         assert.equal(joined, expected, `${label} ${splitName} ab=${JSON.stringify(afterBreak)}`)
         assert.equal(joined.includes(s), false, `${label} ${splitName} leaked`)
       }
-      const customOut = redactParts(parts, {
-        custom: (t) => t.replaceAll(s, '[R]'),
+      // Non-tautological `custom` and `keys` checks: target a separate token (`extra`)
+      // embedded in `keep` so built-in backslash-split redaction of `s` is independently
+      // verified alongside `custom` and `keys`.
+      const extra = `CUSTOM_SPLIT_TOKEN_${label}`
+      const srcWithExtra = JSON.stringify(
+        JSON.stringify({
+          headers: {
+            Authorization:
+              label === 'OAuth' ? `OAuth oauth_signature="${s}"` : `Digest realm="r", response="${s}"`,
+          },
+          keep: extra,
+        }),
+      )
+      const extraCut = srcWithExtra.indexOf(
+        '\\\\"',
+        srcWithExtra.indexOf(label === 'OAuth' ? 'oauth_signature' : 'response'),
+      )
+      const extraParts = [srcWithExtra.slice(0, extraCut + (idx - cut)), srcWithExtra.slice(extraCut + (idx - cut))]
+      const expectedExtra = redactCredentials(srcWithExtra)
+      const customOut = redactParts(extraParts, {
+        custom: (t) => t.replaceAll(extra, '[R]'),
         afterBreak: [false],
       })
         .map((p) => p.text)
         .join('')
-      assert.equal(customOut.includes(s), false, `${label} ${splitName} custom leaked`)
-      const keysOut = redactParts(parts, { keys: [s], afterBreak: [false] })
+      assert.equal(customOut, expectedExtra.replaceAll(extra, '[R]'), `${label} ${splitName} custom`)
+      assert.equal(customOut.includes(s), false, `${label} ${splitName} custom leaked built-in secret`)
+      assert.equal(customOut.includes(extra), false, `${label} ${splitName} custom leaked extra token`)
+      const keysOut = redactParts(extraParts, { keys: [extra], afterBreak: [false] })
         .map((p) => p.text)
         .join('')
-      assert.equal(keysOut.includes(s), false, `${label} ${splitName} keys leaked`)
+      assert.equal(keysOut, expectedExtra.replaceAll(extra, '[REDACTED]'), `${label} ${splitName} keys`)
+      assert.equal(keysOut.includes(s), false, `${label} ${splitName} keys leaked built-in secret`)
+      assert.equal(keysOut.includes(extra), false, `${label} ${splitName} keys leaked extra token`)
     }
   }
 })
@@ -2835,4 +2858,133 @@ test('Step 2: generic *_SECRET / *_TOKEN / *_KEY suffixes stay aligned across se
     max_tokens: 4096,
     token: 'opaque_bare_kept_12345',
   })
+})
+
+test('Step 3 (anchors): validCloseQuote, nestedQuotedCredentialDeferPos closed-value guard, and hasNlBeforeVal gating are pinned by behavior assertions', () => {
+  // 1. `validCloseQuote`: even backslash runs before `"` (`\\"`, `\\\\"`) represent escaped
+  // literal backslashes followed by a real quote, NOT an escaped close quote on a key name.
+  for (const keep of [
+    'path="C:\\\\api_key\\\\": "keep_value"',
+    'path="C:\\\\api_key\\\\\\\\": "keep_value"',
+    'path="C:\\\\Authorization\\\\": Digest realm="keep"',
+    'path="C:\\\\Authorization\\\\\\\\": OAuth realm="keep"',
+  ]) {
+    assert.equal(redactCredentials(keep), keep, `validCloseQuote false positive on: ${keep}`)
+  }
+  // Positive contrast: odd 2^L - 1 backslash counts (`\"` k=1, `\\\"` k=3) still redact.
+  assert.equal(
+    redactCredentials('{\\"api_key\\": \\"VALID_ODD_K1\\"}'),
+    '{\\"api_key\\": \\"[REDACTED]\\"}',
+  )
+  assert.equal(
+    redactCredentials('{\\\\\\"api_key\\\\\\": \\\\\\"VALID_ODD_K3\\\\\\"}'),
+    '{\\\\\\"api_key\\\\\\": \\\\\\"[REDACTED]\\\\\\"}',
+  )
+
+  // 2. `nestedQuotedCredentialDeferPos` Case 2 (`isTruncatedValue`): when a nested key head
+  // inside an outer quoted value already has a complete closed value (even if followed by
+  // non-delimiter text), do NOT defer—the outer key redacts the entire quoted body cleanly.
+  assert.equal(
+    redactCredentials('api_key: "x-api-key:SECRET1"trailing_text'),
+    'api_key: "[REDACTED]"trailing_text',
+  )
+  assert.equal(
+    redactCredentials('api_key: "x-api-key:{\\"a\\":1}"trailing_text'),
+    'api_key: "[REDACTED]"trailing_text',
+  )
+  // Positive contrast: an unclosed container inside an escaped outer quote DOES defer so
+  // the nested key redacts the full container instead of stopping at the inner quote.
+  assert.equal(
+    redactCredentials('api_key: \\"x-api-key:{\\"inner\\":\\"SECRET2\\"}\\"'),
+    'api_key: \\"x-api-key:[REDACTED]\\"',
+  )
+
+  // 3. `collectNamedSpans` `hasNlBeforeVal` gating: an unclosed quote on a later line under
+  // a YAML `cookie:` mapping key must NOT trigger `unclosedAt` across the newline, in either
+  // single-string or multi-chunk `redactParts` mode.
+  const yamlUnclosed = 'session:\n  cookie:\n    "unclosed_yaml_line\n  keep: true'
+  assert.equal(redactCredentials(yamlUnclosed), yamlUnclosed)
+  assert.deepEqual(
+    redactParts(['session:', '  cookie:', '    "unclosed_yaml_line', '  keep: true']).map((p) => p.text),
+    ['session:', '  cookie:', '    "unclosed_yaml_line', '  keep: true'],
+  )
+  // Positive same-line contrast: unclosed quote on the same line as `cookie:` DOES redact.
+  assert.equal(
+    redactCredentials('cookie: "unclosed_secret_val\nkeep: true'),
+    'cookie: "[REDACTED]"\nkeep: true',
+  )
+})
+
+test('Step 3 (union): mergeSpans rank tie-breaking, balanced quote preservation, two-pass idempotency, and diffSpans invariants', () => {
+  const sk = ['sk', 'live', '51Step3MergeRank1234567890'].join('_')
+  const hf = ['hf', 'Step3MergeRankToken1234567890abcd'].join('_')
+
+  // 1. Same-range collision (`a.start === b.start && a.end === b.end`): quoted & scheme-prefixed
+  // replacements take precedence over bare `[REDACTED]`, preserving valid JSON & idempotency.
+  const jsonBareVendor = `{"api_key": ${sk}}`
+  const jsonBareVendorOut = redactCredentials(jsonBareVendor)
+  assert.equal(jsonBareVendorOut, '{"api_key": "[REDACTED]"}')
+  assert.equal(redactCredentials(jsonBareVendorOut), jsonBareVendorOut, 'same-range JSON prop must be 2-pass idempotent')
+  assert.notEqual(diffSpans(jsonBareVendor, jsonBareVendorOut), null, 'diffSpans must accept same-range JSON prop')
+
+  const depth1BareVendor = JSON.stringify(jsonBareVendor)
+  const depth1BareVendorOut = redactCredentials(depth1BareVendor)
+  assert.equal(depth1BareVendorOut, JSON.stringify('{"api_key": "[REDACTED]"}'))
+  assert.equal(redactCredentials(depth1BareVendorOut), depth1BareVendorOut)
+  assert.notEqual(diffSpans(depth1BareVendor, depth1BareVendorOut), null)
+
+  const jsonBareBearer = `{"Authorization": Bearer ${sk}}`
+  const jsonBareBearerOut = redactCredentials(jsonBareBearer)
+  assert.equal(jsonBareBearerOut, '{"Authorization": "Bearer [REDACTED]"}')
+  assert.notEqual(diffSpans(jsonBareBearer, jsonBareBearerOut), null)
+
+  const unclosedVendor = `{"api_key": "${sk}`
+  const unclosedVendorOut = redactCredentials(unclosedVendor)
+  assert.equal(unclosedVendorOut, '{"api_key": "[REDACTED]"')
+  assert.equal(redactCredentials(unclosedVendorOut), unclosedVendorOut, 'same-range unclosed trailing quote must be 2-pass idempotent')
+  assert.notEqual(diffSpans(unclosedVendor, unclosedVendorOut), null)
+
+  // 2. Partial overlap (`next.start < cur.end && next.end > cur.end`):
+  // (a) Trailing-quote (`unclosedAt`) overlapping a bare span extending past `cur.end` without a
+  // closing quote at `next.end` keeps the trailing quote so pass 2 stays idempotent and diffSpans parses.
+  const trailingNoClose = 'api_key="Authorization: Digest a=1,\n  b=SECRET_PARTIAL_1\nnext'
+  const trailingNoCloseOut = redactCredentials(trailingNoClose)
+  assert.equal(trailingNoCloseOut, 'api_key="[REDACTED]"\nnext')
+  assert.equal(redactCredentials(trailingNoCloseOut), trailingNoCloseOut)
+  assert.notEqual(diffSpans(trailingNoClose, trailingNoCloseOut), null)
+
+  // (b) Trailing-quote overlapping a bare span that reaches an existing closing quote at `next.end`
+  // must NOT emit a duplicate `""` quote.
+  const trailingWithClose = 'password="Authorization: Digest a=1,\n  b=SECRET_PARTIAL_2" tail'
+  const trailingWithCloseOut = redactCredentials(trailingWithClose)
+  assert.equal(trailingWithCloseOut, 'password="[REDACTED]" tail')
+  assert.equal(redactCredentials(trailingWithCloseOut), trailingWithCloseOut)
+  assert.notEqual(diffSpans(trailingWithClose, trailingWithCloseOut), null)
+
+  // (c) `isBalancedLaterChunkQuote` trailing quote in `redactParts` overlapping a bare span across chunks.
+  const laterChunkParts = redactParts(['api_key="Authorization: Digest a=1,\n  b=SECRET_PARTIAL_3', 'keep="quoted"'])
+  const laterChunkJoined = laterChunkParts.map((p) => p.text).join('\n')
+  assert.equal(laterChunkJoined.includes('SECRET_PARTIAL_3'), false)
+  assert.ok(laterChunkJoined.includes('keep="quoted"'))
+  assert.equal(redactCredentials(laterChunkJoined), laterChunkJoined)
+
+  // (d) Quoted left + bare right partial overlap (`next.end > cur.end`): must NEVER splice an
+  // unbalanced leading quote like `"[REDACTED]`; falls back to bare `[REDACTED]` so `diffSpans` works.
+  const quotedBareOverlap = '{"Authorization": Digest a=1,\n  b=SECRET_PARTIAL_4}'
+  const quotedBareOverlapOut = redactCredentials(quotedBareOverlap)
+  assert.equal(quotedBareOverlapOut, '{"Authorization": [REDACTED]')
+  assert.equal(quotedBareOverlapOut.includes('"[REDACTED]') && !quotedBareOverlapOut.includes('"[REDACTED]"'), false)
+  assert.notEqual(diffSpans(quotedBareOverlap, quotedBareOverlapOut), null)
+
+  // 3. Single-chunk `redactParts([text])` matches single-string `redactCredentials(text)` exactly.
+  for (const text of [
+    jsonBareVendor,
+    depth1BareVendor,
+    trailingNoClose,
+    trailingWithClose,
+    `NEUTRAL=${hf}\nJWT_SECRET=S3_JWT_VAL\nSORT_KEY=asc`,
+    'Authorization: OAuth a=1\n  api_key =\nS3_NEXTLINE_SECRET',
+  ]) {
+    assert.deepEqual(redactParts([text]), [{ text: redactCredentials(text), absorbed: false }])
+  }
 })

@@ -4113,16 +4113,16 @@ test('P0-2: Channel 3 HTTP Cookie / Set-Cookie headers redact across single-stri
   }
 
   // 5. Cross-chunk `redactParts` seams, image barriers, split keys/arrays/quotes, YAML split, and custom callbacks.
-  for (const [label, parts] of [
-    ['no trailing LF', [`Cookie: sid=${s1};`, `  csrf=${s2}`]],
-    ['trailing LF seam', [`Cookie: sid=${s1};\n`, `  csrf=${s2}`]],
-    ['trailing CRLF seam', [`Set-Cookie: sid=${s1};\r\n`, `\tPath=/; HttpOnly`]],
-    ['split CRLF seam', [`Cookie: sid=${s1};\r`, `\n  csrf=${s2}`]],
+  for (const [label, parts, expectedFirst] of [
+    ['no trailing LF', [`Cookie: sid=${s1};`, `  csrf=${s2}`], 'Cookie: [REDACTED]'],
+    ['trailing LF seam', [`Cookie: sid=${s1};\n`, `  csrf=${s2}`], 'Cookie: [REDACTED]'],
+    ['trailing CRLF seam', [`Set-Cookie: sid=${s1};\r\n`, `\tPath=/; HttpOnly`], 'Set-Cookie: [REDACTED]'],
+    ['split CRLF seam', [`Cookie: sid=${s1};\r`, `\n  csrf=${s2}`], 'Cookie: [REDACTED]'],
   ] as const) {
     for (const ab of [undefined, [false], [false, false]] as const) {
       const merged = redactParts(parts, { afterBreak: ab })
       assert.deepEqual(merged, [
-        { text: merged[0]!.text, absorbed: false },
+        { text: expectedFirst, absorbed: false },
         { text: '', absorbed: true },
       ], `${label} merge ab=${JSON.stringify(ab)}`)
       assert.equal(merged[0]!.text.includes(s1), false)
@@ -4639,4 +4639,188 @@ test('Step 2: .env Read transcript end-to-end redacts vendor prefixes and generi
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('Step 3 (anchors): collectCookieHeaderSpans lastIndex advance, escaped-tab back-scan, and PR 2/3/4 known-limitation baselines', () => {
+  // 1. `collectCookieHeaderSpans` `advancePattern` (`lastIndex` advance after accept):
+  // without advancing past the accepted outer indented Cookie header, an inner `"Cookie:`
+  // inside the value would re-match with `keyIndent = 0` and swallow the sibling `  Host:` line.
+  assert.equal(
+    redactCredentials('  Cookie: sid=S1; x="Cookie: inner=S2\n  Host: keep.example'),
+    '  Cookie: [REDACTED]\n  Host: keep.example',
+  )
+  assert.equal(
+    redactCredentials('{"log":"  Cookie: sid=S1; x=\\"Cookie: inner=S2\\n  Host: keep.example"}'),
+    '{"log":"  Cookie: [REDACTED]\\n  Host: keep.example"}',
+  )
+
+  // 2. `resolveCookieHeaderAnchor` escaped-tab (`\t`, `\\t`) indentation back-scan at depths 1 & 2,
+  // plus negative level-mismatch check where `\\t` sits inside a depth-1 JSON string.
+  const tabD1 = '{"raw":"line1\\n\\tCookie: sid=TAB_S1; csrf=TAB_S2\\n\\tHost: keep.example"}'
+  assert.equal(
+    redactCredentials(tabD1),
+    '{"raw":"line1\\n\\tCookie: [REDACTED]\\n\\tHost: keep.example"}',
+  )
+  const tabD2 = JSON.stringify('{"raw":"line1\\n\\tCookie: sid=TAB_S3\\n\\tHost: keep.example"}')
+  assert.equal(
+    redactCredentials(tabD2),
+    JSON.stringify('{"raw":"line1\\n\\tCookie: [REDACTED]\\n\\tHost: keep.example"}'),
+  )
+  const tabMismatch = '{"raw":"line1\\n\\\\tCookie: sid=KEEP_MISMATCH\\n"}'
+  assert.equal(redactCredentials(tabMismatch), tabMismatch)
+
+  // 3. Registered known-limitation baselines (PR 2 §5.5, PR 3 §5.3, PR 4 §5.2) that remain
+  // intentionally unchanged under parallel union collection:
+  // PR 2 built-in trade-off: `}` before `</tag>` terminates the quoted parameter value cleanly.
+  assert.equal(
+    redactCredentials('msg="sent Authorization: OAuth token="}</tag>", oauth_signature="KEEP"'),
+    'msg="sent Authorization: OAuth [REDACTED]"}</tag>", oauth_signature="KEEP"',
+  )
+  // PR 3 ①: obs-fold absorbs indented continuation prose under an unquoted parameterized header.
+  assert.equal(
+    redactCredentials('Authorization: Digest realm="r"\n  indented prose line\nnext'),
+    'Authorization: Digest [REDACTED]\nnext',
+  )
+  // PR 3 image barrier (§5.3补登记): an image barrier (`afterBreak: [true]`) blocks cross-slot folding.
+  assert.deepEqual(
+    redactParts(['Set-Cookie: sid=IMG_S1;', '  csrf=IMG_S2'], { afterBreak: [true] }),
+    [
+      { text: 'Set-Cookie: [REDACTED]', absorbed: false },
+      { text: '  csrf=IMG_S2', absorbed: false },
+    ],
+  )
+  // PR 4 ③: adjacent quoted shell arg after `"Cookie: ..."` is absorbed into the redaction span.
+  assert.equal(
+    redactCredentials('curl -H "Cookie: sid=ADJ_S1" "https://example.com"'),
+    'curl -H "Cookie: [REDACTED]"',
+  )
+  // PR 4 ④: line-start single-token `cookie: true` / `  cookie: Cookie` matches Channel 3.
+  assert.equal(
+    redactCredentials('cookie: true\n  cookie: Cookie'),
+    'cookie: [REDACTED]\n  cookie: [REDACTED]',
+  )
+})
+
+test('Step 3 (union): deterministic differential fixture matrix verifies serial-only leak fixes, single/multi-chunk parity, and two-pass idempotency', () => {
+  // 1. Concrete serial-only leak fixtures fixed by parallel union collection (PR 3 §5.3 ③④⑥ & PR 4 §5.2 ①b):
+  // under the old 7-pass serial chain, an earlier collector swallowed the key line and erased the
+  // anchor for the next line's secret; parallel union scans the original text and redacts both.
+  const serialLeakFixes: ReadonlyArray<readonly [string, string, string]> = [
+    [
+      'PR 3 ③ folded OAuth + next-line api_key value',
+      'Authorization: OAuth a=1\n  api_key =\nS3_LEAK_A',
+      'Authorization: OAuth [REDACTED]\n[REDACTED]',
+    ],
+    [
+      'PR 3 ④ folded OAuth + mid-line api_key value on next line',
+      'Authorization: OAuth a=1\n  foo api_key =\nS3_LEAK_B',
+      'Authorization: OAuth [REDACTED]\n[REDACTED]',
+    ],
+    [
+      'PR 3 ⑥ folded OAuth + split Authorization colon on next line',
+      'Authorization: OAuth a=1\n  Authorization\n: OAuth S3_LEAK_C',
+      'Authorization: OAuth [REDACTED]\n: OAuth [REDACTED]',
+    ],
+    [
+      'PR 4 ①b Channel 3 single-token Cookie + next-line Ax-api-key value',
+      'cookie: Ax-api-key:\nS3_LEAK_D',
+      'cookie: [REDACTED]\n[REDACTED]',
+    ],
+  ]
+  for (const [label, raw, expected] of serialLeakFixes) {
+    const out = redactCredentials(raw)
+    assert.equal(out, expected, `${label} output`)
+    assert.equal(redactCredentials(out), out, `${label} two-pass idempotent`)
+    assert.notEqual(diffSpans(raw, out), null, `${label} diffSpans`)
+    assert.deepEqual(redactParts([raw]), [{ text: expected, absorbed: false }], `${label} single-chunk parity`)
+  }
+
+  // 2. Deterministic differential matrix (~1,200 combinations across all 7 collectors, depths 0-2,
+  // benign non-credential guards, and single- vs multi-chunk `redactParts`).
+  const sA = 'MAT_SECRET_ALPHA_101'
+  const sB = 'MAT_SECRET_BETA_202'
+  const vStripe = ['sk', 'live', '51MatrixUnionKey1234567890'].join('_')
+  const vNotion = ['secret', 'MatrixUnionNotion0123456789aBcDeFgHiJkLmN'].join('_')
+  const vHf = ['hf', 'MatrixUnionHfToken1234567890abcd'].join('_')
+  const vFc = ['fc', '0123456789abcdef0123456789abcdef'].join('-')
+  const secretTokens = [sA, sB, vStripe, vNotion, vHf, vFc]
+
+  const pem = `-----BEGIN PRIVATE KEY-----\n${sA}\n-----END PRIVATE KEY-----`
+  const atoms: ReadonlyArray<{ text: string; idemp: boolean }> = [
+    { text: `Authorization: Digest realm="r",\n  response="${sA}"`, idemp: true },
+    { text: `Authorization: OAuth a=1\n  api_key =\n${sA}`, idemp: true },
+    { text: `Authorization: Bearer ${sB}`, idemp: true },
+    { text: `Cookie: sid=${sA}; csrf=${sB}`, idemp: true },
+    { text: `> Cookie: sid=${sA};\n  csrf=${sB}\n> Host: matrix.example`, idemp: true },
+    { text: `< Set-Cookie: session=${sB}; Path=/; HttpOnly`, idemp: true },
+    { text: `cookie: Ax-api-key:\n${sA}`, idemp: true },
+    { text: `{"api_key": ${vStripe}, "sort_key": "asc"}`, idemp: true },
+    { text: `{"cookie": ["sid=${sA}", "csrf=${sB}"], "next_token": "page-2"}`, idemp: true },
+    { text: `JWT_SECRET=${sA}\nAPP_TOKEN=${sB}\nPUBLIC_KEY=ssh-ed25519-kept\nMAX_TOKENS=4096`, idemp: true },
+    { text: `https://svc:${sA}@db.internal/app`, idemp: true },
+    { text: pem, idemp: true },
+    { text: `V1=${vNotion} V2=${vHf} V3=${vFc}`, idemp: true },
+    { text: `api_key="Authorization: Digest a=1,\n  b=${sB}\nkeep_tail`, idemp: true },
+    { text: 'session:\n  cookie:\n    "unclosed_yaml_kept\n  keep: true', idemp: true },
+    { text: 'path="C:\\\\api_key\\\\": "keep_value"', idemp: true },
+  ]
+  const benignAnchors = [
+    '"sort_key": "asc"',
+    '"next_token": "page-2"',
+    'PUBLIC_KEY=ssh-ed25519-kept',
+    'MAX_TOKENS=4096',
+    '> Host: matrix.example',
+    'path="C:\\\\api_key\\\\": "keep_value"',
+  ]
+
+  let checked = 0
+  for (let i = 0; i < atoms.length; i++) {
+    for (let j = 0; j < atoms.length; j++) {
+      const a = atoms[i]!
+      const b = atoms[j]!
+      for (const sep of ['\n', '\r\n']) {
+        const raw = `${a.text}${sep}${b.text}`
+        const out = redactCredentials(raw)
+        checked++
+        for (const tok of secretTokens) {
+          if (raw.includes(tok)) {
+            assert.equal(out.includes(tok), false, `matrix (${i},${j}) leaked ${tok}`)
+          }
+        }
+        for (const keep of benignAnchors) {
+          if (raw.includes(keep)) {
+            assert.ok(out.includes(keep), `matrix (${i},${j}) lost benign ${keep}`)
+          }
+        }
+        if (a.idemp && b.idemp) {
+          assert.equal(redactCredentials(out), out, `matrix (${i},${j}) non-idempotent`)
+        }
+        assert.deepEqual(redactParts([raw]), [{ text: out, absorbed: false }], `matrix (${i},${j}) single-chunk parity`)
+      }
+      // Also check depth-1 & depth-2 JSON.stringify on diagonal + stride pairs and multi-chunk redactParts.
+      if (i === j || (i + j) % 5 === 0) {
+        const raw = `${a.text}\n${b.text}`
+        for (const depth of [1, 2]) {
+          let enc = raw
+          for (let d = 0; d < depth; d++) enc = JSON.stringify(enc)
+          const out = redactCredentials(enc)
+          checked++
+          for (const tok of secretTokens) {
+            if (enc.includes(tok)) {
+              assert.equal(out.includes(tok), false, `matrix (${i},${j}) depth=${depth} leaked ${tok}`)
+            }
+          }
+          assert.equal(redactCredentials(out), out, `matrix (${i},${j}) depth=${depth} non-idempotent`)
+        }
+        const multiOut = redactParts([a.text, b.text]).map((p) => p.text).join('\n')
+        checked++
+        for (const tok of secretTokens) {
+          if (raw.includes(tok)) {
+            assert.equal(multiOut.includes(tok), false, `matrix (${i},${j}) redactParts leaked ${tok}`)
+          }
+        }
+      }
+    }
+  }
+  assert.ok(checked >= 700, `expected >= 700 matrix checks, got ${checked}`)
 })

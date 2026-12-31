@@ -1351,10 +1351,6 @@ function collectParameterizedSpans(
   return spans
 }
 
-function redactParameterized(text: string): string {
-  return applySpans(text, collectParameterizedSpans(text))
-}
-
 function matchEscapedNewlineAt(text: string, at: number, limit: number, nlSlashes: number): number {
   if (nlSlashes <= 0 || at + nlSlashes >= limit) return -1
   for (let j = 0; j < nlSlashes; j++) {
@@ -1968,10 +1964,6 @@ function collectCookieHeaderSpans(
   return spans
 }
 
-function redactCookieHeaders(text: string): string {
-  return applySpans(text, collectCookieHeaderSpans(text))
-}
-
 function matchSticky(pattern: RegExp, text: string, at: number): RegExpExecArray | null {
   pattern.lastIndex = at
   return pattern.exec(text)
@@ -2428,10 +2420,6 @@ function collectNamedSpans(
   return spans
 }
 
-function redactNamed(text: string): string {
-  return applySpans(text, collectNamedSpans(text))
-}
-
 function collectBearerSpans(
   text: string,
   boundaries?: ReadonlySet<number>,
@@ -2463,10 +2451,6 @@ function collectBearerSpans(
     advancePattern(pattern, match.index, consumedEnd, text.length, sortedBoundaries, advState)
   }
   return spans
-}
-
-function redactBearer(text: string): string {
-  return applySpans(text, collectBearerSpans(text))
 }
 
 function collectUserinfoSpans(
@@ -2674,10 +2658,6 @@ function collectPemSpans(text: string): RedactSpan[] {
   return spans
 }
 
-function redactPemBlocks(text: string): string {
-  return applySpans(text, collectPemSpans(text))
-}
-
 // Well-known high-entropy vendor secret token prefixes and 3-part JWTs.
 // Short prefixes (`hf_`, `gsk_`, `pplx-`, `whsec_`, `secret_`, `ntn_`, `vercel_`, `fc-`, `r8_`)
 // forbid `_` and `-` in the body and enforce minimum lengths so snake_case / kebab-case
@@ -2757,7 +2737,7 @@ function collectKnownSecretSpans(
 
 function applySpans(text: string, spans: readonly RedactSpan[]): string {
   if (!spans.length) return text
-  const merged = mergeSpans(spans)
+  const merged = mergeSpans(spans, text)
   let out = ''
   let copied = 0
   for (const span of merged) {
@@ -2772,13 +2752,7 @@ function applySpans(text: string, spans: readonly RedactSpan[]): string {
 export const redactCredentials: RedactFn = Object.assign(
   function redactCredentials(text: string): string {
     if (!text) return text
-    let output = redactPemBlocks(text)
-    output = redactParameterized(output)
-    output = redactCookieHeaders(output)
-    output = redactNamed(output)
-    output = redactBearer(output)
-    output = applySpans(output, collectUserinfoSpans(output))
-    return applySpans(output, collectKnownSecretSpans(output))
+    return applySpans(text, collectCredentialSpans(text))
   },
   {
     redactParts(parts: string[], afterBreak?: readonly boolean[]): RedactedPart[] {
@@ -3086,22 +3060,75 @@ export function redactMedia(text: string): string {
   return redactEscapedJsonBinary(redactJsonBinary(redactMediaDataUrls(text)))
 }
 
-function mergeSpans(spans: readonly RedactSpan[]): RedactSpan[] {
+const DIFF_MARKERS = ['[REDACTED]', '[media omitted]'] as const
+const DIFF_QUOTES = [
+  String.raw`\\\\\\\"`,
+  String.raw`\\\\\\\'`,
+  String.raw`\\\"`,
+  String.raw`\\\'`,
+  String.raw`\"`,
+  String.raw`\'`,
+  '"',
+  "'",
+] as const
+
+type ReplacementInfo =
+  | { kind: 'media'; rank: -1 }
+  | { kind: 'bare'; rank: 0 }
+  | { kind: 'other'; rank: 1; raw: string }
+  | { kind: 'trailing'; rank: 2; quote: string; raw: string }
+  | { kind: 'quoted'; rank: 3 | 4; quote: string; raw: string }
+
+function parseReplacement(rep: string): ReplacementInfo {
+  if (rep === '[REDACTED]') return { kind: 'bare', rank: 0 }
+  if (rep === '[media omitted]') return { kind: 'media', rank: -1 }
+  for (const q of DIFF_QUOTES) {
+    if (rep === `${q}[REDACTED]${q}`) return { kind: 'quoted', rank: 3, quote: q, raw: rep }
+    if (rep === `[REDACTED]${q}`) return { kind: 'trailing', rank: 2, quote: q, raw: rep }
+    if (rep.startsWith(q) && rep.endsWith(q) && rep.length > 2 * q.length) {
+      const inner = rep.slice(q.length, rep.length - q.length)
+      diffQuotedSchemeAt.lastIndex = 0
+      const m = diffQuotedSchemeAt.exec(inner)
+      if (m && m[0].length === inner.length) {
+        return { kind: 'quoted', rank: 4, quote: q, raw: rep }
+      }
+    }
+  }
+  return { kind: 'other', rank: 1, raw: rep }
+}
+
+function mergeSpans(spans: readonly RedactSpan[], text?: string): RedactSpan[] {
   if (spans.length <= 1) return spans.map((s) => ({ ...s }))
   const sorted = spans
     .slice()
-    .sort((a, b) => a.start - b.start || b.end - a.end)
+    .sort(
+      (a, b) =>
+        a.start - b.start ||
+        b.end - a.end ||
+        parseReplacement(b.replacement).rank - parseReplacement(a.replacement).rank,
+    )
   const merged: RedactSpan[] = [{ ...sorted[0]! }]
   for (let i = 1; i < sorted.length; i++) {
     const next = sorted[i]!
     const cur = merged[merged.length - 1]!
     if (next.start < cur.end || (next.start === cur.end && cur.start === cur.end && next.start === next.end)) {
       if (next.end > cur.end) {
+        const left = parseReplacement(cur.replacement)
+        const right = parseReplacement(next.replacement)
         cur.end = next.end
-        cur.replacement =
-          cur.replacement === '[media omitted]' && next.replacement === '[media omitted]'
-            ? '[media omitted]'
-            : '[REDACTED]'
+        if (left.kind === 'media' && right.kind === 'media') {
+          cur.replacement = '[media omitted]'
+        } else if (left.kind === 'quoted' && right.kind === 'quoted' && left.quote === right.quote) {
+          cur.replacement = left.raw
+        } else if (
+          left.kind === 'trailing' &&
+          (right.kind === 'bare' || (right.kind === 'trailing' && right.quote === left.quote))
+        ) {
+          cur.replacement =
+            text !== undefined && text.startsWith(left.quote, next.end) ? '[REDACTED]' : left.raw
+        } else {
+          cur.replacement = '[REDACTED]'
+        }
       }
     } else if (
       next.start === cur.end &&
@@ -3133,6 +3160,24 @@ function collectKeySpans(text: string, keys: readonly string[]): RedactSpan[] {
   return spans
 }
 
+function collectCredentialSpans(
+  text: string,
+  boundaries?: ReadonlySet<number>,
+  sortedBoundaries?: readonly number[],
+  nlBreakStarts?: readonly number[],
+): RedactSpan[] {
+  if (!text) return []
+  return [
+    ...collectPemSpans(text),
+    ...collectParameterizedSpans(text, boundaries, sortedBoundaries, nlBreakStarts),
+    ...collectCookieHeaderSpans(text, boundaries, sortedBoundaries, nlBreakStarts),
+    ...collectNamedSpans(text, boundaries, sortedBoundaries),
+    ...collectBearerSpans(text, boundaries, sortedBoundaries),
+    ...collectUserinfoSpans(text, boundaries, sortedBoundaries),
+    ...collectKnownSecretSpans(text, boundaries, sortedBoundaries),
+  ]
+}
+
 function collectBuiltinSpans(
   text: string,
   boundaries?: ReadonlySet<number>,
@@ -3144,27 +3189,9 @@ function collectBuiltinSpans(
     ...collectMediaDataUrlSpans(text),
     ...collectJsonBinarySpans(text),
     ...collectEscapedJsonBinarySpans(text),
-    ...collectPemSpans(text),
-    ...collectParameterizedSpans(text, boundaries, sortedBoundaries, nlBreakStarts),
-    ...collectCookieHeaderSpans(text, boundaries, sortedBoundaries, nlBreakStarts),
-    ...collectNamedSpans(text, boundaries, sortedBoundaries),
-    ...collectBearerSpans(text, boundaries, sortedBoundaries),
-    ...collectUserinfoSpans(text, boundaries, sortedBoundaries),
-    ...collectKnownSecretSpans(text, boundaries, sortedBoundaries),
+    ...collectCredentialSpans(text, boundaries, sortedBoundaries, nlBreakStarts),
   ]
 }
-
-const DIFF_MARKERS = ['[REDACTED]', '[media omitted]'] as const
-const DIFF_QUOTES = [
-  String.raw`\\\\\\\"`,
-  String.raw`\\\\\\\'`,
-  String.raw`\\\"`,
-  String.raw`\\\'`,
-  String.raw`\"`,
-  String.raw`\'`,
-  '"',
-  "'",
-] as const
 
 function matchReplacementToken(text: string, at: number): number {
   for (const token of DIFF_MARKERS) {
@@ -3537,7 +3564,7 @@ function applySequentialCustomFallback(
       coords.nlText,
       coords.slotStart,
       coords.slotEnd,
-      mergeSpans(projected),
+      mergeSpans(projected, coords.nlText),
     )
     return applied.map((p, k) => ({ text: items[k]!.absorbed ? '' : p.text, absorbed: items[k]!.absorbed || p.absorbed }))
   }
@@ -3556,7 +3583,7 @@ function applySequentialCustomFallback(
           c1.nlText,
           c1.slotStart,
           c1.slotEnd,
-          mergeSpans(nlSpans),
+          mergeSpans(nlSpans, c1.nlText),
         )
         cur = applied.map((p, k) => ({ text: cur[k]!.absorbed ? '' : p.text, absorbed: cur[k]!.absorbed || p.absorbed }))
       }
@@ -3766,7 +3793,7 @@ export function redactParts(
       // Never discard built-in/projected `allSpans`, leak cross-block non-standard custom
       // placeholders, or collapse/duplicate slots across `afterBreak` barriers (H3 / M3).
       const preRedacted = allSpans.length
-        ? applySpansToParts(parts, nlText, slotStart, slotEnd, mergeSpans(allSpans))
+        ? applySpansToParts(parts, nlText, slotStart, slotEnd, mergeSpans(allSpans, nlText))
         : parts.map((text) => ({ text, absorbed: false }))
       const perSlot = preRedacted.map((p) => ({
         text: p.absorbed ? '' : custom(p.text),
@@ -3783,6 +3810,6 @@ export function redactParts(
   if (allSpans.length === 0) {
     return parts.map((text) => ({ text, absorbed: false }))
   }
-  const merged = mergeSpans(allSpans)
+  const merged = mergeSpans(allSpans, nlText)
   return applySpansToParts(parts, nlText, slotStart, slotEnd, merged)
 }
