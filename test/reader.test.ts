@@ -2400,3 +2400,178 @@ test('P0-6: depth 2-4 nested credential keys, same/shallower-depth containers, a
     }
   }
 })
+
+test('P0-2: secretKey and structured transcript ingestion scrub Cookie / Set-Cookie leaves while preserving non-secret cookie identifiers', (t) => {
+  // Channel 1: exact cookie / set-cookie spellings and prefixed variants match; non-secret names & camelCase methods do not.
+  for (const pos of [
+    'cookie',
+    'Cookie',
+    'COOKIE',
+    'set-cookie',
+    'Set-Cookie',
+    'SET-COOKIE',
+    'set_cookie',
+    'Set_Cookie',
+    'SET_COOKIE',
+    'x-cookie',
+    'x-set-cookie',
+    'X_Set_Cookie',
+    'req.cookie',
+    'headers.set-cookie',
+    'http_set_cookie',
+    'session_cookie',
+  ]) {
+    assert.equal(secretKey.test(pos), true, `expected secretKey true: ${pos}`)
+  }
+  for (const neg of [
+    'cookie_banner',
+    'cookieConsent',
+    'cookie_policy',
+    'max_cookie_size',
+    'enable_cookies',
+    'cookies.txt',
+    'cookies',
+    'setCookie',
+    'SetCookie',
+    'getCookie',
+    'readCookie',
+    'cookieJar',
+    'setcookie',
+    'mycookie',
+  ]) {
+    assert.equal(secretKey.test(neg), false, `expected secretKey false: ${neg}`)
+  }
+
+  // Live structured transcript ingestion (`tool_input` and object `tool_response`) scrubs Channel 1 leaves.
+  const f = paths(t)
+  const s1 = 'LEAF_COOKIE_111'
+  const s2 = 'LEAF_COOKIE_222'
+  const s3 = 'LEAF_COOKIE_333'
+  const s4 = 'LEAF_COOKIE_444'
+  const event = hook('PostToolUse', {
+    tool_use_id: 'call-cookie-leaf',
+    tool_name: 'HttpClient',
+    tool_input: {
+      headers: {
+        Cookie: `sid=${s1}`,
+        'x-cookie': s2,
+      },
+      cookie_banner: true,
+      setCookie: 'keep-method-name',
+    },
+    tool_response: {
+      headers: {
+        'Set-Cookie': [`sid=${s3}; Path=/; HttpOnly`, `csrf=${s4}; Secure`],
+        Set_Cookie: `raw=${s4}`,
+      },
+      cookieConsent: false,
+      max_cookie_size: 4096,
+      enable_cookies: true,
+    },
+  })
+  const blocks = readTranscript(f.home, session, join(f.home, 'missing.jsonl'), event).messages.flatMap(
+    (message) => message.blocks,
+  )
+  const callBlock = blocks.find((b) => b.type === 'call' && b.callID === 'call-cookie-leaf')
+  const resBlock = blocks.find((b) => b.type === 'result' && b.callID === 'call-cookie-leaf')
+  assert.ok(callBlock && callBlock.type === 'call')
+  assert.ok(resBlock && resBlock.type === 'result')
+  const callJson = JSON.stringify(callBlock.input)
+  for (const sec of [s1, s2, s3, s4]) {
+    assert.equal(callJson.includes(sec), false, `tool_input leaked ${sec}`)
+    assert.equal(resBlock.output.includes(sec), false, `tool_response leaked ${sec}`)
+  }
+  assert.deepEqual(callBlock.input, {
+    headers: { Cookie: '[REDACTED]', 'x-cookie': '[REDACTED]' },
+    cookie_banner: true,
+    setCookie: 'keep-method-name',
+  })
+  assert.deepEqual(JSON.parse(resBlock.output), {
+    headers: { 'Set-Cookie': '[REDACTED]', Set_Cookie: '[REDACTED]' },
+    cookieConsent: false,
+    max_cookie_size: 4096,
+    enable_cookies: true,
+  })
+})
+
+test('P0-2: Channel 2 quoted values and JSON arrays redact Cookie / Set-Cookie across depths 0 to 4 without false positives', () => {
+  const s1 = 'CH2_SECRET_111'
+  const s2 = 'CH2_SECRET_222'
+
+  // Direct quoted strings, JS/TS objects, document.cookie, YAML quoted scalar, JSON/JS arrays, nested quoted key.
+  for (const [input, expected] of [
+    [`{"cookie": "sid=${s1}; csrftoken=${s2}"}`, '{"cookie": "[REDACTED]"}'],
+    [`{"Set-Cookie": "sid=${s1}; Path=/; HttpOnly"}`, '{"Set-Cookie": "[REDACTED]"}'],
+    [`{"set_cookie": "${s1}"}`, '{"set_cookie": "[REDACTED]"}'],
+    [`{"x-cookie": "${s1}"}`, '{"x-cookie": "[REDACTED]"}'],
+    [`{"Set-Cookie": ["sid=${s1}; Path=/", "csrf=${s2}; HttpOnly"]}`, '{"Set-Cookie": "[REDACTED]"}'],
+    [`headers: { Cookie: "sid=${s1}" }`, 'headers: { Cookie: "[REDACTED]" }'],
+    [`headers: { 'Set-Cookie': ['sid=${s1}', 'csrf=${s2}'] }`, "headers: { 'Set-Cookie': '[REDACTED]' }"],
+    [`document.cookie = "sid=${s1}; path=/"`, 'document.cookie = "[REDACTED]"'],
+    [`headers.cookie = '${s1}'`, "headers.cookie = '[REDACTED]'"],
+    [`Cookie: "sid=${s1}; Path=/"`, 'Cookie: "[REDACTED]"'],
+    [`Set-Cookie: [\n  "sid=${s1}",\n  "csrf=${s2}"\n]`, 'Set-Cookie: [REDACTED]'],
+    [`{"api_key": "cookie": "${s1}"}`, '{"api_key": "cookie": "[REDACTED]"}'],
+  ] as const) {
+    const out = redactCredentials(input)
+    assert.equal(out, expected, input)
+    assert.equal(redactCredentials(out), out, `idempotent: ${input}`)
+    assert.ok(diffSpans(input, out) !== null, `diffSpans null: ${input}`)
+  }
+
+  // Depth 1..4 JSON.stringify ladder preserves valid JSON & sibling fields at every nesting level.
+  const seeds: ReadonlyArray<Record<string, unknown>> = [
+    { cookie: `sid=${s1}; csrf=${s2}`, keep: 'ok' },
+    { 'Set-Cookie': [`sid=${s1}; Path=/`, `csrf=${s2}; HttpOnly`], keep: 'ok' },
+    { Set_Cookie: `sid=${s1}`, keep: 'ok' },
+    { headers: { Cookie: `sid=${s1}` }, keep: 'ok' },
+    { js: `document.cookie = "sid=${s1}; path=/"`, keep: 'ok' },
+    { yaml: `Cookie: "sid=${s1}; Path=/"`, keep: 'ok' },
+    { nested: `{"api_key": "cookie": "${s1}"}`, keep: 'ok' },
+  ]
+  for (const seed of seeds) {
+    let encoded = JSON.stringify(seed)
+    for (let depth = 1; depth <= 4; depth++) {
+      const out = redactCredentials(encoded)
+      assert.equal(out.includes(s1), false, `depth=${depth} leaked s1: ${out}`)
+      assert.equal(out.includes(s2), false, `depth=${depth} leaked s2: ${out}`)
+      assert.equal(redactCredentials(out), out, `depth=${depth} idempotent: ${out}`)
+      let decoded: unknown = out
+      for (let d = 0; d < depth; d++) decoded = JSON.parse(decoded as string)
+      assert.equal((decoded as { keep: string }).keep, 'ok', `depth=${depth} lost keep`)
+      assert.ok(diffSpans(encoded, out) !== null, `depth=${depth} diffSpans null`)
+      encoded = JSON.stringify(encoded)
+    }
+  }
+
+  // 0..8 backslash sweep before quoted cookie keys matches P0-6 baseline rules.
+  for (const key of ['cookie', 'Set-Cookie', 'set_cookie', 'x-cookie']) {
+    for (let r = 0; r <= 8; r++) {
+      const prefix = '\\'.repeat(r)
+      const input = `${prefix}"${key}="${s1}"`
+      const out = redactCredentials(input)
+      if (r === 0) assert.equal(out, input, `r=0 empty string baseline: ${input}`)
+      else assert.equal(out.includes(s1), false, `key=${key} r=${r} leaked: ${out}`)
+    }
+  }
+
+  // Channel 2 reverse cases: unquoted expressions, types, object literals, YAML blocks, camelCase methods, plural keys.
+  for (const keep of [
+    'interface Req { cookie: Cookie }',
+    'interface Session { cookie: Cookie | undefined; id: string }',
+    'const cookie = await jar.get(url);',
+    'headers.cookie = readCookie(req);',
+    'const opts = { cookie: cookieValue, accept: acceptValue };',
+    'const cfg = {\n  cookie: {\n    secure: true,\n    httpOnly: true,\n  },\n}',
+    'session:\n  cookie:\n    secure: true\n  rolling: true',
+    'session:\n  cookie:\n    "secure": true\n  rolling: true',
+    '{"cookie": true, "keep": 1}',
+    '{"label": "Set-Cookie:"}',
+    'const x = { setCookie: "not-a-header", getCookie: "also-kept" };',
+    'cookies: "chocolate chip"',
+    'cookie_banner: "shown"',
+    'enable_cookies: "true"',
+  ]) {
+    assert.equal(redactCredentials(keep), keep, `false positive on: ${keep}`)
+  }
+})

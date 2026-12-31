@@ -11,9 +11,14 @@ const CREDENTIAL_KEYS =
 const KEYS = String.raw`${KEY_PREFIX}(?:${CREDENTIAL_KEYS})`
 const AUTH_KEY_CORE = String.raw`proxy[_-]?authorization|authorization`
 const AUTH_KEYS = String.raw`${KEY_PREFIX}(?:${AUTH_KEY_CORE})`
+const COOKIE_KEY_CORE = String.raw`set[_-]cookie|cookie`
+const COOKIE_KEYS = String.raw`${KEY_PREFIX}(?:${COOKIE_KEY_CORE})`
 // Structured field names are matched in full without an arbitrary prefix
 // segment cap; the anchored pattern stays linear on long property names.
-export const secretKey = new RegExp(String.raw`^(?:[A-Za-z0-9._-]*[._-])?(?:${CREDENTIAL_KEYS})$`, 'i')
+export const secretKey = new RegExp(
+  String.raw`^(?:[A-Za-z0-9._-]*[._-])?(?:${CREDENTIAL_KEYS}|${COOKIE_KEY_CORE})$`,
+  'i',
+)
 // Only a listed name is a scheme: Bearer and the like carry one token after
 // them, a parameterized scheme carries the rest of its line or enclosing
 // quoted string. Any other word after an Authorization key may be the
@@ -100,14 +105,21 @@ const digestCoreHead = new RegExp(
   'gi',
 )
 const namedHead = new RegExp(
-  String.raw`${BOUNDARY}(?<prefix>(?<open>["']?)(?:${KEYS})(?<close>${CLOSE_QUOTE})\s*(?<sep>[:=])\s*)`,
+  String.raw`${BOUNDARY}(?<prefix>(?<open>["']?)(?:(?<cred>${KEYS})|(?<cookie>${COOKIE_KEYS}))(?<close>${CLOSE_QUOTE})\s*(?<sep>[:=])\s*)`,
   'gi',
 )
 const namedCoreHead = new RegExp(
-  String.raw`(?:${CREDENTIAL_KEYS})(?<close>${CLOSE_QUOTE})\s*(?<sep>[:=])\s*`,
+  String.raw`(?:(?<cred>${CREDENTIAL_KEYS})|(?<cookie>${COOKIE_KEY_CORE}))(?<close>${CLOSE_QUOTE})\s*(?<sep>[:=])\s*`,
   'gi',
 )
 const exactCredentialKeyRe = new RegExp(String.raw`^(?:${KEYS})$`, 'i')
+const exactCookieKeyRe = new RegExp(String.raw`^(?:${COOKIE_KEYS})$`, 'i')
+const COOKIE_HEADER_HEAD = /(?:set-cookie|cookie)[ \t]*:/gi
+const nestedCookieHeadAt = /(?:(?:\\{1,15})?["'])?(?:set-cookie|cookie)[ \t]*:/iy
+const COOKIE_PAIR_RE = /(?:^|[\s;,])[A-Za-z0-9_.$~!*+'^-]+=[^=\s;]/
+const RFC6265_ATTR_RE =
+  /;\s*(?:(?:path|domain|max-age|expires|samesite|priority)[ \t]*=|(?:httponly|secure|partitioned)(?=[ \t]*(?:;|$|\r|\n)))/i
+const SINGLE_OPAQUE_TOKEN_RE = /^[^\s"'`;,{}[\]()<>]+$/
 const nestedKeyHeadAt = new RegExp(String.raw`(?:${KEYS})(?<close>${CLOSE_QUOTE})[ \t]*[:=][ \t]*`, 'iy')
 const nestedAuthHeadAt = new RegExp(
   String.raw`(?:(?:\\{1,15})?["'])?(?:${AUTH_KEYS})(?<close>${CLOSE_QUOTE})[ \t]*[:=]`,
@@ -487,10 +499,15 @@ function nestedQuotedCredentialDeferPos(
             ch !== ']' &&
             ch !== ',' &&
             !(enclosing && text.startsWith(enclosing, p)) &&
-            !(!enclosing && isClosingStringQuote(text, p, tracker, boundaries)) &&
-            exactCredentialKeyRe.test(text.slice(q.bodyStart, q.bodyEnd))
+            !(!enclosing && isClosingStringQuote(text, p, tracker, boundaries))
           ) {
-            return valStart
+            const body = text.slice(q.bodyStart, q.bodyEnd)
+            if (
+              exactCredentialKeyRe.test(body) ||
+              ((ch === '"' || ch === "'" || ch === '\\' || ch === '[') && exactCookieKeyRe.test(body))
+            ) {
+              return valStart
+            }
           }
         }
       }
@@ -1324,6 +1341,585 @@ function redactParameterized(text: string): string {
   return applySpans(text, collectParameterizedSpans(text))
 }
 
+function matchEscapedNewlineAt(text: string, at: number, limit: number, nlSlashes: number): number {
+  if (nlSlashes <= 0 || at + nlSlashes >= limit) return -1
+  for (let j = 0; j < nlSlashes; j++) {
+    if (text[at + j] !== '\\') return -1
+  }
+  const ch = text[at + nlSlashes]
+  if (ch === 'n') return at + nlSlashes + 1
+  if (ch === 'r') {
+    const afterR = at + nlSlashes + 1
+    if (afterR + nlSlashes < limit && text[afterR + nlSlashes] === 'n') {
+      let ok = true
+      for (let j = 0; j < nlSlashes; j++) {
+        if (text[afterR + j] !== '\\') {
+          ok = false
+          break
+        }
+      }
+      if (ok) return afterR + nlSlashes + 1
+    }
+    return afterR
+  }
+  return -1
+}
+
+function matchEscapedTabAt(text: string, at: number, limit: number, nlSlashes: number): number {
+  if (nlSlashes <= 0 || at + nlSlashes >= limit || text[at + nlSlashes] !== 't') return -1
+  for (let j = 0; j < nlSlashes; j++) {
+    if (text[at + j] !== '\\') return -1
+  }
+  return at + nlSlashes + 1
+}
+
+function indentWidthWithEscapedTab(
+  text: string,
+  start: number,
+  limit: number,
+  nlSlashes: number,
+): { width: number; content: number } {
+  let i = start
+  let width = 0
+  while (i < limit) {
+    const ch = text[i]
+    if (ch === ' ') {
+      width += 1
+      i++
+    } else if (ch === '\t') {
+      width += 4
+      i++
+    } else if (ch === '\\' && nlSlashes > 0) {
+      const next = matchEscapedTabAt(text, i, limit, nlSlashes)
+      if (next < 0) break
+      width += 4
+      i = next
+    } else {
+      break
+    }
+  }
+  return { width, content: i }
+}
+
+function normalizeCookieValueForCheck(raw: string, nlSlashes: number): string {
+  if (nlSlashes <= 0 || !raw.includes('\\')) return raw
+  const mask = 2 * nlSlashes - 1
+  let out = ''
+  let copied = 0
+  let i = 0
+  while (i < raw.length) {
+    if (raw[i] !== '\\') {
+      i++
+      continue
+    }
+    let slashes = 0
+    while (i + slashes < raw.length && raw[i + slashes] === '\\') slashes++
+    if (i + slashes < raw.length) {
+      const next = raw[i + slashes]
+      if ((next === 'n' || next === 'r' || next === 't') && (slashes & mask) === nlSlashes) {
+        out += raw.slice(copied, i + slashes - nlSlashes)
+        out += next === 'n' ? '\n' : next === 'r' ? '\r' : '\t'
+        i += slashes + 1
+        copied = i
+        continue
+      }
+    }
+    i += slashes
+  }
+  return copied === 0 ? raw : out + raw.slice(copied)
+}
+
+// Positive structural grammar for Channel 3 (explicit HTTP Cookie / Set-Cookie
+// header values): accepts any header value carrying a spaceless `name=value`
+// pair, a `;`-delimited RFC 6265 attribute, or a single opaque token once
+// leading/trailing whitespace is trimmed.
+export function isCookieHeaderValue(raw: string, nlSlashes = 0): boolean {
+  const norm = normalizeCookieValueForCheck(raw, nlSlashes)
+  const trimmed = norm.trim()
+  if (!trimmed) return false
+  if (COOKIE_PAIR_RE.test(norm)) return true
+  if (RFC6265_ATTR_RE.test(norm)) return true
+  return SINGLE_OPAQUE_TOKEN_RE.test(trimmed)
+}
+
+type CookieLineScan = {
+  end: number
+  closed: boolean
+  eolKind: 'literal' | 'escaped' | 'closed' | 'limit'
+  nlAfter: number
+}
+
+// Single-pass O(len) line scanner for Channel 3 HTTP Cookie / Set-Cookie values.
+// Stops at the earliest literal newline, same-layer JSON-escaped newline,
+// enclosing closing quote, outer JSON closing quote, or `limit` so repeated
+// anchors inside one JSON string never rescan to the outer string tail (Plan C).
+function scanCookieLine(
+  text: string,
+  from: number,
+  limit: number,
+  enclosing: { quote: '"' | "'"; slashCount: number } | null,
+  outerJsonSlashCount: number,
+  nlSlashes: number,
+  boundaries?: ReadonlySet<number>,
+): CookieLineScan {
+  let i = from
+  const max = Math.min(limit, text.length)
+  const nlMask = nlSlashes > 0 ? 2 * nlSlashes - 1 : 0
+  const closeSlashCount = enclosing ? enclosing.slashCount : outerJsonSlashCount
+  while (i < max) {
+    const ch = text[i]!
+    if (ch === '\r' || ch === '\n') {
+      let nlAfter = i + 1
+      if (ch === '\r' && nlAfter < max && text[nlAfter] === '\n') nlAfter++
+      return { end: i, closed: false, eolKind: 'literal', nlAfter }
+    }
+    if (ch === '\\') {
+      let slashes = 0
+      while (i + slashes < max && text[i + slashes] === '\\') slashes++
+      const afterSlashes = i + slashes
+      if (afterSlashes < max) {
+        const nextCh = text[afterSlashes]!
+        if (nlSlashes > 0 && (nextCh === 'r' || nextCh === 'n') && (slashes & nlMask) === nlSlashes) {
+          const nlStart = afterSlashes - nlSlashes
+          let nlAfter = afterSlashes + 1
+          if (nextCh === 'r') {
+            const lfAfter = matchEscapedNewlineAt(text, nlAfter, max, nlSlashes)
+            if (lfAfter > nlAfter && text[nlAfter + nlSlashes] === 'n') nlAfter = lfAfter
+          }
+          return { end: nlStart, closed: false, eolKind: 'escaped', nlAfter }
+        }
+        if (nextCh === '"' || nextCh === "'") {
+          if (enclosing && enclosing.slashCount > 0 && nextCh === enclosing.quote) {
+            const unit = 2 * (enclosing.slashCount + 1)
+            const mod = slashes % unit
+            if (mod === enclosing.slashCount) {
+              return { end: afterSlashes - enclosing.slashCount, closed: true, eolKind: 'closed', nlAfter: afterSlashes + 1 }
+            }
+            if (mod === 2 * enclosing.slashCount + 1) {
+              i = afterSlashes + 1
+              continue
+            }
+          }
+          if (nextCh === '"' && outerJsonSlashCount >= 1) {
+            const oUnit = 2 * (outerJsonSlashCount + 1)
+            const oMod = slashes % oUnit
+            if (
+              oMod === outerJsonSlashCount &&
+              isJsonValueBoundaryAfter(text, afterSlashes + 1, outerJsonSlashCount, boundaries)
+            ) {
+              return { end: afterSlashes - outerJsonSlashCount, closed: true, eolKind: 'closed', nlAfter: afterSlashes + 1 }
+            }
+            if (oMod === 2 * outerJsonSlashCount + 1) {
+              i = afterSlashes + 1
+              continue
+            }
+          }
+          if (
+            nextCh === '"' &&
+            closeSlashCount >= 3 &&
+            slashes < closeSlashCount &&
+            isEscapedQuoteSlashCount(slashes) &&
+            isJsonValueBoundaryAfter(text, afterSlashes + 1, slashes, boundaries)
+          ) {
+            return { end: i, closed: true, eolKind: 'closed', nlAfter: afterSlashes + 1 }
+          }
+          if (slashes === 1 && (closeSlashCount === 0 || (enclosing === null && outerJsonSlashCount === 0))) {
+            i += 2
+            continue
+          }
+          if ((slashes & 1) === 0) {
+            i = afterSlashes
+            continue
+          }
+          i = afterSlashes + 1
+          continue
+        }
+      }
+      if (slashes === 1 && closeSlashCount === 0 && i + 1 < max && text[i + 1] !== '\r' && text[i + 1] !== '\n') {
+        i += 2
+      } else {
+        i = afterSlashes
+      }
+      continue
+    }
+    if (ch === "'" && enclosing && enclosing.quote === "'" && enclosing.slashCount === 0) {
+      return { end: i, closed: true, eolKind: 'closed', nlAfter: i + 1 }
+    }
+    if (ch === '"') {
+      if (enclosing && enclosing.quote === '"' && enclosing.slashCount === 0) {
+        if (isJsonValueBoundaryAfter(text, i + 1, 0, boundaries)) {
+          return { end: i, closed: true, eolKind: 'closed', nlAfter: i + 1 }
+        }
+        if (opensParameterValueBefore(text, from, i)) {
+          // Skip a paired double-quoted parameter value (`sid="val"`) inside an unescaped
+          // shell double-quoted header without scanning past the current line or escaped newline.
+          let j = i + 1
+          let paired = -1
+          while (j < max) {
+            const c = text[j]!
+            if (c === '\r' || c === '\n') break
+            if (c === '\\') {
+              if (nlSlashes > 0 && matchEscapedNewlineAt(text, j, max, nlSlashes) >= 0) break
+              j += j + 1 < max && text[j + 1] !== '\r' && text[j + 1] !== '\n' ? 2 : 1
+              continue
+            }
+            if (c === '"') {
+              paired = j
+              break
+            }
+            j++
+          }
+          if (paired >= 0) {
+            i = paired + 1
+            continue
+          }
+          i = j
+          continue
+        }
+        if (isClosedEnclosingDouble(text, from, i, boundaries)) {
+          return { end: i, closed: true, eolKind: 'closed', nlAfter: i + 1 }
+        }
+      } else if (outerJsonSlashCount === 0 && isJsonValueBoundaryAfter(text, i + 1, 0, boundaries)) {
+        return { end: i, closed: true, eolKind: 'closed', nlAfter: i + 1 }
+      }
+    }
+    i++
+  }
+  return { end: max, closed: false, eolKind: 'limit', nlAfter: max }
+}
+
+function foldedCookieEnd(
+  text: string,
+  firstRes: CookieLineScan,
+  firstLineEmpty: boolean,
+  limit: number,
+  enclosing: { quote: '"' | "'"; slashCount: number } | null,
+  outerJsonSlashCount: number,
+  nlSlashes: number,
+  keyIndent: number,
+  boundaries?: ReadonlySet<number>,
+): { end: number; closed: boolean; folded: boolean } {
+  let end = firstRes.end
+  let cur = firstRes
+  let folded = false
+  if (cur.closed) return { end, closed: true, folded: false }
+  while (cur.eolKind === 'literal' || cur.eolKind === 'escaped') {
+    const nextLine = cur.nlAfter
+    if (nextLine >= limit) break
+    const { width: indent, content } = indentWidthWithEscapedTab(text, nextLine, limit, nlSlashes)
+    if (indent === 0 || content >= limit) break
+    if (text[content] === '\r' || text[content] === '\n') break
+    if (nlSlashes > 0 && matchEscapedNewlineAt(text, content, limit, nlSlashes) >= 0) break
+    // Stop unconditionally before an indented nested Cookie/Set-Cookie or Authorization-family header.
+    const nestedCookie = matchSticky(nestedCookieHeadAt, text, content)
+    if (nestedCookie && content + nestedCookie[0].length <= limit) break
+    const nestedAuth = matchSticky(nestedAuthHeadAt, text, content)
+    if (nestedAuth && content + nestedAuth[0].length <= limit && validCloseQuote(nestedAuth.groups?.close ?? '').valid) {
+      break
+    }
+    // When line 1 had no value (`session:\n  cookie:\n    secure: true`), never fold YAML mapping children.
+    // When the Cookie header itself is indented, stop on sibling `Key:` lines at `indent <= keyIndent`.
+    if (firstLineEmpty || (keyIndent > 0 && indent <= keyIndent)) {
+      if (SIBLING_HEADER_OR_YAML_KEY_RE.test(text.slice(content, Math.min(limit, content + 64)))) {
+        break
+      }
+    }
+    const nextRes = scanCookieLine(text, content, limit, enclosing, outerJsonSlashCount, nlSlashes, boundaries)
+    if (nextRes.end > content) {
+      end = nextRes.end
+      folded = true
+    }
+    cur = nextRes
+    if (cur.closed) return { end, closed: true, folded }
+  }
+  return { end, closed: false, folded }
+}
+
+function resolveCookieHeaderAnchor(
+  text: string,
+  keyStart: number,
+  tracker: ReturnType<typeof createQuoteTracker>,
+  boundaries?: ReadonlySet<number>,
+  sortedBoundaries?: readonly number[],
+): {
+  enclosing: { quote: '"' | "'"; slashCount: number } | null
+  outerJsonSlashCount: number
+  nlSlashes: number
+  keyIndent: number
+} | null {
+  // Walk backwards over optional leading horizontal indentation (spaces, tabs, and same-layer escaped tabs).
+  tracker.advance(keyStart)
+  let p = keyStart
+  let keyIndent = 0
+  let indentEscLevel = -1
+  while (p > 0 && !boundaries?.has(p)) {
+    const ch = text[p - 1]!
+    if (ch === ' ') {
+      p--
+      keyIndent += 1
+    } else if (ch === '\t') {
+      p--
+      keyIndent += 4
+    } else if (ch === 't' && tracker.activeLevels.length > 0) {
+      let sStart = p - 1
+      while (sStart > 0 && !boundaries?.has(sStart) && text[sStart - 1] === '\\') sStart--
+      const ts = p - 1 - sStart
+      if (ts < 1) break
+      const tLevel = (ts & -ts) - 1
+      if (ts !== tLevel + 1 || !tracker.activeLevels.includes(tLevel)) break
+      if (indentEscLevel >= 0 && indentEscLevel !== tLevel) break
+      indentEscLevel = tLevel
+      p = sStart
+      keyIndent += 4
+    } else {
+      break
+    }
+  }
+
+  // 1. Immediately inside an opening quote (allowing optional indentation right after the quote,
+  //    e.g. `curl -H "Cookie: ..."`, `{"h": "Cookie: ..."}`, `{"raw": "  Cookie: ..."}`).
+  if (p > 0 && (text[p - 1] === '"' || text[p - 1] === "'") && indentEscLevel < 0) {
+    const lead = leadingQuoteBefore(text, p)
+    if (lead) {
+      const nextBAfterLead = sortedBoundaries ? nextBoundaryAfter(sortedBoundaries, lead.headStart) : -1
+      const crossedChunk =
+        !!boundaries?.has(p) || (nextBAfterLead > lead.headStart && nextBAfterLead <= keyStart)
+      if (!crossedChunk) {
+        // Because `tracker` has already processed `lead` up to `keyStart`, an opening
+        // double quote leaves `lead.slashCount` on top of `activeLevels`, whereas a
+        // closing quote popped it off.
+        const quote = lead.open[lead.open.length - 1] as '"' | "'"
+        const isValidOpen =
+          quote === "'"
+            ? validBoundary(text, lead.headStart, tracker.activeSlashCount) || !!boundaries?.has(lead.headStart)
+            : tracker.activeLevels.length > 0 &&
+              tracker.activeLevels[tracker.activeLevels.length - 1] === lead.slashCount &&
+              (validBoundary(
+                text,
+                lead.headStart,
+                tracker.activeLevels.length > 1 ? tracker.activeLevels[tracker.activeLevels.length - 2]! : -1,
+              ) ||
+                !!boundaries?.has(lead.headStart))
+        if (isValidOpen) {
+          const outerJsonSlashCount =
+            quote === '"'
+              ? tracker.activeLevels.length > 1
+                ? tracker.activeLevels[tracker.activeLevels.length - 2]!
+                : -1
+              : tracker.activeSlashCount
+          let prev = lead.headStart
+          while (prev > 0 && !boundaries?.has(prev) && (text[prev - 1] === ' ' || text[prev - 1] === '\t')) prev--
+          const prevCh = prev > 0 ? text[prev - 1]! : ''
+          const tightOuterQuote = lead.headStart > 0 && text[lead.headStart - 1] === '"'
+          const isJsonString =
+            quote === '"' &&
+            (lead.headStart === 0 ||
+              prevCh === ':' ||
+              prevCh === ',' ||
+              prevCh === '[' ||
+              prevCh === '\n' ||
+              prevCh === '\r' ||
+              tightOuterQuote ||
+              !!boundaries?.has(prev))
+          const nlSlashes = isJsonString
+            ? lead.slashCount + 1
+            : outerJsonSlashCount >= 0
+              ? outerJsonSlashCount + 1
+              : 0
+          return {
+            enclosing: { quote, slashCount: lead.slashCount },
+            outerJsonSlashCount,
+            nlSlashes,
+            keyIndent,
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Line start: start of string, literal newline, or chunk boundary (in compactText).
+  if (
+    indentEscLevel < 0 &&
+    (p === 0 || text[p - 1] === '\n' || text[p - 1] === '\r' || !!boundaries?.has(p))
+  ) {
+    return {
+      enclosing: null,
+      outerJsonSlashCount: tracker.activeSlashCount,
+      nlSlashes: 0,
+      keyIndent,
+    }
+  }
+
+  // 3. Same-layer JSON-escaped newline (`\n`, `\r`, `\\n`, `\\\\n`, ...) inside an active JSON string.
+  if (tracker.activeLevels.length > 0 && p >= 2 && (text[p - 1] === 'n' || text[p - 1] === 'r')) {
+    let sStart = p - 1
+    while (sStart > 0 && !boundaries?.has(sStart) && text[sStart - 1] === '\\') sStart--
+    const s = p - 1 - sStart
+    if (s >= 1) {
+      const levelK = (s & -s) - 1
+      if (
+        tracker.activeLevels.includes(levelK) &&
+        (indentEscLevel < 0 || indentEscLevel === levelK)
+      ) {
+        return {
+          enclosing: null,
+          outerJsonSlashCount: levelK,
+          nlSlashes: levelK + 1,
+          keyIndent,
+        }
+      }
+    }
+  }
+
+  return null
+}
+
+function collectCookieHeaderSpans(
+  text: string,
+  boundaries?: ReadonlySet<number>,
+  sortedBoundaries?: readonly number[],
+  nlBreakStarts?: readonly number[],
+): RedactSpan[] {
+  COOKIE_HEADER_HEAD.lastIndex = 0
+  const spans: RedactSpan[] = []
+  const tracker = createQuoteTracker(text, boundaries)
+  const advState = { maxConsumedEnd: 0 }
+  let rejectedFoldEnd = -1
+
+  for (let match = COOKIE_HEADER_HEAD.exec(text); match; match = COOKIE_HEADER_HEAD.exec(text)) {
+    const keyStart = match.index
+    const colonEnd = COOKIE_HEADER_HEAD.lastIndex
+    const anchor = resolveCookieHeaderAnchor(text, keyStart, tracker, boundaries, sortedBoundaries)
+    if (!anchor) {
+      COOKIE_HEADER_HEAD.lastIndex = colonEnd
+      continue
+    }
+
+    const { enclosing, outerJsonSlashCount, nlSlashes, keyIndent } = anchor
+    const nlStop = nlBreakStarts ? chunkEndAt(nlBreakStarts, colonEnd, text.length) : text.length
+
+    // Skip horizontal whitespace (and same-layer JSON-escaped `\t`) after `:` before
+    // computing the active chunk boundary so `['Cookie: ', 'sid=…']` lands inside slot 1.
+    const wsAfter = indentWidthWithEscapedTab(text, colonEnd, nlStop, nlSlashes)
+    const valStart = wsAfter.content
+
+    // Reject URL schemes (`cookie://...`) when `:` is followed immediately by `//`.
+    if (valStart === colonEnd && text.startsWith('//', valStart)) {
+      COOKIE_HEADER_HEAD.lastIndex = colonEnd
+      continue
+    }
+
+    // Skip already-redacted placeholders and defer bare JSON arrays to Channel 2.
+    if (text.startsWith('[REDACTED]', valStart)) {
+      COOKIE_HEADER_HEAD.lastIndex = valStart + 10
+      continue
+    }
+    if (!enclosing && text[valStart] === '[') {
+      COOKIE_HEADER_HEAD.lastIndex = colonEnd
+      continue
+    }
+
+    const chunkEnd = sortedBoundaries ? chunkEndAt(sortedBoundaries, valStart, text.length) : text.length
+    const maxLineEnd = sortedBoundaries ? (enclosing ? text.length : chunkEnd) : text.length
+    const foldLimit = nlBreakStarts ? chunkEndAt(nlBreakStarts, valStart, maxLineEnd) : maxLineEnd
+
+    const firstRes = scanCookieLine(text, valStart, foldLimit, enclosing, outerJsonSlashCount, nlSlashes, boundaries)
+    const firstLineEmpty = firstRes.end === valStart
+
+    let valEnd = firstRes.end
+    let closed = firstRes.closed
+    let folded = false
+    if (!closed) {
+      // Plan C: if this anchor sits inside a previously rejected multi-line fold and its very next
+      // line is another continuation inside that same rejected span, skip redundant O(N) refolding.
+      let skipFold = false
+      if (valStart < rejectedFoldEnd && (firstRes.eolKind === 'literal' || firstRes.eolKind === 'escaped')) {
+        const nextLine = firstRes.nlAfter
+        if (nextLine < rejectedFoldEnd) {
+          const { width, content } = indentWidthWithEscapedTab(text, nextLine, foldLimit, nlSlashes)
+          if (
+            width > 0 &&
+            content < rejectedFoldEnd &&
+            text[content] !== '\r' &&
+            text[content] !== '\n' &&
+            !(nlSlashes > 0 && matchEscapedNewlineAt(text, content, foldLimit, nlSlashes) >= 0) &&
+            !matchSticky(nestedCookieHeadAt, text, content) &&
+            !matchSticky(nestedAuthHeadAt, text, content)
+          ) {
+            skipFold = true
+          }
+        }
+      }
+      if (skipFold) {
+        COOKIE_HEADER_HEAD.lastIndex = colonEnd
+        continue
+      }
+      const foldRes = foldedCookieEnd(
+        text,
+        firstRes,
+        firstLineEmpty,
+        foldLimit,
+        enclosing,
+        outerJsonSlashCount,
+        nlSlashes,
+        keyIndent,
+        boundaries,
+      )
+      valEnd = foldRes.end
+      closed = foldRes.closed
+      folded = foldRes.folded
+    }
+
+    // Defer complete single-line quoted values (e.g. YAML `Cookie: "sid=..."` or
+    // `{"yaml": "Cookie: \"sid=...\""}`) to Channel 2 so quotes stay intact, while still
+    // handling quoted cookie names followed by more header text (`Cookie: "sid"=1; csrf=2`)
+    // or folded continuations (`Cookie: "sid=1"\n  csrf=2`).
+    if (!folded && !firstLineEmpty) {
+      const firstCh = text[valStart]
+      if (firstCh === '"' || firstCh === "'" || firstCh === '\\') {
+        const q = quoted(text, valStart, firstRes.end, boundaries)
+        if (q && !(enclosing && q.quote === enclosing.quote && q.slashCount === enclosing.slashCount)) {
+          const afterQ = indentWidthWithEscapedTab(text, q.closeEnd, firstRes.end, nlSlashes).content
+          if (afterQ >= firstRes.end) {
+            COOKIE_HEADER_HEAD.lastIndex = colonEnd
+            continue
+          }
+        }
+      }
+    }
+
+    // In compact mode, never let an unclosed enclosing quote swallow a self-balanced quoted string
+    // inside a later chunk (same invariant as `collectNamedSpans` / `collectParameterizedSpans`).
+    if (sortedBoundaries && enclosing) {
+      const clampedChunkEnd = chunkEndAt(sortedBoundaries, valStart, text.length)
+      if (!closed) {
+        valEnd = Math.min(valEnd, clampedChunkEnd)
+      } else if (
+        isBalancedLaterChunkQuote(text, valStart, valEnd, enclosing.quote, enclosing.slashCount, sortedBoundaries)
+      ) {
+        valEnd = Math.min(valEnd, clampedChunkEnd)
+        closed = false
+      }
+    }
+
+    if (valEnd <= valStart || !isCookieHeaderValue(text.slice(valStart, valEnd), nlSlashes)) {
+      if (folded && !closed && valEnd > rejectedFoldEnd) {
+        rejectedFoldEnd = valEnd
+      }
+      COOKIE_HEADER_HEAD.lastIndex = colonEnd
+      continue
+    }
+
+    spans.push({ start: valStart, end: valEnd, replacement: '[REDACTED]' })
+    advancePattern(COOKIE_HEADER_HEAD, keyStart, valEnd, text.length, sortedBoundaries, advState)
+  }
+  return spans
+}
+
+function redactCookieHeaders(text: string): string {
+  return applySpans(text, collectCookieHeaderSpans(text))
+}
+
 function matchSticky(pattern: RegExp, text: string, at: number): RegExpExecArray | null {
   pattern.lastIndex = at
   return pattern.exec(text)
@@ -1424,6 +2020,7 @@ function collectNamedSpans(
       continue
     }
     const sep = groups.sep ?? ''
+    const isCookieKey = !!groups.cookie
     let open = ''
     if (boundaries) {
       tracker.advance(match.index)
@@ -1456,8 +2053,24 @@ function collectNamedSpans(
     if (enclosing && text.startsWith(enclosing, valStart)) continue
     if (!enclosing && isClosingStringQuote(text, valStart, tracker, boundaries)) continue
 
+    const hasNlBeforeVal =
+      isCookieKey &&
+      sep === ':' &&
+      (/[\r\n]/.test(text.slice(match.index, valStart)) ||
+        (sortedBoundaries !== undefined &&
+          nextBoundaryAfter(sortedBoundaries, match.index) > match.index &&
+          nextBoundaryAfter(sortedBoundaries, match.index) <= valStart))
     const q = quoted(text, valStart, text.length, boundaries)
     if (q) {
+      // Under a YAML mapping block (`session:\n  cookie:\n    "secure": true`), a quoted key
+      // on a later line followed by `:` is a child mapping key, not a quoted cookie value.
+      if (hasNlBeforeVal) {
+        const afterQ = skipHorizontal(text, q.closeEnd, boundaries)
+        if (text[afterQ] === ':') {
+          pattern.lastIndex = valStart
+          continue
+        }
+      }
       const deferPos = nestedQuotedCredentialDeferPos(text, valStart, q, enclosing, tracker, boundaries)
       if (deferPos >= 0) {
         pattern.lastIndex = deferPos
@@ -1477,7 +2090,7 @@ function collectNamedSpans(
       advancePattern(pattern, match.index, q.closeEnd, text.length, sortedBoundaries, advState)
       continue
     }
-    const u = matchSticky(unclosedAt, text, valStart)
+    const u = !hasNlBeforeVal ? matchSticky(unclosedAt, text, valStart) : null
     if (u) {
       const qOpen = u[0][0]!
       const rawEnd = valStart + u[0].length
@@ -1488,7 +2101,10 @@ function collectNamedSpans(
       advancePattern(pattern, match.index, consumedEnd, text.length, sortedBoundaries, advState)
       continue
     }
-    if (text[valStart] === '{' || text[valStart] === '[') {
+    if (
+      (!isCookieKey && text[valStart] === '{') ||
+      (text[valStart] === '[' && (!isCookieKey || !text.startsWith('[REDACTED]', valStart)))
+    ) {
       // A key matched mid-name (or deferred from a same-depth nested quote) can still
       // sit inside an escaped JSON string; infer the container's escaped-quote depth
       // when `open` and `close` are unquoted or when inner quotes sit at a shallower depth.
@@ -1541,6 +2157,10 @@ function collectNamedSpans(
       advancePattern(pattern, match.index, valEnd, text.length, sortedBoundaries, advState)
       continue
     }
+    // Channel 2 (Enhanced Plan A): cookie / set-cookie keys only redact quoted values
+    // and JSON arrays here; unquoted expressions, type annotations, identifier assignments,
+    // and YAML mapping blocks are left untouched (explicit HTTP headers run in Channel 3).
+    if (isCookieKey) continue
     // Do not consume a nested credential key name (e.g. `\\\"api_key\\\": x-api-key: SECRET`,
     // `\\\"api_key\\\": api_key = SECRET`, `\\\"api_key\\\": x-api-key:Bearer SECRET`, or
     // `\\\"api_key\\\": x-api-key:{"inner":"SECRET"}`) as an auth scheme or bare value, which
@@ -2099,6 +2719,7 @@ export const redactCredentials: RedactFn = Object.assign(
     if (!text) return text
     let output = redactPemBlocks(text)
     output = redactParameterized(output)
+    output = redactCookieHeaders(output)
     output = redactNamed(output)
     output = redactBearer(output)
     output = applySpans(output, collectUserinfoSpans(output))
@@ -2470,6 +3091,7 @@ function collectBuiltinSpans(
     ...collectEscapedJsonBinarySpans(text),
     ...collectPemSpans(text),
     ...collectParameterizedSpans(text, boundaries, sortedBoundaries, nlBreakStarts),
+    ...collectCookieHeaderSpans(text, boundaries, sortedBoundaries, nlBreakStarts),
     ...collectNamedSpans(text, boundaries, sortedBoundaries),
     ...collectBearerSpans(text, boundaries, sortedBoundaries),
     ...collectUserinfoSpans(text, boundaries, sortedBoundaries),
