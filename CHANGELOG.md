@@ -6,7 +6,11 @@
 
 ## [Unreleased]
 
-> 以下改动已合入 `main`，计划随下一版本（`v0.3.1`）发布。
+---
+
+## [v0.3.1] - 2027-01-01
+
+> 对应 [#4](https://github.com/DeconstructionR2/zcode-advisor/pull/4)–[#14](https://github.com/DeconstructionR2/zcode-advisor/pull/14)，聚焦脱敏专项闭环与冻结、macOS 实验性核心支持、工程门禁加固及文档焕新。
 
 ### 新增
 - **macOS 实验性核心支持与三端 CI**（[#10](https://github.com/DeconstructionR2/zcode-advisor/pull/10)、[#11](https://github.com/DeconstructionR2/zcode-advisor/pull/11)）：
@@ -28,7 +32,7 @@
 
 ### 工程与文档
 - **工程门禁与版本源统一**（[#4](https://github.com/DeconstructionR2/zcode-advisor/pull/4)、[#5](https://github.com/DeconstructionR2/zcode-advisor/pull/5)）：以 `package.json` 作为唯一手写版本号来源（构建与 `npm version` 自动同步插件清单），支持 `ZCODE_ADVISOR_DIST` 构建输出隔离，固定 GitHub Actions 至 commit SHA，新增路线图锚点校验与大小写敏感发布标签守卫。
-- **文档焕新**：重写中英文 README 以更贴近日常阅读，新增本 `CHANGELOG.md`，并清理归档早期一次性工作记录（[#10](https://github.com/DeconstructionR2/zcode-advisor/pull/10)）。
+- **文档焕新**：重写中英文 README 以更贴近日常阅读，新增本 `CHANGELOG.md` 并补全历史 GitHub Releases 说明，清理归档早期一次性工作记录（[#10](https://github.com/DeconstructionR2/zcode-advisor/pull/10)、[#14](https://github.com/DeconstructionR2/zcode-advisor/pull/14)）。
 
 ---
 
@@ -164,7 +168,8 @@
 
 ---
 
-[Unreleased]: https://github.com/DeconstructionR2/zcode-advisor/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/DeconstructionR2/zcode-advisor/compare/v0.3.1...HEAD
+[v0.3.1]: https://github.com/DeconstructionR2/zcode-advisor/compare/v0.3.0...v0.3.1
 [v0.3.0]: https://github.com/DeconstructionR2/zcode-advisor/compare/v0.2.9...v0.3.0
 [v0.2.9]: https://github.com/DeconstructionR2/zcode-advisor/compare/v0.2.8...v0.2.9
 [v0.2.8]: https://github.com/DeconstructionR2/zcode-advisor/compare/v0.2.7...v0.2.8
