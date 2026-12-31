@@ -9,6 +9,7 @@ import { validInstall } from '../widget/procfs.ts'
 
 type Runtime = Parameters<typeof launch>[0]
 const linux = process.platform === 'linux'
+const win32 = process.platform === 'win32'
 const local = 'C:\\Users\\A & B!\\AppData\\Local'
 const exe = local + '\\Programs\\ZCode\\ZCode.exe'
 const bridge = { port: 43210, token: 'a'.repeat(64) }
@@ -60,7 +61,7 @@ test('cold start uses an absolute executable, a child-only port and no shell; wa
   assert.deepEqual(io.env, before)
   // The Windows scenario has a directory only on Windows.
   assert.deepEqual(calls, [[exe, ['--remote-debugging-address=127.0.0.1', '--remote-debugging-port=9335'], {
-    cwd: linux ? '.' : local + '\\Programs\\ZCode',
+    cwd: win32 ? local + '\\Programs\\ZCode' : '.',
     env: { LOCALAPPDATA: local, ProgramFiles: 'C:\\Program Files', Path: before.Path, ZCODEPRO_CDP_PORT: '9335' },
     shell: false, detached: true, stdio: 'ignore',
   }]])
@@ -71,7 +72,7 @@ test('cold start uses an absolute executable, a child-only port and no shell; wa
 test('reuse only a verified loopback owner, including Pro or an explicit port; never spawn a watcher', async () => {
   for (const port of [9333, 9335, 9511]) {
     // Only Windows paths are compared without regard to case.
-    const { io, calls, attempts } = fixture(running(port, linux ? exe : exe.toUpperCase()))
+    const { io, calls, attempts } = fixture(running(port, win32 ? exe.toUpperCase() : exe))
     if (port === 9511) io.env.ZCODEPRO_CDP_PORT = String(port)
     assert.equal(await launch(io), undefined)
     assert.deepEqual(attempts, [port])
