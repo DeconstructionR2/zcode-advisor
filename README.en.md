@@ -6,7 +6,7 @@ A dual-model advisor plugin for [ZCode](https://github.com/zai-org/ZCode), inspi
 
 Let a fast model handle day-to-day coding, and call in a stronger independent model with the full session context whenever you hit a tough design call, get stuck, or are about to wrap up.
 
-Built purely on ZCode's official extension APIs (Hooks + MCP + sidebar panel)—**no patches to ZCode itself**. Starts **off** by default and supports **ZCode Desktop on Windows x64 and Linux x64** (verified on Windows 4.2.0 and Linux 4.2.1 `/opt/ZCode`), with **experimental core support on macOS** (Hooks + MCP + sidebar panel reuse the `linux-x64` package; composer shortcut button is not supported yet, and macOS CI / real-Mac end-to-end verification is still pending; neither Apple Silicon nor Intel uses native binaries—feedback from macOS users is welcome).
+Built purely on ZCode's official extension APIs (Hooks + MCP + sidebar panel)—**no patches to ZCode itself**. Starts **off** by default and supports **ZCode Desktop on Windows x64 and Linux x64** (verified on Windows 4.2.0 and Linux 4.2.1 `/opt/ZCode`), with **experimental core support on macOS** (Hooks + MCP + sidebar panel reuse the `linux-x64` package; composer shortcut button is not supported yet; passes macOS Apple Silicon / Intel CI, while real-Mac desktop end-to-end verification is still pending; neither Apple Silicon nor Intel uses native binaries—feedback from macOS users is welcome).
 
 > Independent community open-source plugin, not a built-in ZCode feature or official marketplace listing.
 
@@ -37,7 +37,7 @@ You only need **Node.js 22.16+** on ZCode Desktop's `PATH` (on Linux with nvm, m
 
 ### Option 2: Build from Source
 
-Requires Node.js 22.16+ (running the tests needs 22.22.2+, e.g. 22.x / 24.x / 26.x; `npm test` builds first) and npm. On Windows, compiling `native/relay.c` also needs `x86_64-w64-mingw32` MinGW-w64 GCC (override with `CC` if needed); Linux and macOS need no compiler (macOS test compatibility fixes and CI are tracked in [docs/roadmap.md](docs/roadmap.md)):
+Requires Node.js 22.16+ (running the tests needs 22.22.2+, e.g. 22.x / 24.x / 26.x; `npm test` builds first) and npm. On Windows, compiling `native/relay.c` also needs `x86_64-w64-mingw32` MinGW-w64 GCC (override with `CC` if needed); Linux and macOS need no compiler:
 
 ```bash
 npm ci

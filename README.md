@@ -6,7 +6,7 @@
 
 平时让快模型写代码，遇到拿不准的设计决策、排查卡壳，或者准备交活前，把完整上下文交给更强的独立模型帮你把一遍关。
 
-完全基于 ZCode 官方插件接口（Hooks + MCP + 侧栏面板）实现，**不修改 ZCode 本体**，安装后默认关闭（`off`），支持 **Windows x64 和 Linux x64 桌面端**（Windows 实测 4.2.0，Linux 实测 4.2.1 `/opt/ZCode` 布局）；**macOS** 提供实验性核心支持（Hooks + MCP + 侧栏面板复用 `linux-x64` 包，暂不含对话栏快捷按钮；尚未经过 macOS CI 与真机端到端验收，Apple Silicon 与 Intel 均无原生组件，欢迎 macOS 用户反馈）。
+完全基于 ZCode 官方插件接口（Hooks + MCP + 侧栏面板）实现，**不修改 ZCode 本体**，安装后默认关闭（`off`），支持 **Windows x64 和 Linux x64 桌面端**（Windows 实测 4.2.0，Linux 实测 4.2.1 `/opt/ZCode` 布局）；**macOS** 提供实验性核心支持（Hooks + MCP + 侧栏面板复用 `linux-x64` 包，暂不含对话栏快捷按钮；已通过 macOS Apple Silicon / Intel CI 门禁，尚未经真机桌面端端到端验收，Apple Silicon 与 Intel 均无原生组件，欢迎 macOS 用户反馈）。
 
 > 独立社区开源插件，不是 ZCode 官方内置功能或官方市场上架条目。
 
@@ -37,7 +37,7 @@
 
 ### 方式二：从源码构建
 
-需要 Node.js 22.16+（跑测试需要 22.22.2+，如 22.x / 24.x / 26.x；`npm test` 会先自动构建）和 npm。Windows 编译原生中继 `native/relay.c` 还需 `x86_64-w64-mingw32` MinGW-w64 GCC（可用 `CC` 指定 `gcc.exe` 路径）；Linux 与 macOS 不需要编译器（macOS 测试套兼容修复与 CI 尚在待办中，见 [docs/roadmap.md](docs/roadmap.md)）：
+需要 Node.js 22.16+（跑测试需要 22.22.2+，如 22.x / 24.x / 26.x；`npm test` 会先自动构建）和 npm。Windows 编译原生中继 `native/relay.c` 还需 `x86_64-w64-mingw32` MinGW-w64 GCC（可用 `CC` 指定 `gcc.exe` 路径）；Linux 与 macOS 不需要编译器：
 
 ```bash
 npm ci
