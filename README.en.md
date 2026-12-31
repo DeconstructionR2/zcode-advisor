@@ -6,7 +6,7 @@ A dual-model advisor plugin for [ZCode](https://github.com/zai-org/ZCode), inspi
 
 Let a fast model handle day-to-day coding, and call in a stronger independent model with the full session context whenever you hit a tough design call, get stuck, or are about to wrap up.
 
-Built purely on ZCode's official extension APIs (Hooks + MCP + sidebar panel)—**no patches to ZCode itself**. Starts **off** by default and supports **ZCode Desktop on Windows x64 and Linux x64** (verified on Windows 4.2.0 and Linux 4.2.1 `/opt/ZCode`).
+Built purely on ZCode's official extension APIs (Hooks + MCP + sidebar panel)—**no patches to ZCode itself**. Starts **off** by default and supports **ZCode Desktop on Windows x64 and Linux x64** (verified on Windows 4.2.0 and Linux 4.2.1 `/opt/ZCode`), with **experimental core support on macOS** (Hooks + MCP + sidebar panel reuse the `linux-x64` package; composer shortcut button is not supported yet, and macOS CI / real-Mac end-to-end verification is still pending; neither Apple Silicon nor Intel uses native binaries—feedback from macOS users is welcome).
 
 > Independent community open-source plugin, not a built-in ZCode feature or official marketplace listing.
 
@@ -26,9 +26,9 @@ Built purely on ZCode's official extension APIs (Hooks + MCP + sidebar panel)—
 
 ### Option 1: Prebuilt Release (Recommended)
 
-You only need **Node.js 22.16+** on ZCode Desktop's `PATH` (on Linux with nvm, make sure the desktop session's `PATH` includes it)—no compiler needed:
+You only need **Node.js 22.16+** on ZCode Desktop's `PATH` (on Linux with nvm, make sure the desktop session's `PATH` includes it; on macOS, install Node.js 22.16+ on your login shell or Homebrew `PATH`—ZCode's bundled Node fallback covers MCP only, not Hooks)—no compiler needed:
 
-1. Download **`zcode-advisor-vX.Y.Z-win-x64.zip`** or **`zcode-advisor-vX.Y.Z-linux-x64.zip`** from [Releases](https://github.com/DeconstructionR2/zcode-advisor/releases) (optionally verify `SHA256SUMS.txt`) and extract it to a permanent folder (e.g. `D:\zcode-plugins\zcode-advisor` or `~/zcode-plugins/zcode-advisor`).
+1. Download **`zcode-advisor-vX.Y.Z-win-x64.zip`** or **`zcode-advisor-vX.Y.Z-linux-x64.zip`** from [Releases](https://github.com/DeconstructionR2/zcode-advisor/releases) (macOS reuses the `linux-x64` package directly, as it ships no native binaries; optionally verify `SHA256SUMS.txt`) and extract it to a permanent folder (e.g. `D:\zcode-plugins\zcode-advisor` or `~/zcode-plugins/zcode-advisor`).
 2. In ZCode Desktop, open **Plugin Marketplace → Add → Add Plugin Marketplace** and enter the absolute path to that folder (it contains `marketplace.json`).
 3. Install `zcode-advisor@dev-zcode-advisor` under **Personal → dev-zcode-advisor → Advisor**.
 4. Confirm it is enabled under **Settings → Plugins**.
@@ -37,7 +37,7 @@ You only need **Node.js 22.16+** on ZCode Desktop's `PATH` (on Linux with nvm, m
 
 ### Option 2: Build from Source
 
-Requires Node.js 22.x and npm (running the tests needs 22.22.2 or a newer 22.x; `npm test` builds first). On Windows, compiling `native/relay.c` also needs `x86_64-w64-mingw32` MinGW-w64 GCC (override with `CC` if needed); Linux needs no compiler:
+Requires Node.js 22.16+ (running the tests needs 22.22.2+, e.g. 22.x / 24.x / 26.x; `npm test` builds first) and npm. On Windows, compiling `native/relay.c` also needs `x86_64-w64-mingw32` MinGW-w64 GCC (override with `CC` if needed); Linux and macOS need no compiler (macOS test compatibility fixes and CI are tracked in [docs/roadmap.md](docs/roadmap.md)):
 
 ```bash
 npm ci
@@ -117,7 +117,7 @@ Once you have configured a real provider and passed **Test Connectivity**:
 
 ## Composer Shortcut Button (Optional)
 
-The sidebar and `/advisor` work completely without any widget. If you want a quick-status button next to the main model picker (with live status pulse, narrow-toolbar collapse, and inline ledger):
+The sidebar and `/advisor` work completely without any widget. If you want a quick-status button next to the main model picker (with live status pulse, narrow-toolbar collapse, and inline ledger; currently Windows x64 and Linux x64 only—macOS is not supported yet):
 
 - **With `zcode-pro`**: Automatically reuses `127.0.0.1:9333` (override via `ZCODEPRO_CDP_PORT`). Test once with `node dist/zcode-pro.mjs --once`, or disable auto-attach with `ZCODE_ADVISOR_COMPOSER=0`.
 - **Standalone (no `zcode-pro`)**: Fully quit ZCode (including the tray), then run **`dist/start-advisor.cmd`** (Windows) or **`dist/start-advisor.sh`** (Linux) to launch on `127.0.0.1:9335` and attach (reuses a verified instance if already running; the Linux `9335` cold-start flow has not yet been verified end-to-end on a real Linux desktop). Manual watcher: `node dist/cdp.mjs --port=9335` (`--once` supported).
@@ -145,7 +145,7 @@ The sidebar and `/advisor` work completely without any widget. If you want a qui
   - Chat / Responses typically end in `/v1`; Anthropic / MiniMax Messages take the service root or `/anthropic` (appending `/v1/messages` automatically); Gemini defaults to `/v1beta`. Changing the URL of a provider with a saved key requires creating a new ID or deleting the old entry first.
   - Respects `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY`; explicit loopback gateways (`127.0.0.1` / `localhost` / `[::1]`) go direct; disallowed private IPs, cloud metadata IPs, and HTTP redirects are blocked. The proxy itself must sit on a loopback or public address: a proxy on a LAN or intranet host is rejected outright, with no fallback to a direct connection.
 - **Hook relay & debug logs**:
-  - Windows uses the user-only named pipe `relay.exe` (falling back to the Node CLI if the pipe isn't ready); Linux runs hooks via the Node CLI (~80 ms/event; 5 s / 10 min timeouts). `PreToolUse` auto-allows only the `advisor` tool.
+  - Windows uses the user-only named pipe `relay.exe` (falling back to the Node CLI if the pipe isn't ready); Linux and macOS run hooks via the Node CLI (~80 ms/event on Linux; 5 s / 10 min timeouts). `PreToolUse` auto-allows only the `advisor` tool.
   - Set `ZCODE_ADVISOR_DEBUG=1` for identifier- and error-code-only diagnostics on `stderr` (never logs secrets, message text, or local paths).
 
 </details>
@@ -155,9 +155,8 @@ The sidebar and `/advisor` work completely without any widget. If you want a qui
 ## Roadmap & Development Docs
 
 - Master roadmap & decisions (implemented index, testing backlog, pre-release real-desktop checklist, host constraints, and rejected designs): [docs/roadmap.md](docs/roadmap.md)
-- Ecosystem review & stage records: [Review & ecosystem comparison](docs/2026-12-22-review-and-ecosystem.md), [Phase 1](docs/2026-12-23-phase1-fixes.md), [Phase 2](docs/2026-12-23-phase2-storage-resilience.md), [Phase 3](docs/2026-12-23-phase3-context-concurrency.md), [D1 subagent implementation](docs/2026-12-23-decisions-and-d1-subagent.md), and [Round 3 review backlog](docs/2026-12-23-round3-review-backlog.md).
-- Earlier audit logs (`2026-12-16` to `2026-12-17`) were archived during cleanup and remain accessible via `git show da10583:docs/<filename>`.
-- Handoff record for the engineering tuning (dependency upgrades, single version source, build and test gates, CI): [2026-12-27-engineering-tuning-handoff.md](docs/2026-12-27-engineering-tuning-handoff.md) (in Chinese).
+- Architecture assessment and performance proposals: [docs/2026-12-27-architecture-and-performance-assessment.md](docs/2026-12-27-architecture-and-performance-assessment.md); acceptance checklist and registered limitations for the Phase 1 redaction fixes: [docs/2026-12-28-phase1-acceptance.md](docs/2026-12-28-phase1-acceptance.md) (both in Chinese).
+- Historical work records were archived during cleanup: the `2026-12-16` to `2026-12-17` logs remain accessible via `git show da10583:docs/<filename>`; the `2026-12-22` to `2026-12-27` code review, ecosystem survey, stage records and engineering handoff remain accessible via `git show ec310d4:docs/<filename>` (lists in sections 7.4 and 7.5 of the roadmap).
 
 ---
 
