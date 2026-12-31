@@ -2575,3 +2575,264 @@ test('P0-2: Channel 2 quoted values and JSON arrays redact Cookie / Set-Cookie a
     assert.equal(redactCredentials(keep), keep, `false positive on: ${keep}`)
   }
 })
+
+test('Step 2: KNOWN_SECRET_CORE covers real vendor secret prefixes across bare text, JSON depths 1-4, and redactParts without code identifier false positives', () => {
+  // Assemble synthetic vendor-shaped test fixtures at runtime so static secret
+  // scanners (e.g. GitHub Push Protection) do not flag test literals.
+  const vendorSecrets: ReadonlyArray<readonly [string, string]> = [
+    ['stripe-live', ['sk', 'live', '51AbCdEfGhIjKlMnOpQrStUvWx'].join('_')],
+    ['stripe-test', ['sk', 'test', '51ZyXwVuTsRqPoNmLkJiHgFeDc'].join('_')],
+    ['stripe-hyphen-compat', ['sk', 'live', 'AbCdEf1234567890'].join('-')],
+    ['huggingface', ['hf', 'AbCdEfGhIjKlMnOpQrStUvWxYz123456'].join('_')],
+    ['tavily-plain', ['tvly', 'AbCdEfGhIjKlMnOpQrStUvWx1234'].join('-')],
+    ['tavily-dev', ['tvly', 'dev', 'AbCdEfGhIjKlMnOpQrStUvWx1234'].join('-')],
+    ['tavily-prod', ['tvly', 'prod', 'AbCdEfGhIjKlMnOpQrStUvWx1234'].join('-')],
+    ['groq', ['gsk', 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789'].join('_')],
+    ['perplexity', ['pplx', '0123456789abcdef0123456789abcdef'].join('-')],
+    ['webhook-secret', ['whsec', 'AbCdEfGhIjKlMnOpQrStUvWx01234567'].join('_')],
+    ['notion-legacy-43', ['secret', 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789aBcDeFg'].join('_')],
+    ['notion-legacy-32', ['secret', '0123456789abcdefABCDEF0123456789'].join('_')],
+    ['notion-ntn', ['ntn', '1234567890AbCdEfGhIjKlMnOpQrStUv'].join('_')],
+    ['vercel', ['vercel', 'AbCdEfGhIjKlMnOpQrStUvWx0123'].join('_')],
+    ['firecrawl', ['fc', '0123456789abcdef0123456789abcdef'].join('-')],
+    ['replicate', ['r8', 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789'].join('_')],
+  ]
+
+  for (const [label, sec] of vendorSecrets) {
+    // Bare text and neutral variable assignment
+    assert.equal(redactCredentials(`value ${sec} end`), 'value [REDACTED] end', `${label} bare`)
+    assert.equal(redactCredentials(`NEUTRAL_VAR=${sec}`), 'NEUTRAL_VAR=[REDACTED]', `${label} env`)
+    assert.equal(redactCredentials(redactCredentials(sec)), '[REDACTED]', `${label} idempotent`)
+
+    // Depth 1..4 JSON.stringify ladder
+    let encoded = JSON.stringify({ neutral: sec, keep: 'ok' })
+    for (let depth = 1; depth <= 4; depth++) {
+      const out = redactCredentials(encoded)
+      assert.equal(out.includes(sec), false, `${label} depth=${depth} leaked`)
+      let decoded: unknown = out
+      for (let d = 0; d < depth; d++) decoded = JSON.parse(decoded as string)
+      assert.deepEqual(decoded, { neutral: '[REDACTED]', keep: 'ok' }, `${label} depth=${depth} json`)
+      encoded = JSON.stringify(encoded)
+    }
+
+    // Cross-chunk split inside redactParts
+    const cut = Math.floor(sec.length / 2)
+    const parts = redactParts(['prefix ', sec.slice(0, cut), sec.slice(cut), ' tail'])
+    const joined = parts.map((p) => p.text).join('')
+    assert.equal(joined.includes(sec), false, `${label} redactParts leaked`)
+    assert.ok(joined.includes('[REDACTED]'), `${label} redactParts missing marker`)
+    assert.ok(joined.includes('tail'), `${label} redactParts ate tail`)
+  }
+
+  // Anti-false-positive: snake_case / kebab-case identifiers, CSS classes, short bodies, glued left boundary.
+  for (const keep of [
+    'secret_key_value_configuration_name',
+    'secret_databaseConnectionString',
+    'secret_short12345',
+    'fc-daygrid-event-harness-wrapper',
+    'fc-toolbar-chunk',
+    'fc-scrollgrid',
+    'fc-short1234567890',
+    'r8_proguard_mapping_output_file',
+    'r8_minifierConfig',
+    'r8_short12345',
+    'hf_model_cache_directory_path',
+    'hf_getTokenizerConfig',
+    'hf_short12345',
+    'vercel_deployment_preview_url',
+    'vercel_short123',
+    'whsec_placeholder_value_name',
+    'whsec_short123',
+    'gsk_init_context_handler',
+    'pplx-client-config-loader',
+    'sk_live_short',
+    'sk_live_foo_bar_baz_qux_quux',
+    'sk_test_short',
+    'ntn_short123',
+    'tvly-short',
+    ['myhf', 'AbCdEfGhIjKlMnOpQrStUvWxYz123456'].join('_'),
+    ['afc', '0123456789abcdef0123456789abcdef'].join('-'),
+    ['xr8', 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789'].join('_'),
+  ]) {
+    assert.equal(redactCredentials(keep), keep, `false positive on vendor prefix: ${keep}`)
+  }
+})
+
+test('Step 2: generic *_SECRET / *_TOKEN / *_KEY suffixes stay aligned across secretKey and free text while excluding non-credential fields and preserving Option B bare token', (t) => {
+  const sec = 'GENERIC_SUFFIX_VAL_9876'
+
+  const positives = [
+    'JWT_SECRET',
+    'APP_TOKEN',
+    'SOMETHING_KEY',
+    'OPENAI_KEY',
+    'STRIPE_WEBHOOK_SECRET',
+    'MY_SERVICE_TOKEN',
+    'x-app-token',
+    'x-webhook-secret',
+    'service-key',
+    'config.jwt_secret',
+    'aws_access_key',
+    'ssh_key',
+    'csrf_token',
+    'VERCEL_TOKEN',
+    'HF_TOKEN',
+    'NOTION_SECRET',
+    'REPLICATE_TOKEN',
+  ]
+  for (const key of positives) {
+    assert.equal(secretKey.test(key), true, `secretKey should match ${key}`)
+    for (const sample of [
+      `${key}=${sec}`,
+      `${key}: "${sec}"`,
+      JSON.stringify({ [key]: sec, keep: 'ok' }),
+    ]) {
+      const out = redactCredentials(sample)
+      assert.equal(out.includes(sec), false, `text path leaked ${key}: ${sample}`)
+      assert.ok(out.includes('[REDACTED]'), `text path missing marker ${key}: ${sample}`)
+    }
+    // Depth 1..4 JSON ladder for representative keys
+    if (key === 'JWT_SECRET' || key === 'APP_TOKEN' || key === 'SOMETHING_KEY') {
+      let encoded = JSON.stringify({ [key]: sec, keep: 'ok' })
+      for (let depth = 1; depth <= 4; depth++) {
+        const out = redactCredentials(encoded)
+        assert.equal(out.includes(sec), false, `${key} depth=${depth} leaked`)
+        let decoded: unknown = out
+        for (let d = 0; d < depth; d++) decoded = JSON.parse(decoded as string)
+        assert.deepEqual(decoded, { [key]: '[REDACTED]', keep: 'ok' }, `${key} depth=${depth}`)
+        encoded = JSON.stringify(encoded)
+      }
+    }
+  }
+  // Long property name stays matched and linear on structured secretKey.
+  assert.equal(secretKey.test(`${'a'.repeat(40)}_secret`), true)
+  assert.equal(secretKey.test(`${'a'.repeat(40)}_token`), true)
+  assert.equal(secretKey.test(`${'a'.repeat(40)}_key`), true)
+
+  // Non-credential exclusions (both bare and prefixed, underscore and hyphen) + Option B bare token.
+  const negatives = [
+    'sort_key',
+    'sort-key',
+    'public_key',
+    'public-key',
+    'user_public_key',
+    'ssh_public_key',
+    'primary_key',
+    'db.primary_key',
+    'foreign_key',
+    'partition_key',
+    'cache_key',
+    'x-cache-key',
+    'idempotency_key',
+    'x-idempotency-key',
+    'routing_key',
+    'storage_key',
+    'object_key',
+    'file_key',
+    'bucket_key',
+    'aws_s3_key',
+    'react_key',
+    'hash_key',
+    'range_key',
+    'sec-websocket-key',
+    'next_token',
+    'api_next_token',
+    'page_token',
+    'continuation_token',
+    'cursor_token',
+    'sync_token',
+    'cancel_token',
+    'cancellation_token',
+    'abort_token',
+    'max_tokens',
+    'input_tokens',
+    'output_tokens',
+    'cached_tokens',
+    'prompt_tokens',
+    'total_tokens',
+    'stop_token',
+    'mask_token',
+    'design_token',
+    '10-token',
+    '3100-token',
+    'non_secret',
+    'non-secret',
+    'no_secret',
+    'is_secret',
+    'has_secret',
+    'is_key',
+    'has_key',
+    // Option B: bare token and dot-accessed properties stay untouched in transcript path
+    'token',
+    'TOKEN',
+    'config.token',
+    'entry.key',
+    'key',
+    'secret',
+  ]
+  for (const key of negatives) {
+    assert.equal(secretKey.test(key), false, `secretKey false positive on ${key}`)
+    for (const sample of [
+      `${key}=plain_public_val`,
+      `${key}: "plain_public_val"`,
+      JSON.stringify({ [key]: 'plain_public_val' }),
+    ]) {
+      assert.equal(redactCredentials(sample), sample, `text path false positive on ${key}: ${sample}`)
+    }
+  }
+
+  // Multi-chunk redactParts preserves exclusions even when split right at `_key` / `_token`.
+  assert.deepEqual(
+    redactParts(['sort', '_key = "asc"']).map((p) => p.text),
+    ['sort', '_key = "asc"'],
+  )
+  assert.deepEqual(
+    redactParts(['user_public', '_key = "ssh-ed25519"']).map((p) => p.text),
+    ['user_public', '_key = "ssh-ed25519"'],
+  )
+  assert.deepEqual(
+    redactParts(['next', '_token = "cursor_123"']).map((p) => p.text),
+    ['next', '_token = "cursor_123"'],
+  )
+  const splitSecret = redactParts(['JWT', `_SECRET=${sec}`]).map((p) => p.text).join('')
+  assert.equal(splitSecret.includes(sec), false)
+  assert.ok(splitSecret.includes('[REDACTED]'))
+
+  // Structured transcript ingestion honors the same secretKey positive/negative matrix.
+  const f = fixture(t)
+  f.message('s2', 0, assistant)
+  f.part('s2', 0, {
+    type: 'tool',
+    tool: 'Read',
+    callID: 'step2-structured',
+    state: {
+      status: 'completed',
+      input: {
+        JWT_SECRET: sec,
+        APP_TOKEN: sec,
+        OPENAI_KEY: sec,
+        sort_key: 'asc',
+        public_key: 'ssh-ed25519-pub',
+        next_token: 'cursor_xyz',
+        max_tokens: 4096,
+        token: 'opaque_bare_kept_12345',
+      },
+      output: 'ok',
+    },
+  })
+  const blocks = readTranscript(f.home, session, join(f.home, 'missing.jsonl')).messages.flatMap(
+    (message) => message.blocks,
+  )
+  const callBlock = blocks.find((b) => b.type === 'call' && b.callID === 'step2-structured')
+  assert.ok(callBlock && callBlock.type === 'call')
+  assert.deepEqual(callBlock.input, {
+    JWT_SECRET: '[REDACTED]',
+    APP_TOKEN: '[REDACTED]',
+    OPENAI_KEY: '[REDACTED]',
+    sort_key: 'asc',
+    public_key: 'ssh-ed25519-pub',
+    next_token: 'cursor_xyz',
+    max_tokens: 4096,
+    token: 'opaque_bare_kept_12345',
+  })
+})

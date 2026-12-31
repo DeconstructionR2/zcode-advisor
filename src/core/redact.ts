@@ -6,8 +6,22 @@
 // x-goog-api-key or openai_api_key. The bounded prefix keeps text matching
 // linear while binding the whole key name instead of starting mid-key.
 const KEY_PREFIX = String.raw`(?:[A-Za-z0-9]{1,32}[._-]){0,8}`
-const CREDENTIAL_KEYS =
+// Non-credential leading segments excluded from generic `*_secret`, `*_token`, and
+// `*_key` suffix matching so ordinary DB, storage, pagination, UI, and LLM counter
+// fields stay unredacted across both structured (`secretKey`) and free-text paths.
+const NON_CREDENTIAL_SECRET_SEGMENTS = String.raw`non|no|is|has`
+const NON_CREDENTIAL_TOKEN_SEGMENTS =
+  String.raw`next|prev|previous|page|continuation|cursor|sync|resume|scroll|cancel|cancellation|abort|max|min|input|output|prompt|completion|cached|total|budget|count|limit|bos|eos|pad|unk|cls|sep|mask|stop|peek|lookahead|lex|lexer|syntax|ast|parse|parser|css|color|theme|design|font|spacing|radius|subword|bpe|special|is|has`
+const NON_CREDENTIAL_KEY_SEGMENTS =
+  String.raw`sort|public|primary|foreign|partition|cache|idempotency|routing|storage|object|file|bucket|s3|shard|sharding|hash|range|composite|unique|index|lookup|search|filter|group|order|cursor|dedup|dedupe|query|state|react|item|row|col|column|node|map|dict|record|entry|field|prop|attr|hot|shortcut|alt|ctrl|meta|shift|arrow|enter|escape|tab|translation|i18n|locale|label|display|metric|tag|entity|component|widget|route|path|dir|folder|name|type|kind|mode|format|version|websocket|is|has`
+const EXPLICIT_CREDENTIAL_KEYS =
   String.raw`api[_-]?key|api[_-]?token|access[_-]?token|refresh[_-]?token|auth[_-]?token|oauth[_-]?token|id[_-]?token|session[_-]?token|bearer[_-]?token|github[_-]?token|gitlab[_-]?token|bot[_-]?token|private[_-]?key|client[_-]?secret|client[_-]?key[_-]?data|secret[_-]?access[_-]?key|secret[_-]?key|signing[_-]?key|signing[_-]?secret|encryption[_-]?key|master[_-]?key|proxy[_-]?authorization|authorization|password|passwd|passphrase|smtp[_-]?pass(?:word)?|db[_-]?pass(?:word)?|frame_id|image_ref`
+// Generic `.env` / config suffix forms (`*_SECRET`, `*_TOKEN`, `*_KEY` with `_` or `-`,
+// excluding `.` so property reads like `config.token` / `entry.key` stay untouched and
+// bare `token` remains scoped to `context-request.ts:redactFileText`).
+const genericCredentialSuffix = (segQuant: string) =>
+  String.raw`(?!(?:${NON_CREDENTIAL_SECRET_SEGMENTS})[_-]secret(?![A-Za-z0-9]))[A-Za-z][A-Za-z0-9]${segQuant}[_-]secret|(?!(?:${NON_CREDENTIAL_TOKEN_SEGMENTS})[_-]token(?![A-Za-z0-9]))[A-Za-z][A-Za-z0-9]${segQuant}[_-]token|(?!(?:${NON_CREDENTIAL_KEY_SEGMENTS})[_-]key(?![A-Za-z0-9]))[A-Za-z][A-Za-z0-9]${segQuant}[_-]key`
+const CREDENTIAL_KEYS = `${EXPLICIT_CREDENTIAL_KEYS}|${genericCredentialSuffix('{0,31}')}`
 const KEYS = String.raw`${KEY_PREFIX}(?:${CREDENTIAL_KEYS})`
 const AUTH_KEY_CORE = String.raw`proxy[_-]?authorization|authorization`
 const AUTH_KEYS = String.raw`${KEY_PREFIX}(?:${AUTH_KEY_CORE})`
@@ -16,7 +30,7 @@ const COOKIE_KEYS = String.raw`${KEY_PREFIX}(?:${COOKIE_KEY_CORE})`
 // Structured field names are matched in full without an arbitrary prefix
 // segment cap; the anchored pattern stays linear on long property names.
 export const secretKey = new RegExp(
-  String.raw`^(?:[A-Za-z0-9._-]*[._-])?(?:${CREDENTIAL_KEYS}|${COOKIE_KEY_CORE})$`,
+  String.raw`^(?:[A-Za-z0-9._-]*[._-])?(?:${EXPLICIT_CREDENTIAL_KEYS}|${genericCredentialSuffix('*')}|${COOKIE_KEY_CORE})$`,
   'i',
 )
 // Only a listed name is a scheme: Bearer and the like carry one token after
@@ -115,7 +129,7 @@ const namedCoreHead = new RegExp(
 const exactCredentialKeyRe = new RegExp(String.raw`^(?:${KEYS})$`, 'i')
 const exactCookieKeyRe = new RegExp(String.raw`^(?:${COOKIE_KEYS})$`, 'i')
 const COOKIE_HEADER_HEAD = /(?:set-cookie|cookie)[ \t]*:/gi
-const nestedCookieHeadAt = /(?:(?:\\{1,15})?["'])?(?:set-cookie|cookie)[ \t]*:/iy
+const nestedCookieHeadAt = /(?:(?:\\{1,15})?["']|[><][ \t]+)?(?:set-cookie|cookie)[ \t]*:/iy
 const COOKIE_PAIR_RE = /(?:^|[\s;,])[A-Za-z0-9_.$~!*+'^-]+=[^=\s;]/
 const RFC6265_ATTR_RE =
   /;\s*(?:(?:path|domain|max-age|expires|samesite|priority)[ \t]*=|(?:httponly|secure|partitioned)(?=[ \t]*(?:;|$|\r|\n)))/i
@@ -1618,9 +1632,23 @@ function foldedCookieEnd(
       break
     }
     // When line 1 had no value (`session:\n  cookie:\n    secure: true`), never fold YAML mapping children.
-    // When the Cookie header itself is indented, stop on sibling `Key:` lines at `indent <= keyIndent`.
+    // When the Cookie header itself is indented, stop on sibling `Key:` lines or `curl -v`
+    // trace lines (`  > Host: ...`, `  < HTTP/2 ...`) at `indent <= keyIndent`.
     if (firstLineEmpty || (keyIndent > 0 && indent <= keyIndent)) {
       if (SIBLING_HEADER_OR_YAML_KEY_RE.test(text.slice(content, Math.min(limit, content + 64)))) {
+        break
+      }
+      if (
+        keyIndent > 0 &&
+        indent <= keyIndent &&
+        (text[content] === '>' || text[content] === '<') &&
+        (content + 1 >= limit ||
+          text[content + 1] === ' ' ||
+          text[content + 1] === '\t' ||
+          text[content + 1] === '\r' ||
+          text[content + 1] === '\n' ||
+          (nlSlashes > 0 && matchEscapedNewlineAt(text, content + 1, limit, nlSlashes) >= 0))
+      ) {
         break
       }
     }
@@ -1647,128 +1675,152 @@ function resolveCookieHeaderAnchor(
   nlSlashes: number
   keyIndent: number
 } | null {
-  // Walk backwards over optional leading horizontal indentation (spaces, tabs, and same-layer escaped tabs).
   tracker.advance(keyStart)
-  let p = keyStart
-  let keyIndent = 0
-  let indentEscLevel = -1
-  while (p > 0 && !boundaries?.has(p)) {
-    const ch = text[p - 1]!
-    if (ch === ' ') {
-      p--
-      keyIndent += 1
-    } else if (ch === '\t') {
-      p--
-      keyIndent += 4
-    } else if (ch === 't' && tracker.activeLevels.length > 0) {
-      let sStart = p - 1
-      while (sStart > 0 && !boundaries?.has(sStart) && text[sStart - 1] === '\\') sStart--
-      const ts = p - 1 - sStart
-      if (ts < 1) break
-      const tLevel = (ts & -ts) - 1
-      if (ts !== tLevel + 1 || !tracker.activeLevels.includes(tLevel)) break
-      if (indentEscLevel >= 0 && indentEscLevel !== tLevel) break
-      indentEscLevel = tLevel
-      p = sStart
-      keyIndent += 4
-    } else {
-      break
+  const walkIndent = (from: number, initialEscLevel: number) => {
+    let p = from
+    let width = 0
+    let escLevel = initialEscLevel
+    while (p > 0 && !boundaries?.has(p)) {
+      const ch = text[p - 1]!
+      if (ch === ' ') {
+        p--
+        width += 1
+      } else if (ch === '\t') {
+        p--
+        width += 4
+      } else if (ch === 't' && tracker.activeLevels.length > 0) {
+        let sStart = p - 1
+        while (sStart > 0 && !boundaries?.has(sStart) && text[sStart - 1] === '\\') sStart--
+        const ts = p - 1 - sStart
+        if (ts < 1) break
+        const tLevel = (ts & -ts) - 1
+        if (ts !== tLevel + 1 || !tracker.activeLevels.includes(tLevel)) break
+        if (escLevel >= 0 && escLevel !== tLevel) break
+        escLevel = tLevel
+        p = sStart
+        width += 4
+      } else {
+        break
+      }
     }
+    return { p, width, escLevel }
   }
 
-  // 1. Immediately inside an opening quote (allowing optional indentation right after the quote,
-  //    e.g. `curl -H "Cookie: ..."`, `{"h": "Cookie: ..."}`, `{"raw": "  Cookie: ..."}`).
-  if (p > 0 && (text[p - 1] === '"' || text[p - 1] === "'") && indentEscLevel < 0) {
-    const lead = leadingQuoteBefore(text, p)
-    if (lead) {
-      const nextBAfterLead = sortedBoundaries ? nextBoundaryAfter(sortedBoundaries, lead.headStart) : -1
-      const crossedChunk =
-        !!boundaries?.has(p) || (nextBAfterLead > lead.headStart && nextBAfterLead <= keyStart)
-      if (!crossedChunk) {
-        // Because `tracker` has already processed `lead` up to `keyStart`, an opening
-        // double quote leaves `lead.slashCount` on top of `activeLevels`, whereas a
-        // closing quote popped it off.
-        const quote = lead.open[lead.open.length - 1] as '"' | "'"
-        const isValidOpen =
-          quote === "'"
-            ? validBoundary(text, lead.headStart, tracker.activeSlashCount) || !!boundaries?.has(lead.headStart)
-            : tracker.activeLevels.length > 0 &&
-              tracker.activeLevels[tracker.activeLevels.length - 1] === lead.slashCount &&
-              (validBoundary(
-                text,
-                lead.headStart,
-                tracker.activeLevels.length > 1 ? tracker.activeLevels[tracker.activeLevels.length - 2]! : -1,
-              ) ||
-                !!boundaries?.has(lead.headStart))
-        if (isValidOpen) {
-          const outerJsonSlashCount =
-            quote === '"'
-              ? tracker.activeLevels.length > 1
-                ? tracker.activeLevels[tracker.activeLevels.length - 2]!
-                : -1
-              : tracker.activeSlashCount
-          let prev = lead.headStart
-          while (prev > 0 && !boundaries?.has(prev) && (text[prev - 1] === ' ' || text[prev - 1] === '\t')) prev--
-          const prevCh = prev > 0 ? text[prev - 1]! : ''
-          const tightOuterQuote = lead.headStart > 0 && text[lead.headStart - 1] === '"'
-          const isJsonString =
-            quote === '"' &&
-            (lead.headStart === 0 ||
-              prevCh === ':' ||
-              prevCh === ',' ||
-              prevCh === '[' ||
-              prevCh === '\n' ||
-              prevCh === '\r' ||
-              tightOuterQuote ||
-              !!boundaries?.has(prev))
-          const nlSlashes = isJsonString
-            ? lead.slashCount + 1
-            : outerJsonSlashCount >= 0
-              ? outerJsonSlashCount + 1
-              : 0
+  const checkAnchorAt = (p: number, keyIndent: number, indentEscLevel: number) => {
+    // 1. Immediately inside an opening quote (allowing optional indentation right after the quote,
+    //    e.g. `curl -H "Cookie: ..."`, `{"h": "Cookie: ..."}`, `{"raw": "  Cookie: ..."}`).
+    if (p > 0 && (text[p - 1] === '"' || text[p - 1] === "'") && indentEscLevel < 0) {
+      const lead = leadingQuoteBefore(text, p)
+      if (lead) {
+        const nextBAfterLead = sortedBoundaries ? nextBoundaryAfter(sortedBoundaries, lead.headStart) : -1
+        const crossedChunk =
+          !!boundaries?.has(p) || (nextBAfterLead > lead.headStart && nextBAfterLead <= keyStart)
+        if (!crossedChunk) {
+          // Because `tracker` has already processed `lead` up to `keyStart`, an opening
+          // double quote leaves `lead.slashCount` on top of `activeLevels`, whereas a
+          // closing quote popped it off.
+          const quote = lead.open[lead.open.length - 1] as '"' | "'"
+          const isValidOpen =
+            quote === "'"
+              ? validBoundary(text, lead.headStart, tracker.activeSlashCount) || !!boundaries?.has(lead.headStart)
+              : tracker.activeLevels.length > 0 &&
+                tracker.activeLevels[tracker.activeLevels.length - 1] === lead.slashCount &&
+                (validBoundary(
+                  text,
+                  lead.headStart,
+                  tracker.activeLevels.length > 1 ? tracker.activeLevels[tracker.activeLevels.length - 2]! : -1,
+                ) ||
+                  !!boundaries?.has(lead.headStart))
+          if (isValidOpen) {
+            const outerJsonSlashCount =
+              quote === '"'
+                ? tracker.activeLevels.length > 1
+                  ? tracker.activeLevels[tracker.activeLevels.length - 2]!
+                  : -1
+                : tracker.activeSlashCount
+            let prev = lead.headStart
+            while (prev > 0 && !boundaries?.has(prev) && (text[prev - 1] === ' ' || text[prev - 1] === '\t')) prev--
+            const prevCh = prev > 0 ? text[prev - 1]! : ''
+            const tightOuterQuote = lead.headStart > 0 && text[lead.headStart - 1] === '"'
+            const isJsonString =
+              quote === '"' &&
+              (lead.headStart === 0 ||
+                prevCh === ':' ||
+                prevCh === ',' ||
+                prevCh === '[' ||
+                prevCh === '\n' ||
+                prevCh === '\r' ||
+                tightOuterQuote ||
+                !!boundaries?.has(prev))
+            const nlSlashes = isJsonString
+              ? lead.slashCount + 1
+              : outerJsonSlashCount >= 0
+                ? outerJsonSlashCount + 1
+                : 0
+            return {
+              enclosing: { quote, slashCount: lead.slashCount },
+              outerJsonSlashCount,
+              nlSlashes,
+              keyIndent,
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Line start: start of string, literal newline, or chunk boundary (in compactText).
+    if (
+      indentEscLevel < 0 &&
+      (p === 0 || text[p - 1] === '\n' || text[p - 1] === '\r' || !!boundaries?.has(p))
+    ) {
+      return {
+        enclosing: null,
+        outerJsonSlashCount: tracker.activeSlashCount,
+        nlSlashes: 0,
+        keyIndent,
+      }
+    }
+
+    // 3. Same-layer JSON-escaped newline (`\n`, `\r`, `\\n`, `\\\\n`, ...) inside an active JSON string.
+    if (tracker.activeLevels.length > 0 && p >= 2 && (text[p - 1] === 'n' || text[p - 1] === 'r')) {
+      let sStart = p - 1
+      while (sStart > 0 && !boundaries?.has(sStart) && text[sStart - 1] === '\\') sStart--
+      const s = p - 1 - sStart
+      if (s >= 1) {
+        const levelK = (s & -s) - 1
+        if (
+          tracker.activeLevels.includes(levelK) &&
+          (indentEscLevel < 0 || indentEscLevel === levelK)
+        ) {
           return {
-            enclosing: { quote, slashCount: lead.slashCount },
-            outerJsonSlashCount,
-            nlSlashes,
+            enclosing: null,
+            outerJsonSlashCount: levelK,
+            nlSlashes: levelK + 1,
             keyIndent,
           }
         }
       }
     }
+
+    return null
   }
 
-  // 2. Line start: start of string, literal newline, or chunk boundary (in compactText).
+  // Walk backwards over optional leading horizontal indentation (spaces, tabs, and same-layer escaped tabs).
+  const first = walkIndent(keyStart, -1)
+  const direct = checkAnchorAt(first.p, first.width, first.escLevel)
+  if (direct) return direct
+
+  // 4. `curl -v` wire-trace prefix (`> Cookie: ...` / `< Set-Cookie: ...`) requiring at
+  //    least one horizontal whitespace after `>`/`<`, with `>`/`<` itself anchored at a
+  //    line start, same-layer JSON-escaped newline, or opening quote.
   if (
-    indentEscLevel < 0 &&
-    (p === 0 || text[p - 1] === '\n' || text[p - 1] === '\r' || !!boundaries?.has(p))
+    first.p < keyStart &&
+    first.p > 0 &&
+    !boundaries?.has(first.p) &&
+    (text[first.p - 1] === '>' || text[first.p - 1] === '<')
   ) {
-    return {
-      enclosing: null,
-      outerJsonSlashCount: tracker.activeSlashCount,
-      nlSlashes: 0,
-      keyIndent,
-    }
-  }
-
-  // 3. Same-layer JSON-escaped newline (`\n`, `\r`, `\\n`, `\\\\n`, ...) inside an active JSON string.
-  if (tracker.activeLevels.length > 0 && p >= 2 && (text[p - 1] === 'n' || text[p - 1] === 'r')) {
-    let sStart = p - 1
-    while (sStart > 0 && !boundaries?.has(sStart) && text[sStart - 1] === '\\') sStart--
-    const s = p - 1 - sStart
-    if (s >= 1) {
-      const levelK = (s & -s) - 1
-      if (
-        tracker.activeLevels.includes(levelK) &&
-        (indentEscLevel < 0 || indentEscLevel === levelK)
-      ) {
-        return {
-          enclosing: null,
-          outerJsonSlashCount: levelK,
-          nlSlashes: levelK + 1,
-          keyIndent,
-        }
-      }
-    }
+    const beforePrefix = walkIndent(first.p - 1, first.escLevel)
+    return checkAnchorAt(beforePrefix.p, beforePrefix.width, beforePrefix.escLevel)
   }
 
   return null
@@ -2627,8 +2679,11 @@ function redactPemBlocks(text: string): string {
 }
 
 // Well-known high-entropy vendor secret token prefixes and 3-part JWTs.
+// Short prefixes (`hf_`, `gsk_`, `pplx-`, `whsec_`, `secret_`, `ntn_`, `vercel_`, `fc-`, `r8_`)
+// forbid `_` and `-` in the body and enforce minimum lengths so snake_case / kebab-case
+// identifiers and CSS class names stay untouched.
 const KNOWN_SECRET_CORE =
-  String.raw`sk-(?:ant|proj|live|test)-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|ya29\.[0-9A-Za-z_-]{20,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`
+  String.raw`sk-(?:ant|proj|live|test)-[A-Za-z0-9_-]{12,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|ya29\.[0-9A-Za-z_-]{20,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{24,}|tvly-(?:(?:dev|prod)-)?[A-Za-z0-9_-]{16,}|gsk_[A-Za-z0-9]{20,}|pplx-[A-Za-z0-9]{20,}|whsec_[A-Za-z0-9]{20,}|secret_[A-Za-z0-9]{32,}|ntn_[A-Za-z0-9]{24,}|vercel_[A-Za-z0-9]{20,}|fc-[A-Za-z0-9]{24,}|r8_[A-Za-z0-9]{24,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`
 const knownSecret = new RegExp(
   String.raw`(?<![A-Za-z0-9_-])(?:${KNOWN_SECRET_CORE})(?![A-Za-z0-9_-])`,
   'g',

@@ -5146,3 +5146,119 @@ test('P0-2: sidecar disk recording, off mode, consult prompt, and audit original
   assert.ok(offSidecar.includes('Host: off.example'))
   assert.ok(offSidecar.includes('cookieConsent'))
 })
+
+test('Step 2: sidecar disk write, consult outbound prompt, audit original, and off mode redact vendor prefixes, generic suffixes, and curl -v cookies without losing benign fields', async (t) => {
+  const { store, engine, run } = setup(t, 'tool')
+  const sStripe = ['sk', 'live', '51SidecarStripeKey987654321'].join('_')
+  const sHf = ['hf', 'AbCdEfGhIjKlMnOpQrStUvWxYz987654'].join('_')
+  const sJwt = 'SIDECAR_JWT_SECRET_VAL_111'
+  const sApp = 'SIDECAR_APP_TOKEN_VAL_222'
+  const sKey = 'SIDECAR_OPENAI_KEY_VAL_333'
+  const sCurlReq = 'SIDECAR_CURLV_REQ_444'
+  const sCurlRes = 'SIDECAR_CURLV_RES_555'
+  const allSecrets = [sStripe, sHf, sJwt, sApp, sKey, sCurlReq, sCurlRes]
+
+  await run('UserPromptSubmit', { prompt: 'Inspect .env and curl -v trace' }, 's2-side')
+  await run(
+    'PostToolUse',
+    {
+      tool_name: 'Read',
+      tool_use_id: 'call-s2-env',
+      tool_input: {
+        path: '.env',
+        JWT_SECRET: sJwt,
+        sort_key: 'asc',
+        next_token: 'page-2',
+        max_tokens: 4096,
+      },
+      tool_response: [
+        `STRIPE=${sStripe}`,
+        `HF=${sHf}`,
+        `JWT_SECRET=${sJwt}`,
+        `APP_TOKEN=${sApp}`,
+        `OPENAI_KEY=${sKey}`,
+        'PUBLIC_KEY=ssh-ed25519-kept',
+        'NEXT_TOKEN=cursor_kept',
+        'MAX_TOKENS=4096',
+      ].join('\n'),
+    },
+    's2-side',
+  )
+  await run(
+    'PostToolUse',
+    {
+      tool_name: 'Bash',
+      tool_use_id: 'call-s2-curl',
+      tool_input: { command: 'curl -v https://api.example' },
+      tool_response: [
+        '> Host: curlv.example',
+        `> Cookie: sid=${sCurlReq}; csrftoken=${sCurlReq}`,
+        '< HTTP/2 200',
+        `< Set-Cookie: session=${sCurlRes}; Path=/; HttpOnly`,
+        '< content-type: application/json',
+      ].join('\n'),
+    },
+    's2-side',
+  )
+
+  const sidecarDisk = readFileSync(store.log('s2-side'), 'utf8')
+  for (const sec of allSecrets) {
+    assert.equal(sidecarDisk.includes(sec), false, `sidecar disk leaked ${sec}`)
+  }
+  for (const keep of [
+    'sort_key',
+    'PUBLIC_KEY=ssh-ed25519-kept',
+    'NEXT_TOKEN=cursor_kept',
+    'MAX_TOKENS=4096',
+    '> Host: curlv.example',
+    '< content-type: application/json',
+  ]) {
+    assert.ok(sidecarDisk.includes(keep), `sidecar disk lost ${keep}`)
+  }
+
+  let captured = ''
+  const longAdvice =
+    Array.from({ length: 320 }, (_, i) => `word${i}`).join(' ') +
+    `\n> Cookie: sid=${sCurlReq}\nAdvice keeps PUBLIC_KEY=ssh-ed25519-kept.`
+  engine.send = async (_p, _m, _e, _k, prompt) => {
+    captured = prompt.blocks.map((b) => (b.type === 'text' ? b.text : '')).join('\n')
+    return {
+      text: longAdvice,
+      usage: { input: 1, output: 1, cached: 0 },
+      usageReported: true,
+    }
+  }
+  const res = await consult(engine, 's2-side', 'tool')
+  assert.equal(res.outcome, 'advice')
+  const entry = store.history('s2-side')[0]!
+  assert.equal(entry.hasOriginal, true)
+  const original = store.original('s2-side', entry.seq)
+  for (const sec of allSecrets) {
+    assert.equal(captured.includes(sec), false, `consult prompt leaked ${sec}`)
+    assert.equal(res.text.includes(sec), false, `advice leaked ${sec}`)
+    assert.equal(original.includes(sec), false, `audit original leaked ${sec}`)
+  }
+  assert.ok(captured.includes('PUBLIC_KEY=ssh-ed25519-kept'))
+  assert.ok(captured.includes('NEXT_TOKEN=cursor_kept'))
+  assert.ok(captured.includes('> Host: curlv.example'))
+  assert.ok(original.includes('PUBLIC_KEY=ssh-ed25519-kept'))
+
+  // Off mode records redacted sidecar too.
+  select(store, 's2-off', { mode: 'off' })
+  await run(
+    'PostToolUse',
+    {
+      tool_name: 'Bash',
+      tool_use_id: 'call-s2-off',
+      tool_input: { APP_TOKEN: sApp, public_key: 'pub-off' },
+      tool_response: `> Cookie: sid=${sCurlReq}\n< Set-Cookie: session=${sCurlRes}; HttpOnly\nSTRIPE=${sStripe}\nHost: off.example`,
+    },
+    's2-off',
+  )
+  const offDisk = readFileSync(store.log('s2-off'), 'utf8')
+  for (const sec of [sApp, sCurlReq, sCurlRes, sStripe]) {
+    assert.equal(offDisk.includes(sec), false, `off-mode sidecar leaked ${sec}`)
+  }
+  assert.ok(offDisk.includes('pub-off'))
+  assert.ok(offDisk.includes('Host: off.example'))
+})
